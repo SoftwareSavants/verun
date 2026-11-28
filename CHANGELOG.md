@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.0 - 2026-11-28
+
+- Antigravity CLI (`agy acp`) replaces retired Gemini CLI with persistent ACP streaming, Gemini 4 Neon (`gemini-4-neon`) default model, config-option model/effort/plan-mode switching, image attachments, structured tool approvals, multi-account support (`GEMINI_HOME` + `agy acp --login` / `GEMINI_API_KEY`), and skill discovery
+
 ## 0.17.1 - 2026-11-19
 
 - Drop a file anywhere on a chat, not just on its input box, to mention it (images attach); files also drag from the file tree onto the chat
