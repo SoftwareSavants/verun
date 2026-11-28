@@ -96,12 +96,12 @@
 //!   via [`AgentKind::implementation`] and are expected to be zero-sized.
 
 mod account_files;
+mod antigravity;
 pub(crate) mod claude;
 mod codex;
 pub mod codex_developer_instructions;
 pub mod rpc;
 mod cursor;
-mod gemini;
 mod grok;
 mod opencode;
 
@@ -110,10 +110,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 // Re-export the concrete types so callers can reference them if needed.
+pub use antigravity::Antigravity;
 pub use claude::Claude;
 pub use codex::Codex;
 pub use cursor::Cursor;
-pub use gemini::Gemini;
 pub use grok::Grok;
 pub use opencode::OpenCode;
 
@@ -124,10 +124,10 @@ pub use opencode::OpenCode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
+    Antigravity,
     Claude,
     Codex,
     Cursor,
-    Gemini,
     Grok,
     OpenCode,
 }
@@ -135,9 +135,9 @@ pub enum AgentKind {
 impl AgentKind {
     pub fn parse(s: &str) -> Self {
         match s {
+            "antigravity" => Self::Antigravity,
             "codex" => Self::Codex,
             "cursor" => Self::Cursor,
-            "gemini" => Self::Gemini,
             "grok" => Self::Grok,
             "opencode" => Self::OpenCode,
             _ => Self::Claude,
@@ -146,10 +146,10 @@ impl AgentKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Antigravity => "antigravity",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
-            Self::Gemini => "gemini",
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
         }
@@ -170,7 +170,7 @@ impl AgentKind {
         &[
             Self::Claude,
             Self::Codex,
-            Self::Gemini,
+            Self::Antigravity,
             Self::Grok,
             Self::OpenCode,
             Self::Cursor,
@@ -180,10 +180,10 @@ impl AgentKind {
     /// Return a boxed trait object for this agent kind.
     pub fn implementation(self) -> Box<dyn Agent> {
         match self {
+            Self::Antigravity => Box::new(Antigravity),
             Self::Claude => Box::new(Claude),
             Self::Codex => Box::new(Codex),
             Self::Cursor => Box::new(Cursor),
-            Self::Gemini => Box::new(Gemini),
             Self::Grok => Box::new(Grok),
             Self::OpenCode => Box::new(OpenCode),
         }
@@ -574,6 +574,19 @@ pub trait Agent: Send + Sync {
         None
     }
 
+    /// Optional eager `authenticate` request sent after `initialize` for ACP
+    /// servers (e.g. Antigravity) that select their credential source from the
+    /// auth method before opening a session. `has_api_key` reflects whether
+    /// the child process environment contains a configured API key.
+    fn rpc_encode_authenticate(
+        &self,
+        _req_id: i64,
+        _init_response: &serde_json::Value,
+        _has_api_key: bool,
+    ) -> Option<Result<Vec<u8>, String>> {
+        None
+    }
+
     fn rpc_encode_start(
         &self,
         _req_id: i64,
@@ -594,11 +607,60 @@ pub trait Agent: Send + Sync {
         None
     }
 
+    /// Optional post-start / mid-session model selection frame (e.g. ACP
+    /// `session/set_config_option` for `model`).
+    fn rpc_encode_set_model(
+        &self,
+        _req_id: i64,
+        _session_id: &str,
+        _session_meta: &serde_json::Value,
+        _model: Option<&str>,
+    ) -> Option<Result<Vec<u8>, String>> {
+        None
+    }
+
+    /// Optional post-start / mid-session effort/thinking selection frame (e.g.
+    /// ACP `session/set_config_option` for `thought_level`).
+    fn rpc_encode_set_effort(
+        &self,
+        _req_id: i64,
+        _session_id: &str,
+        _session_meta: &serde_json::Value,
+        _effort: Option<&str>,
+    ) -> Option<Result<Vec<u8>, String>> {
+        None
+    }
+
+    /// Optional post-start / mid-session mode selection frame (e.g. ACP
+    /// `session/set_mode` for `plan`, `auto`, or `default`).
+    fn rpc_encode_set_mode(
+        &self,
+        _req_id: i64,
+        _session_id: &str,
+        _session_meta: &serde_json::Value,
+        _plan_mode: bool,
+        _trust_level: crate::policy::TrustLevel,
+    ) -> Option<Result<Vec<u8>, String>> {
+        None
+    }
+
     fn rpc_encode_turn(&self, _req_id: i64, _p: &RpcTurnParams<'_>) -> Result<Vec<u8>, String> {
         Err("agent is not RPC-based".into())
     }
 
     fn rpc_parse_turn_id(&self, _turn_response: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    /// Decode the JSON-RPC response to a turn request (`session/prompt`) when
+    /// the protocol signals turn completion via that response (standard ACP v1:
+    /// `{ stopReason, usage? }`) rather than a separate `turn_completed`
+    /// notification. Returns `None` for protocols that emit turn-end as a
+    /// notification (Codex, Grok).
+    fn rpc_decode_turn_response(
+        &self,
+        _result: &serde_json::Value,
+    ) -> Option<crate::stream::OutputItem> {
         None
     }
 
@@ -628,6 +690,17 @@ pub trait Agent: Send + Sync {
     }
 
     fn rpc_is_approval(&self, _method: &str) -> bool {
+        false
+    }
+
+    /// Whether a server-originated approval request should be auto-approved
+    /// immediately under `trust_level` without showing a UI modal.
+    fn rpc_should_auto_approve(
+        &self,
+        _trust_level: crate::policy::TrustLevel,
+        _method: &str,
+        _params: &serde_json::Value,
+    ) -> bool {
         false
     }
 
@@ -1062,7 +1135,11 @@ mod tests {
     #[test]
     fn other_agents_base_permission_mode_is_default() {
         use crate::policy::TrustLevel;
-        for agent in [Box::new(Codex) as Box<dyn Agent>, Box::new(Gemini), Box::new(Grok)] {
+        for agent in [
+            Box::new(Antigravity) as Box<dyn Agent>,
+            Box::new(Codex),
+            Box::new(Grok),
+        ] {
             assert_eq!(agent.base_permission_mode(TrustLevel::Normal), "default");
         }
     }
@@ -1142,8 +1219,13 @@ mod tests {
     #[test]
     fn other_agents_do_not_persist() {
         assert!(!Cursor.persists_across_turns());
-        assert!(!Gemini.persists_across_turns());
         assert!(!OpenCode.persists_across_turns());
+    }
+
+    #[test]
+    fn antigravity_persists_across_turns_via_acp() {
+        assert!(Antigravity.persists_across_turns());
+        assert_eq!(Antigravity.abort_strategy(), AbortStrategy::Interrupt);
     }
 
     #[test]
@@ -1159,7 +1241,6 @@ mod tests {
     #[test]
     fn other_agents_abort_strategy_is_kill() {
         assert_eq!(Cursor.abort_strategy(), AbortStrategy::Kill);
-        assert_eq!(Gemini.abort_strategy(), AbortStrategy::Kill);
         assert_eq!(OpenCode.abort_strategy(), AbortStrategy::Kill);
     }
 
@@ -1273,9 +1354,9 @@ mod tests {
     #[test]
     fn other_agents_reject_stream_encoders_by_default() {
         for agent in [
-            Box::new(Codex) as Box<dyn Agent>,
+            Box::new(Antigravity) as Box<dyn Agent>,
+            Box::new(Codex),
             Box::new(Cursor),
-            Box::new(Gemini),
             Box::new(OpenCode),
         ] {
             assert!(agent.encode_stream_user_message("x", &[]).is_err());
@@ -1290,9 +1371,9 @@ mod tests {
     #[test]
     fn non_codex_agents_reject_rpc_approval_response_encoders_by_default() {
         for agent in [
-            Box::new(Claude) as Box<dyn Agent>,
+            Box::new(Antigravity) as Box<dyn Agent>,
+            Box::new(Claude),
             Box::new(Cursor),
-            Box::new(Gemini),
             Box::new(OpenCode),
         ] {
             assert!(agent
@@ -1309,7 +1390,7 @@ mod tests {
 
     #[test]
     fn non_rpc_agents_default_rpc_seam_to_empty() {
-        for agent in [Box::new(Cursor) as Box<dyn Agent>, Box::new(Gemini), Box::new(OpenCode)] {
+        for agent in [Box::new(Cursor) as Box<dyn Agent>, Box::new(OpenCode)] {
             assert!(!agent.uses_rpc());
             assert!(agent
                 .rpc_encode_initialize(1, &RpcClientInfo { name: "v", version: "0" })
@@ -1412,10 +1493,10 @@ mod tests {
 
     #[test]
     fn other_agents_do_not_defer_resume_id() {
+        assert!(!Antigravity.defers_resume_id_until_turn_end());
         assert!(!Claude.defers_resume_id_until_turn_end());
         assert!(!Codex.defers_resume_id_until_turn_end());
         assert!(!Cursor.defers_resume_id_until_turn_end());
-        assert!(!Gemini.defers_resume_id_until_turn_end());
         assert!(!OpenCode.defers_resume_id_until_turn_end());
     }
 
@@ -2254,127 +2335,437 @@ mod tests {
         assert_eq!(models[1].id, "openai/gpt-5.3");
     }
 
-    // ── Gemini ──────────────────────────────────────────────────────────
+    // ── Antigravity (ACP) ───────────────────────────────────────────────
 
     #[test]
-    fn gemini_build_args_basic() {
-        // The whole list, so that no flag (--skip-trust, say) gets in unseen:
-        // added accounts trust their workspaces through the env instead.
-        let args = Gemini.build_session_args(&SessionArgs {
-            message: "hello",
-            ..default_args()
-        });
-        assert_eq!(
-            args,
-            ["--output-format", "stream-json", "--yolo", "-p", "hello"]
-        );
-    }
+    fn antigravity_identity_and_models_lead_with_gemini_4_neon() {
+        assert_eq!(AgentKind::parse("antigravity"), AgentKind::Antigravity);
+        assert_eq!(AgentKind::parse("gemini"), AgentKind::Claude);
+        assert!(AgentKind::all().contains(&AgentKind::Antigravity));
 
-    #[test]
-    fn gemini_build_args_plan_mode() {
-        let args = Gemini.build_session_args(&SessionArgs {
-            plan_mode: true,
-            ..default_args()
-        });
-        assert_eq!(
-            args,
-            [
-                "--output-format",
-                "stream-json",
-                "--yolo",
-                "--approval-mode",
-                "plan"
-            ]
-        );
-    }
-
-    #[test]
-    fn gemini_build_args_resume() {
-        let args = Gemini.build_session_args(&SessionArgs {
-            resume_session_id: Some("g-1"),
-            ..default_args()
-        });
-        assert_eq!(
-            args,
-            [
-                "--output-format",
-                "stream-json",
-                "--yolo",
-                "--resume",
-                "g-1"
-            ]
-        );
-    }
-
-    #[test]
-    fn gemini_build_args_model() {
-        let args = Gemini.build_session_args(&SessionArgs {
-            model: Some("pro"),
-            ..default_args()
-        });
-        assert_eq!(
-            args,
-            ["--output-format", "stream-json", "--yolo", "-m", "pro"]
-        );
-    }
-
-    #[test]
-    fn gemini_build_args_with_every_option_keep_their_order() {
-        let args = Gemini.build_session_args(&SessionArgs {
-            plan_mode: true,
-            model: Some("pro"),
-            resume_session_id: Some("g-1"),
-            message: "hello",
-            ..default_args()
-        });
-        assert_eq!(
-            args,
-            [
-                "--output-format",
-                "stream-json",
-                "--yolo",
-                "--approval-mode",
-                "plan",
-                "-m",
-                "pro",
-                "--resume",
-                "g-1",
-                "-p",
-                "hello"
-            ]
-        );
-    }
-
-    #[test]
-    fn gemini_extract_resume_id() {
-        let agent = Gemini;
-        let v = json!({"sessionId":"g-42","type":"init"});
-        assert_eq!(agent.extract_resume_id(&v), Some("g-42".into()));
-    }
-
-    #[test]
-    fn gemini_extract_resume_id_snake_case() {
-        let agent = Gemini;
-        let v = json!({"session_id":"g-43"});
-        assert_eq!(agent.extract_resume_id(&v), Some("g-43".into()));
-    }
-
-    #[test]
-    fn gemini_extract_resume_id_missing() {
-        let agent = Gemini;
-        let v = json!({"type":"message","content":"hi"});
-        assert_eq!(agent.extract_resume_id(&v), None);
-    }
-
-    #[test]
-    fn gemini_capabilities() {
-        let agent = Gemini;
+        let agent = Antigravity;
+        assert_eq!(agent.kind(), AgentKind::Antigravity);
+        assert_eq!(agent.display_name(), "Antigravity");
+        assert_eq!(agent.cli_binary(), "agy");
+        assert_eq!(agent.input_mode(), InputMode::JsonRpcStdio);
+        assert_eq!(agent.build_session_args(&default_args()), vec!["acp"]);
+        assert!(agent.uses_rpc());
+        assert!(agent.persists_across_turns());
+        assert_eq!(agent.abort_strategy(), AbortStrategy::Interrupt);
+        assert!(agent.supports_resume());
+        assert!(agent.supports_model_selection());
         assert!(agent.supports_plan_mode());
-        assert!(!agent.supports_effort());
-        assert!(!agent.supports_skills());
+        assert!(agent.supports_effort());
         assert!(agent.supports_attachments());
+        assert!(agent.supports_skills());
         assert!(!agent.supports_fork());
         assert!(!agent.uses_claude_jsonl());
+
+        let models = agent.available_models();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "gemini-4-neon");
+        assert!(ids.contains(&"gemini-4-hydrogen"));
+        assert!(ids.contains(&"gemini-4-carbon"));
+    }
+
+    #[test]
+    fn antigravity_acp_initialize_authenticate_start_resume() {
+        let agent = Antigravity;
+
+        let init = parse_rpc_frame(
+            &agent
+                .rpc_encode_initialize(
+                    1,
+                    &RpcClientInfo {
+                        name: "verun",
+                        version: "0.17.2",
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(init["jsonrpc"], "2.0");
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert_eq!(init["params"]["clientInfo"]["name"], "verun");
+        assert_eq!(
+            init["params"]["clientCapabilities"]["fs"]["writeTextFile"],
+            false
+        );
+        assert_eq!(init["params"]["clientCapabilities"]["terminal"], false);
+
+        let init_resp = json!({
+            "protocolVersion": 1,
+            "authMethods": [
+                { "id": "oauth-personal", "name": "Log in with Google" },
+                { "id": "gemini-api-key", "name": "Gemini API key" }
+            ]
+        });
+        let auth_oauth = parse_rpc_frame(
+            &agent
+                .rpc_encode_authenticate(2, &init_resp, false)
+                .expect("should encode oauth authenticate")
+                .unwrap(),
+        );
+        assert_eq!(auth_oauth["method"], "authenticate");
+        assert_eq!(auth_oauth["params"]["methodId"], "oauth-personal");
+
+        let auth_key = parse_rpc_frame(
+            &agent
+                .rpc_encode_authenticate(2, &init_resp, true)
+                .expect("should encode api key authenticate")
+                .unwrap(),
+        );
+        assert_eq!(auth_key["params"]["methodId"], "gemini-api-key");
+
+        let no_auth_resp = json!({ "protocolVersion": 1, "authMethods": [] });
+        assert!(agent.rpc_encode_authenticate(2, &no_auth_resp, false).is_none());
+
+        let start = parse_rpc_frame(
+            &agent
+                .rpc_encode_start(
+                    3,
+                    &RpcStartParams {
+                        cwd: "/tmp/wt",
+                        trust_level: crate::policy::TrustLevel::Normal,
+                        model: Some("gemini-4-neon"),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(start["method"], "session/new");
+        assert_eq!(start["params"]["cwd"], "/tmp/wt");
+        assert_eq!(start["params"]["mcpServers"], json!([]));
+
+        let resume = parse_rpc_frame(
+            &agent
+                .rpc_encode_resume(
+                    4,
+                    &RpcResumeParams {
+                        session_id: "ag-sess-1",
+                        cwd: "/tmp/wt",
+                        trust_level: crate::policy::TrustLevel::Normal,
+                        model: Some("gemini-4-neon"),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(resume["params"]["sessionId"], "ag-sess-1");
+        assert_eq!(resume["params"]["cwd"], "/tmp/wt");
+
+        assert_eq!(
+            agent.rpc_parse_session_id(&json!({ "sessionId": "ag-sess-1" })),
+            Some("ag-sess-1".into())
+        );
+        assert!(agent.rpc_is_recoverable_resume_error("session ag-1 not found"));
+        assert!(!agent.rpc_is_recoverable_resume_error("network timeout"));
+    }
+
+    #[test]
+    fn antigravity_acp_config_options_model_effort_and_mode() {
+        let agent = Antigravity;
+        let session_meta = json!({
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "type": "select",
+                    "currentValue": "gemini-4-hydrogen",
+                    "options": [
+                        { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" },
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                    ]
+                },
+                {
+                    "id": "thinking_level",
+                    "category": "thought_level",
+                    "name": "Thinking",
+                    "type": "select",
+                    "currentValue": "medium",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ],
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    { "id": "default", "name": "Default" },
+                    { "id": "auto", "name": "Auto" },
+                    { "id": "plan", "name": "Plan" }
+                ]
+            }
+        });
+
+        let set_model = parse_rpc_frame(
+            &agent
+                .rpc_encode_set_model(10, "s-1", &session_meta, Some("gemini-4-neon"))
+                .expect("should set model")
+                .unwrap(),
+        );
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "gemini-4-neon");
+
+        assert!(agent
+            .rpc_encode_set_model(10, "s-1", &session_meta, Some("gemini-4-hydrogen"))
+            .is_none());
+        assert!(agent
+            .rpc_encode_set_model(10, "s-1", &session_meta, None)
+            .is_none());
+
+        let set_effort = parse_rpc_frame(
+            &agent
+                .rpc_encode_set_effort(11, "s-1", &session_meta, Some("high"))
+                .expect("should set effort")
+                .unwrap(),
+        );
+        assert_eq!(set_effort["method"], "session/set_config_option");
+        assert_eq!(set_effort["params"]["configId"], "thinking_level");
+        assert_eq!(set_effort["params"]["value"], "high");
+
+        let no_thinking_meta = json!({ "configOptions": [] });
+        assert!(agent
+            .rpc_encode_set_effort(11, "s-1", &no_thinking_meta, Some("high"))
+            .is_none());
+
+        let set_plan = parse_rpc_frame(
+            &agent
+                .rpc_encode_set_mode(
+                    12,
+                    "s-1",
+                    &session_meta,
+                    true,
+                    crate::policy::TrustLevel::Normal,
+                )
+                .expect("should set plan mode")
+                .unwrap(),
+        );
+        assert_eq!(set_plan["method"], "session/set_mode");
+        assert_eq!(set_plan["params"]["modeId"], "plan");
+
+        let set_auto = parse_rpc_frame(
+            &agent
+                .rpc_encode_set_mode(
+                    13,
+                    "s-1",
+                    &session_meta,
+                    false,
+                    crate::policy::TrustLevel::FullAuto,
+                )
+                .expect("should set auto mode")
+                .unwrap(),
+        );
+        assert_eq!(set_auto["params"]["modeId"], "auto");
+
+        assert!(agent
+            .rpc_encode_set_mode(
+                14,
+                "s-1",
+                &session_meta,
+                false,
+                crate::policy::TrustLevel::Normal,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn antigravity_acp_prompt_images_cancel_and_turn_response() {
+        let agent = Antigravity;
+        let imgs = vec!["data:image/png;base64,iVBORw0KGgo=".to_string()];
+        let turn = parse_rpc_frame(
+            &agent
+                .rpc_encode_turn(
+                    20,
+                    &RpcTurnParams {
+                        session_id: "s-1",
+                        prompt: "inspect this screenshot",
+                        image_urls: &imgs,
+                        trust_level: crate::policy::TrustLevel::Normal,
+                        model: Some("gemini-4-neon"),
+                        effort: Some("high"),
+                        plan_mode: false,
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(turn["method"], "session/prompt");
+        assert_eq!(turn["params"]["sessionId"], "s-1");
+        assert_eq!(turn["params"]["prompt"][0]["type"], "text");
+        assert_eq!(turn["params"]["prompt"][0]["text"], "inspect this screenshot");
+        assert_eq!(turn["params"]["prompt"][1]["type"], "image");
+        assert_eq!(turn["params"]["prompt"][1]["mimeType"], "image/png");
+        assert_eq!(turn["params"]["prompt"][1]["data"], "iVBORw0KGgo=");
+
+        let cancel = parse_rpc_frame(
+            &agent
+                .rpc_encode_interrupt(21, "s-1", None)
+                .unwrap()
+                .expect("should encode cancel"),
+        );
+        assert_eq!(cancel["method"], "session/cancel");
+        assert!(cancel.get("id").is_none());
+        assert_eq!(cancel["params"]["sessionId"], "s-1");
+
+        let done = agent
+            .rpc_decode_turn_response(&json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 1200,
+                    "outputTokens": 340,
+                    "cachedReadTokens": 800,
+                    "cachedWriteTokens": 50
+                }
+            }))
+            .expect("should produce TurnEnd");
+        match done {
+            crate::stream::OutputItem::TurnEnd {
+                status,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                ..
+            } => {
+                assert_eq!(status, "completed");
+                assert_eq!(input_tokens, Some(1200));
+                assert_eq!(output_tokens, Some(340));
+                assert_eq!(cache_read_tokens, Some(800));
+                assert_eq!(cache_write_tokens, Some(50));
+            }
+            other => panic!("expected TurnEnd, got {other:?}"),
+        }
+
+        let cancelled = agent
+            .rpc_decode_turn_response(&json!({ "stopReason": "cancelled" }))
+            .expect("should produce interrupted TurnEnd");
+        match cancelled {
+            crate::stream::OutputItem::TurnEnd { status, .. } => {
+                assert_eq!(status, "interrupted");
+            }
+            other => panic!("expected TurnEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn antigravity_acp_notifications_approvals_and_skills() {
+        let agent = Antigravity;
+
+        let thought = agent.rpc_decode_notification(
+            "session/update",
+            &json!({ "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking..." } } }),
+        );
+        assert_eq!(thought.len(), 1);
+
+        let text = agent.rpc_decode_notification(
+            "session/update",
+            &json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "hello" } } }),
+        );
+        assert_eq!(text.len(), 1);
+
+        let tool = agent.rpc_decode_notification(
+            "session/update",
+            &json!({ "update": { "sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "Run command", "rawInput": { "CommandLine": "cargo test" } } }),
+        );
+        assert_eq!(tool.len(), 1);
+        match &tool[0] {
+            crate::stream::OutputItem::ToolStart { id, .. } => {
+                assert_eq!(id.as_deref(), Some("tc-1"));
+            }
+            other => panic!("expected ToolStart, got {other:?}"),
+        }
+
+        let usage = agent
+            .rpc_extract_usage(
+                "session/update",
+                &json!({
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "usage": { "inputTokens": 500, "outputTokens": 100, "cachedReadTokens": 200 }
+                    }
+                }),
+            )
+            .expect("should extract usage_update");
+        assert_eq!(usage.input_tokens, 500);
+        assert_eq!(usage.output_tokens, 100);
+        assert_eq!(usage.cached_input_tokens, 200);
+
+        assert!(agent.rpc_is_approval("session/request_permission"));
+        let exec_params = json!({
+            "toolCall": { "toolCallId": "call-1", "kind": "execute", "title": "Run command" },
+            "options": [
+                { "optionId": "allow_once_id", "kind": "allow_once", "name": "Allow" },
+                { "optionId": "reject_once_id", "kind": "reject_once", "name": "Deny" }
+            ]
+        });
+        assert!(agent.rpc_should_auto_approve(
+            crate::policy::TrustLevel::FullAuto,
+            "session/request_permission",
+            &exec_params
+        ));
+        assert!(!agent.rpc_should_auto_approve(
+            crate::policy::TrustLevel::Normal,
+            "session/request_permission",
+            &exec_params
+        ));
+        let question_params = json!({
+            "toolCall": { "toolCallId": "interaction_42", "kind": "other", "title": "Question" },
+            "options": []
+        });
+        assert!(!agent.rpc_should_auto_approve(
+            crate::policy::TrustLevel::FullAuto,
+            "session/request_permission",
+            &question_params
+        ));
+
+        let entry = agent.rpc_build_approval_entry(
+            "s-1",
+            "req-1",
+            "session/request_permission",
+            &exec_params,
+        );
+        assert_eq!(entry.tool_name, "Bash");
+        assert_eq!(entry.tool_use_id.as_deref(), Some("call-1"));
+        let reply = parse_rpc_frame(
+            &agent
+                .rpc_encode_approval_response(
+                    "session/request_permission",
+                    &json!(99),
+                    &crate::task::ApprovalResponse {
+                        behavior: "allow".into(),
+                        updated_input: None,
+                        message: None,
+                    },
+                    &entry.tool_input,
+                )
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(reply["id"], 99);
+        assert_eq!(reply["result"]["outcome"]["optionId"], "allow_once_id");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(home.join(".gemini/config/skills/global-skill")).unwrap();
+        std::fs::write(
+            home.join(".gemini/config/skills/global-skill/SKILL.md"),
+            "---\nname: global-skill\ndescription: From config\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".agents/skills/repo-skill")).unwrap();
+        std::fs::write(
+            repo.join(".agents/skills/repo-skill/SKILL.md"),
+            "---\nname: repo-skill\ndescription: From repo\n---\nbody\n",
+        )
+        .unwrap();
+        let skills = agent.discover_skills(Some(&repo), &home);
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["global-skill", "repo-skill"]);
     }
 
     // ── All agents have non-empty basics ────────────────────────────────

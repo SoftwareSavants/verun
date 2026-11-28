@@ -94,10 +94,10 @@ describe('ipc', () => {
 
     test('createSessionHandoff sends model and account null by default', async () => {
       vi.mocked(invoke).mockResolvedValueOnce({ session: { id: 's2' }, attachment: { hash: 'h' } })
-      await ipc.createSessionHandoff('s1', 'gemini')
+      await ipc.createSessionHandoff('s1', 'antigravity')
       expect(invoke).toHaveBeenCalledWith('create_session_handoff', {
         sourceSessionId: 's1',
-        targetAgentType: 'gemini',
+        targetAgentType: 'antigravity',
         model: null,
         account: null,
       })

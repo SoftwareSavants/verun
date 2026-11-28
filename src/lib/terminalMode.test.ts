@@ -37,7 +37,7 @@ describe('canUseTerminalView', () => {
 
   test('false for non-claude agents', () => {
     expect(canUseTerminalView(session({ agentType: 'codex' }))).toBe(false)
-    expect(canUseTerminalView(session({ agentType: 'gemini' }))).toBe(false)
+    expect(canUseTerminalView(session({ agentType: 'antigravity' }))).toBe(false)
   })
 
   test('false for null / undefined session', () => {

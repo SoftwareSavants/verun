@@ -84,6 +84,11 @@ pub enum RpcEvent {
         method: String,
         params: Value,
     },
+    /// A turn request (e.g. ACP `session/prompt`) resolved with a result
+    /// payload that carries turn completion (`stopReason`, `usage`). Routed
+    /// through the event queue so all prior `session/update` notifications are
+    /// flushed before `TurnEnd`.
+    PromptCompleted { result: Value },
     /// The reader saw EOF or a transport error. After this event is emitted,
     /// every pending request is failed with [`JsonRpcError::transport`].
     ReaderClosed { reason: Option<String> },

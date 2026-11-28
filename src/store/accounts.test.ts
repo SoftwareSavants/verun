@@ -183,7 +183,7 @@ describe('accounts store', () => {
 
       expect(liveAccountsFor('claude').map(a => a.id)).toEqual(['a1', 'a4'])
       expect(liveAccountsFor('codex').map(a => a.id)).toEqual(['a3'])
-      expect(liveAccountsFor('gemini')).toEqual([])
+      expect(liveAccountsFor('antigravity')).toEqual([])
     })
 
     test('accountById finds an account, removed or not', () => {
@@ -226,7 +226,7 @@ describe('accounts store', () => {
 
       expect(defaultIdentity('claude')?.email).toBe('me@home.dev')
       expect(defaultIdentity('codex')?.status).toBe('signedOut')
-      expect(defaultIdentity('gemini')).toBeUndefined()
+      expect(defaultIdentity('antigravity')).toBeUndefined()
     })
 
     test('selectors follow the store', () => {

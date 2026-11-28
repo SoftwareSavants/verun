@@ -1036,7 +1036,7 @@ pub async fn send_message(
 
 /// Pre-warm a persistent-agent session by spawning its CLI in the background
 /// so the first `send_message` doesn't pay the boot cost. Best-effort: no-op
-/// for non-persistent agents (Codex/Gemini/Cursor), already-warm sessions, or
+/// for non-persistent agents (Cursor/OpenCode), already-warm sessions, or
 /// any failure — the normal spawn path will take over on the next send.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -4636,7 +4636,7 @@ mod tests {
 
     impl crate::agent::Agent for FullySpecifiedAgent {
         fn kind(&self) -> crate::agent::AgentKind {
-            crate::agent::AgentKind::Gemini
+            crate::agent::AgentKind::Antigravity
         }
         fn display_name(&self) -> &'static str {
             "Fake"

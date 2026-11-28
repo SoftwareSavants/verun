@@ -96,13 +96,13 @@ describe('ProjectAccountsSettings', () => {
       accounts: [
         acme,
         work,
-        // Nothing to choose from: the only account of Gemini is gone.
-        makeAccount({ id: 'g1', agentType: 'gemini', label: 'Old', removedAt: 5 }),
+        // Nothing to choose from: the only account of Antigravity is gone.
+        makeAccount({ id: 'g1', agentType: 'antigravity', label: 'Old', removedAt: 5 }),
       ],
     })
 
     expect(screen.getAllByRole('combobox').map((s) => s.getAttribute('aria-label'))).toEqual(['Claude Code', 'Codex'])
-    expect(screen.queryByRole('combobox', { name: 'Gemini CLI' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: 'Antigravity' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: 'Cursor' })).toBeNull()
   })
 

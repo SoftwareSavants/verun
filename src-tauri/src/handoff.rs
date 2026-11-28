@@ -857,7 +857,7 @@ mod tests {
         async fn packet_and_transcript_file_carry_the_conversation() {
             let pool = seeded(conversation()).await;
             let dir = tempfile::tempdir().unwrap();
-            let h = prepare_handoff(&pool, "s-001", "gemini", None, None, dir.path())
+            let h = prepare_handoff(&pool, "s-001", "antigravity", None, None, dir.path())
                 .await
                 .unwrap();
             let path = h.transcript_path.clone().expect("transcript written");
@@ -867,7 +867,7 @@ mod tests {
             assert!(file.contains("add retries") && file.contains("Added retries to fetch."));
             assert!(h.packet.text.contains("add retries"));
             assert!(h.packet.text.contains(&*path.to_string_lossy()));
-            assert!(h.packet.text.contains("Gemini CLI"));
+            assert!(h.packet.text.contains("Antigravity"));
             assert_eq!(h.packet.included_turns, 1);
         }
 

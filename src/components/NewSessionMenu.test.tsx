@@ -20,7 +20,7 @@ vi.mock('../store/agents', () => ({
     },
     { id: 'codex', name: 'Codex', installed: true, models: [{ id: 'gpt', label: 'GPT', description: 'Coding' }] },
     { id: 'cursor', name: 'Cursor', installed: true, models: [] },
-    { id: 'gemini', name: 'Gemini CLI', installed: false, models: [] },
+    { id: 'antigravity', name: 'Antigravity', installed: false, models: [] },
   ],
 }))
 

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 vi.mock('../store/agents', () => ({ agents: [
   { id: 'claude', name: 'Claude Code', installed: true, cliVersion: '1.0.0', supportsModelSelection: true, models: [{ id: 'opus', label: 'Opus', description: 'Deep work' }, { id: 'future', label: 'Future', description: '', minVersion: '9.0.0' }] },
   { id: 'codex', name: 'Codex', installed: true, supportsModelSelection: true, models: [{ id: 'gpt', label: 'GPT', description: 'Coding' }] },
-  { id: 'gemini', name: 'Gemini', installed: false, models: [] },
+  { id: 'antigravity', name: 'Antigravity', installed: false, models: [] },
   { id: 'cursor', name: 'Cursor', installed: true, supportsModelSelection: false, models: [] },
 ] }))
 import { HarnessModelPicker } from './HarnessModelPicker'
@@ -24,7 +24,7 @@ test('browsing harnesses only commits a choice when a model is selected', () => 
 test('uninstalled harnesses and models requiring newer CLIs cannot be selected', () => {
   render(() => <HarnessModelPicker agent="claude" onPick={() => {}} />)
   fireEvent.click(screen.getByRole('button', { name: 'Choose model: Opus' }))
-  expect((screen.getByRole('button', { name: /Gemini/ }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole('button', { name: /Antigravity/ }) as HTMLButtonElement).disabled).toBe(true)
   expect((screen.getByRole('button', { name: /Future/ }) as HTMLButtonElement).disabled).toBe(true)
 })
 test('harnesses without model selection use their CLI default', () => {
@@ -118,7 +118,7 @@ describe('<HarnessModelPicker /> with accounts', () => {
 
     openPicker('Choose model: Opus · Beta')
 
-    expect(harnessRows()).toEqual(['Claude Code · Beta', 'Claude Code · Default', 'Claude Code · Acme', 'Codex', 'Gemini', 'Cursor'])
+    expect(harnessRows()).toEqual(['Claude Code · Beta', 'Claude Code · Default', 'Claude Code · Acme', 'Codex', 'Antigravity', 'Cursor'])
   })
 
   test('Default leads for a project that uses none', () => {
@@ -126,7 +126,7 @@ describe('<HarnessModelPicker /> with accounts', () => {
 
     openPicker()
 
-    expect(harnessRows()).toEqual(['Claude Code · Default', 'Claude Code · Acme', 'Claude Code · Beta', 'Codex', 'Gemini', 'Cursor'])
+    expect(harnessRows()).toEqual(['Claude Code · Default', 'Claude Code · Acme', 'Claude Code · Beta', 'Codex', 'Antigravity', 'Cursor'])
   })
 
   test('accounts of another harness give this one no rows', () => {
@@ -135,7 +135,7 @@ describe('<HarnessModelPicker /> with accounts', () => {
 
     openPicker()
 
-    expect(harnessRows()).toEqual(['Claude Code', 'Codex · Default', 'Codex · Work', 'Gemini', 'Cursor'])
+    expect(harnessRows()).toEqual(['Claude Code', 'Codex · Default', 'Codex · Work', 'Antigravity', 'Cursor'])
   })
 
   test('an account has its color, Default has none', () => {

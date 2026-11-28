@@ -120,7 +120,7 @@ const agent = (id: AgentInfo['id'], name: string, installed = true) => ({ id, na
 
 describe('<TaskPanel /> session handoff', () => {
   beforeEach(() => {
-    setAgents([agent('claude', 'Claude Code'), agent('codex', 'Codex'), agent('gemini', 'Gemini CLI'), agent('cursor', 'Cursor', false)])
+    setAgents([agent('claude', 'Claude Code'), agent('codex', 'Codex'), agent('antigravity', 'Antigravity'), agent('cursor', 'Cursor', false)])
   })
 
   test('right-clicking a session tab offers one Hand off item', async () => {

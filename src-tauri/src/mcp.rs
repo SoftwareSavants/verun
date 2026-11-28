@@ -5665,7 +5665,7 @@ mod tests {
         let ctx = handoff_ctx(Some(tx)).await;
         let resp = dispatch(
             &ctx,
-            call_handoff(json!({ "target_agent_type": "gemini", "session_id": "s-prev" })),
+            call_handoff(json!({ "target_agent_type": "antigravity", "session_id": "s-prev" })),
         )
         .await;
         assert!(resp.error.is_none(), "{:?}", resp.error);

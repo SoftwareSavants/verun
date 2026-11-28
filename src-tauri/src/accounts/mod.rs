@@ -460,7 +460,7 @@ mod tests {
     }
 
     /// The harnesses that name their sessions through Claude's Haiku.
-    const OTHER_HARNESSES: [&str; 5] = ["codex", "cursor", "gemini", "grok", "opencode"];
+    const OTHER_HARNESSES: [&str; 5] = ["antigravity", "codex", "cursor", "grok", "opencode"];
 
     #[test]
     fn title_account_claude_session_uses_its_account() {

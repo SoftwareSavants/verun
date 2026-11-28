@@ -570,7 +570,6 @@ fn parse_sdk_event_value(v: &serde_json::Value) -> Vec<OutputItem> {
         // -- Result (turn completed) --
         // Text is already delivered via stream_event deltas; skip result.result to avoid duplication.
         "result" => {
-            // Claude/Cursor use `subtype`, Gemini uses `status` at top level
             let status_str = v
                 .get("subtype")
                 .and_then(|s| s.as_str())
@@ -604,8 +603,7 @@ fn parse_sdk_event_value(v: &serde_json::Value) -> Vec<OutputItem> {
                 "completed"
             };
             let cost = v.get("total_cost_usd").and_then(|c| c.as_f64());
-            // Claude/Cursor: `usage`, Gemini: `stats`
-            let usage = v.get("usage").or_else(|| v.get("stats"));
+            let usage = v.get("usage");
             // Claude: snake_case, Cursor: camelCase
             let input_tokens = usage
                 .and_then(|u| u.get("input_tokens").or_else(|| u.get("inputTokens")))
@@ -916,7 +914,7 @@ fn parse_sdk_event_value(v: &serde_json::Value) -> Vec<OutputItem> {
                     vec![OutputItem::ToolStart { tool, input, id: None }]
                 }
             } else {
-                // Gemini format: { type: "tool_use", tool_name, tool_id, parameters }
+                // Generic `{ type: "tool_use", tool_name, parameters }` shape
                 let tool = v
                     .get("tool_name")
                     .and_then(|t| t.as_str())
@@ -968,35 +966,6 @@ fn parse_sdk_event_value(v: &serde_json::Value) -> Vec<OutputItem> {
         }
 
         "step_start" => vec![],
-
-        // ── Gemini CLI event format ──────────────────────────────────────
-        "message" => {
-            let role = v.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            if role != "assistant" {
-                return vec![];
-            }
-            match v.get("content").and_then(|c| c.as_str()) {
-                Some(text) if !text.is_empty() => vec![OutputItem::Text {
-                    text: text.to_string(),
-                }],
-                _ => vec![],
-            }
-        }
-
-        "tool_result" if v.get("tool_id").is_some() => {
-            // Gemini format: { type: "tool_result", tool_id, status, output }
-            let output = v
-                .get("output")
-                .and_then(|o| o.as_str())
-                .unwrap_or("")
-                .to_string();
-            let is_error = v.get("status").and_then(|s| s.as_str()) == Some("error");
-            vec![OutputItem::ToolResult {
-                text: output,
-                is_error,
-                tool_use_id: None,
-            }]
-        }
 
         _ => vec![],
     }
@@ -2213,6 +2182,8 @@ pub async fn stream_and_capture_rpc(
     // `abort_message`. The stream loop clears it on `turn/completed` so the
     // next abort cannot target a stale (already-finished) turn id.
     current_turn_id: Arc<TokioMutex<Option<String>>>,
+    // Live task trust level, checked on incoming RPC approval requests.
+    trust_level: Arc<std::sync::atomic::AtomicU8>,
     // Worktree path — used to persist Codex plan-mode proposals as markdown
     // under `<worktree>/.verun/plans/` so restoring the session can re-open
     // them via the existing `planFilePathForSession` flow.
@@ -2355,6 +2326,27 @@ pub async fn stream_and_capture_rpc(
                             &method,
                             &params,
                         );
+                        let current_trust = crate::policy::TrustLevel::from_atomic(&trust_level);
+                        if agent.rpc_should_auto_approve(current_trust, &method, &params) {
+                            let allow_resp = ApprovalResponse {
+                                behavior: "allow".to_string(),
+                                updated_input: None,
+                                message: None,
+                            };
+                            if let Some(Ok(bytes)) = agent.rpc_encode_approval_response(
+                                &method,
+                                &id,
+                                &allow_resp,
+                                &entry.tool_input,
+                            ) {
+                                let mut guard = stdin.lock().await;
+                                if let Some(writer) = guard.as_mut() {
+                                    let _ = writer.write_all(&bytes).await;
+                                    let _ = writer.flush().await;
+                                }
+                            }
+                            continue;
+                        }
                         // The responder task encodes the decision after the
                         // entry has been removed from the meta map, so capture
                         // the tool_input up front. Some agents (Grok) stash
@@ -2413,6 +2405,51 @@ pub async fn stream_and_capture_rpc(
                                 );
                             }
                         });
+                    }
+                    crate::agent::rpc::RpcEvent::PromptCompleted { result } => {
+                        if let Some(raw_item) = agent.rpc_decode_turn_response(&result) {
+                            let item = patch_turn_end_with_usage(raw_item, &last_token_usage);
+                            if let OutputItem::TurnEnd { error: ref err, .. } = item {
+                                if err.is_some() {
+                                    last_error.clone_from(err);
+                                }
+                            }
+                            push_coalesced(&mut buffer, item);
+                            flush_buffer(
+                                &app,
+                                &session_id,
+                                &mut buffer,
+                                &db_tx,
+                                &mut total_persisted,
+                            );
+                            last_flush = Instant::now();
+                            let (status, error) = turn_end_session_status(&last_error);
+                            let _ = db_tx
+                                .send(DbWrite::UpdateSessionStatus {
+                                    id: session_id.clone(),
+                                    status: status.to_string(),
+                                })
+                                .await;
+                            let _ = app.emit(
+                                "session-status",
+                                SessionStatusEvent {
+                                    session_id: session_id.clone(),
+                                    status: status.to_string(),
+                                    error,
+                                },
+                            );
+                            let _ = app.emit(
+                                "git-local-changed",
+                                GitStatusChangedEvent {
+                                    task_id: task_id.clone(),
+                                    remote_likely_changed: true,
+                                },
+                            );
+                            last_error = None;
+                            last_token_usage = None;
+                            *current_turn_id.lock().await = None;
+                            busy.store(false, Ordering::SeqCst);
+                        }
                     }
                     crate::agent::rpc::RpcEvent::ReaderClosed { reason } => {
                         if let Some(r) = reason {

@@ -447,7 +447,7 @@ mod tests {
     use super::*;
     use crate::accounts::secrets::{LockedKeychain, MemorySecretStore};
     use crate::agent::{
-        AccountProfile, Claude, Codex, Gemini, InputMode, ModelOption, SessionArgs,
+        AccountProfile, Antigravity, Claude, Codex, InputMode, ModelOption, SessionArgs,
     };
 
     // -- Fixtures --
@@ -475,10 +475,10 @@ mod tests {
         }
     }
 
-    /// The Gemini account `id`, at `/acc/<id>` like the others.
-    fn gemini_account(id: &str, env: Vec<AccountEnvVar>) -> Account {
+    /// The Antigravity account `id`, at `/acc/<id>` like the others.
+    fn antigravity_account(id: &str, env: Vec<AccountEnvVar>) -> Account {
         Account {
-            agent_type: "gemini".into(),
+            agent_type: "antigravity".into(),
             ..account(id, env)
         }
     }
@@ -758,19 +758,16 @@ mod tests {
     }
 
     #[test]
-    fn account_env_trusts_the_workspaces_of_a_gemini_account() {
-        // A new Gemini home trusts no folder, and a headless run in a folder it
-        // does not trust stops, so every added account says it trusts its
-        // workspaces. The var comes after the home and before the account's own.
-        let account = gemini_account("g1", vec![plain("GEMINI_API_KEY", "key-one")]);
+    fn account_env_sets_file_storage_for_an_antigravity_account() {
+        let account = antigravity_account("g1", vec![plain("GEMINI_API_KEY", "key-one")]);
 
-        let patch = account_env(&Gemini, &account, &MemorySecretStore::default()).unwrap();
+        let patch = account_env(&Antigravity, &account, &MemorySecretStore::default()).unwrap();
 
         assert_eq!(
             patch.set,
             pairs(&[
-                ("GEMINI_CLI_HOME", "/acc/g1"),
-                ("GEMINI_CLI_TRUST_WORKSPACE", "true"),
+                ("GEMINI_HOME", "/acc/g1"),
+                ("AGY_ACP_FORCE_FILE_STORAGE", "1"),
                 ("GEMINI_API_KEY", "key-one"),
             ])
         );
@@ -1006,20 +1003,16 @@ mod tests {
     }
 
     #[test]
-    fn session_env_trusts_workspaces_for_an_added_gemini_account_only() {
+    fn session_env_sets_file_storage_for_an_added_antigravity_account_only() {
         let secrets = MemorySecretStore::default();
-        let g1 = gemini_account("g1", vec![]);
+        let g1 = antigravity_account("g1", vec![]);
 
-        // The session's own account, and the project's account reaching the
-        // `gemini` that a session of another harness runs itself.
-        let own = session_env("gemini", Some(&g1), &[], &secrets).unwrap();
+        let own = session_env("antigravity", Some(&g1), &[], &secrets).unwrap();
         let other = session_env("claude", None, std::slice::from_ref(&g1), &secrets).unwrap();
-        assert!(sets(&own, "GEMINI_CLI_TRUST_WORKSPACE", "true"));
-        assert!(sets(&other, "GEMINI_CLI_TRUST_WORKSPACE", "true"));
+        assert!(sets(&own, "AGY_ACP_FORCE_FILE_STORAGE", "1"));
+        assert!(sets(&other, "AGY_ACP_FORCE_FILE_STORAGE", "1"));
 
-        // A Default Gemini session keeps the env it inherited, as for the other
-        // harnesses.
-        let default = session_env("gemini", None, &[g1], &secrets).unwrap();
+        let default = session_env("antigravity", None, &[g1], &secrets).unwrap();
         assert_eq!(default, EnvPatch::default());
     }
 

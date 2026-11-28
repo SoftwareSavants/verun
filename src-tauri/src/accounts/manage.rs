@@ -1033,9 +1033,9 @@ mod tests {
         }
     }
 
-    fn new_gemini(label: &str) -> NewAccountInput {
+    fn new_antigravity(label: &str) -> NewAccountInput {
         NewAccountInput {
-            agent_type: "gemini".into(),
+            agent_type: "antigravity".into(),
             ..new_claude(label)
         }
     }
@@ -1842,14 +1842,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_gemini_account_refuses_the_vars_verun_sets_for_it() {
-        // The home var would re-point the account, and the trust var would let
-        // an account undo what lets its sessions run in the worktrees.
+    async fn create_antigravity_account_refuses_the_vars_verun_sets_for_it() {
         let lab = Lab::new().await;
 
-        for key in ["GEMINI_CLI_HOME", "GEMINI_CLI_TRUST_WORKSPACE"] {
+        for key in ["GEMINI_HOME", "AGY_ACP_FORCE_FILE_STORAGE"] {
             let env = vec![plain_in(key, "x")];
-            let result = lab.create("g1", with_env(new_gemini("Acme"), env)).await;
+            let result = lab
+                .create("g1", with_env(new_antigravity("Acme"), env))
+                .await;
             assert_eq!(
                 invalid_message(result),
                 format!("{key} is reserved for Verun."),

@@ -526,7 +526,10 @@ mod tests {
             terminal_command("claude", &["auth", "login"]),
             "exec claude 'auth' 'login'"
         );
-        assert_eq!(terminal_command("gemini", &[]), "exec gemini");
+        assert_eq!(
+            terminal_command("agy", &["acp", "--login"]),
+            "exec agy 'acp' '--login'"
+        );
         // An arg is one word to the shell, whatever is in it.
         assert_eq!(
             terminal_command("x", &["it's", "two words", "a;b"]),

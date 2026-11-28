@@ -563,7 +563,7 @@ pub struct ActiveProcess {
     /// request — so any change forces a respawn.
     pub current_thinking_mode: bool,
     pub current_fast_mode: bool,
-    /// RPC session/thread id (Codex app-server thread, Grok ACP session).
+    /// RPC session/thread id (Codex app-server thread, Antigravity/Grok ACP session).
     /// `None` for non-RPC agents. Captured from the start-session response.
     pub rpc_session_id: Option<String>,
     /// Request-id → response-oneshot map for the RPC session. `None` for
@@ -574,9 +574,16 @@ pub struct ActiveProcess {
     pub rpc_next_id: Option<Arc<AtomicI64>>,
     /// RPC turn id for the currently-in-flight turn, when the protocol exposes
     /// one (Codex sets it from the `turn/start` response for `turn/interrupt`;
-    /// Grok leaves it `None` and cancels by session id). `None` when no turn is
+    /// ACP agents leave it `None` and cancel by session id). `None` when no turn is
     /// running (idle, pre-warm, or after turn end).
     pub rpc_current_turn_id: Option<Arc<TokioMutex<Option<String>>>>,
+    /// Event sink feeding `stream_and_capture_rpc`, used to route turn-end
+    /// `session/prompt` responses in strict order behind buffered notifications.
+    pub rpc_events_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::agent::rpc::RpcEvent>>,
+    /// Latest session metadata returned by `session/new`, `session/resume`, or
+    /// `session/set_config_option` (`configOptions`, `modes`). Used by ACP
+    /// agents (e.g. Antigravity) to apply model/effort/mode changes cleanly.
+    pub rpc_session_meta: Option<Arc<TokioMutex<serde_json::Value>>>,
 }
 
 /// session_id → currently running claude process (only while processing a message)
@@ -1612,6 +1619,10 @@ pub async fn send_message(
                 pending: crate::agent::rpc::PendingRpcResponses,
                 next_id: Arc<AtomicI64>,
                 current_turn_id: Arc<TokioMutex<Option<String>>>,
+                events_tx: tokio::sync::mpsc::UnboundedSender<crate::agent::rpc::RpcEvent>,
+                session_meta: Arc<TokioMutex<serde_json::Value>>,
+                send_set_model: bool,
+                send_set_mode: bool,
             },
             Respawn,
             Spawn,
@@ -1651,9 +1662,16 @@ pub async fn send_message(
                             .to_string()
                     })?;
                     let current_turn_id = entry.rpc_current_turn_id.clone().ok_or_else(|| {
-                        "Codex RPC session missing current-turn slot — cannot reuse process"
-                            .to_string()
+                        "RPC session missing current-turn slot — cannot reuse process".to_string()
                     })?;
+                    let events_tx = entry.rpc_events_tx.clone().ok_or_else(|| {
+                        "RPC session missing event sink — cannot reuse process".to_string()
+                    })?;
+                    let session_meta = entry.rpc_session_meta.clone().ok_or_else(|| {
+                        "RPC session missing metadata slot — cannot reuse process".to_string()
+                    })?;
+                    let send_set_mode = entry.current_permission_mode != want_mode;
+                    let send_set_model = entry.current_model != model;
                     entry.current_permission_mode = want_mode.to_string();
                     entry.current_model.clone_from(&model);
                     FastPath::GoRpc {
@@ -1663,6 +1681,10 @@ pub async fn send_message(
                         pending,
                         next_id,
                         current_turn_id,
+                        events_tx,
+                        session_meta,
+                        send_set_model,
+                        send_set_mode,
                     }
                 } else {
                     let sync = mode_sync(
@@ -1787,6 +1809,10 @@ pub async fn send_message(
                 pending,
                 next_id,
                 current_turn_id,
+                events_tx,
+                session_meta,
+                send_set_model,
+                send_set_mode,
             } => {
                 use crate::agent::rpc;
                 persist_verun_user_message(
@@ -1817,6 +1843,23 @@ pub async fn send_message(
                 );
 
                 let effort = effort_from_flags(thinking_mode, fast_mode);
+                if send_set_model || send_set_mode {
+                    let mut meta = session_meta.lock().await;
+                    apply_rpc_session_config(
+                        &*agent,
+                        &stdin,
+                        &pending,
+                        &next_id,
+                        &thread_id,
+                        &mut meta,
+                        if send_set_model { model.as_deref() } else { None },
+                        if send_set_model { effort.as_deref() } else { None },
+                        send_set_mode,
+                        plan_mode,
+                        trust_level,
+                    )
+                    .await?;
+                }
                 let prompt = agent_prompt(&message, &attachments);
                 let image_urls = prompt.image_data_urls();
                 let turn_id = rpc::next_request_id(&next_id);
@@ -1848,6 +1891,7 @@ pub async fn send_message(
                     agent.kind(),
                     busy.clone(),
                     current_turn_id.clone(),
+                    events_tx,
                     turn_rx,
                 );
                 let _ = db_tx
@@ -2779,9 +2823,9 @@ async fn spawn_rpc_session(
     let pending = rpc::new_pending_rpc_responses();
     let next_id = Arc::new(AtomicI64::new(1));
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<rpc::RpcEvent>();
-    rpc::spawn_reader(stdout, pending.clone(), events_tx);
+    rpc::spawn_reader(stdout, pending.clone(), events_tx.clone());
 
-    // -- 1. initialize + initialized --
+    // -- 1. initialize + optional initialized + optional authenticate --
     let init_id = rpc::next_request_id(&next_id);
     let init_bytes = agent.rpc_encode_initialize(
         init_id,
@@ -2790,18 +2834,32 @@ async fn spawn_rpc_session(
             version: env!("CARGO_PKG_VERSION"),
         },
     )?;
-    rpc::call(&stdin, &pending, init_id, &init_bytes)
+    let init_result = rpc::call(&stdin, &pending, init_id, &init_bytes)
         .await
-        .map_err(|e| format!("rpc initialize failed: {e}"))?;
+        .map_err(|e| format!("rpc initialize failed: {}", e.detail()))?;
     // Some protocols (Codex app-server) require an `initialized` notification
-    // after `initialize`; others (Grok ACP) do not.
+    // after `initialize`; others (ACP) do not.
     if let Some(initialized) = agent.rpc_encode_initialized() {
         rpc::write_frame(&stdin, &initialized?).await?;
     }
+    // Some ACP servers (Antigravity) require an eager `authenticate` call
+    // before opening a session so they select the right credential source.
+    let has_api_key = child_env_has_api_key(&account_env, &*agent);
+    let auth_id = rpc::next_request_id(&next_id);
+    if let Some(auth_frame) = agent.rpc_encode_authenticate(auth_id, &init_result, has_api_key) {
+        let auth_bytes = auth_frame?;
+        if let Err(err) = rpc::call(&stdin, &pending, auth_id, &auth_bytes).await {
+            return Err(format!(
+                "{} authentication failed: {} (run `agy acp --login` to sign in)",
+                agent.display_name(),
+                err.detail()
+            ));
+        }
+    }
 
-    // -- 2. thread/start (with thread/resume fallback on recoverable err) --
+    // -- 2. start/resume session (with fallback on recoverable err) --
     let resume = resume_session_id.as_deref().filter(|s| !s.is_empty());
-    let thread_id: String = if let Some(rid) = resume {
+    let (thread_id, mut start_meta): (String, serde_json::Value) = if let Some(rid) = resume {
         let rid_owned = rid.to_string();
         let resume_id = rpc::next_request_id(&next_id);
         let resume_bytes = agent.rpc_encode_resume(
@@ -2814,7 +2872,10 @@ async fn spawn_rpc_session(
             },
         )?;
         match rpc::call(&stdin, &pending, resume_id, &resume_bytes).await {
-            Ok(_) => rid_owned,
+            Ok(meta) => {
+                let id = agent.rpc_parse_session_id(&meta).unwrap_or(rid_owned);
+                (id, meta)
+            }
             Err(err) if agent.rpc_is_recoverable_resume_error(&err.message) => {
                 eprintln!(
                     "[verun][rpc][{session_id}] resume recoverable, falling back to new session: {err}"
@@ -2830,7 +2891,13 @@ async fn spawn_rpc_session(
                 )
                 .await?
             }
-            Err(err) => return Err(format!("codex thread/resume failed: {err}")),
+            Err(err) => {
+                return Err(format!(
+                    "{} session resume failed: {}",
+                    agent.display_name(),
+                    err.detail()
+                ));
+            }
         }
     } else {
         start_new_rpc_session(
@@ -2844,6 +2911,24 @@ async fn spawn_rpc_session(
         )
         .await?
     };
+
+    // -- 2b. post-start ACP configuration (model, effort, mode) --
+    let initial_effort = effort_from_flags(thinking_mode, fast_mode);
+    apply_rpc_session_config(
+        &*agent,
+        &stdin,
+        &pending,
+        &next_id,
+        &thread_id,
+        &mut start_meta,
+        model.as_deref(),
+        initial_effort.as_deref(),
+        true,
+        plan_mode,
+        trust_level,
+    )
+    .await?;
+    let session_meta = Arc::new(TokioMutex::new(start_meta));
 
     // Persist the thread id immediately — no waiting for turn end.
     let _ = db_tx
@@ -2896,6 +2981,7 @@ async fn spawn_rpc_session(
             agent.kind(),
             busy.clone(),
             current_turn_id.clone(),
+            events_tx.clone(),
             turn_rx,
         );
     }
@@ -2926,7 +3012,7 @@ async fn spawn_rpc_session(
             task_id: task_id.clone(),
             stdin: stdin.clone(),
             busy: busy.clone(),
-            trust_level: trust_level_atom,
+            trust_level: trust_level_atom.clone(),
             kind,
             current_permission_mode: want_permission_mode(&*agent, trust_level, plan_mode)
                 .to_string(),
@@ -2937,6 +3023,8 @@ async fn spawn_rpc_session(
             rpc_pending: Some(pending),
             rpc_next_id: Some(next_id),
             rpc_current_turn_id: Some(current_turn_id.clone()),
+            rpc_events_tx: Some(events_tx),
+            rpc_session_meta: Some(session_meta),
         },
     );
 
@@ -2954,6 +3042,7 @@ async fn spawn_rpc_session(
     let monitor_busy = busy.clone();
     let monitor_stdin = stdin;
     let monitor_current_turn_id = current_turn_id;
+    let monitor_trust = trust_level_atom;
     tokio::spawn(async move {
         let wt_for_hooks = monitor_wt.clone();
         let (rpc_app, rpc_sid, rpc_tid, rpc_db_tx, rpc_wt) = (
@@ -2976,6 +3065,7 @@ async fn spawn_rpc_session(
                 rpc_db_tx,
                 &*monitor_agent,
                 monitor_current_turn_id,
+                monitor_trust,
                 rpc_wt.into(),
             )
             .await
@@ -3071,6 +3161,29 @@ async fn spawn_rpc_session(
     Ok(())
 }
 
+/// Whether the spawned child environment will carry any of the agent's
+/// `api_key_vars` (accounting for account `EnvPatch` overrides and scrubs).
+fn child_env_has_api_key(
+    account_env: &crate::accounts::env::EnvPatch,
+    agent: &dyn crate::agent::Agent,
+) -> bool {
+    let Some(profile) = agent.account_profile() else {
+        return false;
+    };
+    profile.api_key_vars.iter().any(|var| {
+        if let Some((_, val)) = account_env.set.iter().rev().find(|(k, _)| k == var) {
+            return !val.trim().is_empty();
+        }
+        if account_env.remove.iter().any(|k| k == var) {
+            return false;
+        }
+        std::env::var(var)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
 async fn start_new_rpc_session(
     agent: &dyn crate::agent::Agent,
     stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
@@ -3079,7 +3192,7 @@ async fn start_new_rpc_session(
     worktree_path: &str,
     trust_level: TrustLevel,
     model: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, serde_json::Value), String> {
     use crate::agent::rpc;
     let req_id = rpc::next_request_id(next_id);
     let bytes = agent.rpc_encode_start(
@@ -3092,15 +3205,98 @@ async fn start_new_rpc_session(
     )?;
     let result = rpc::call(stdin, pending, req_id, &bytes)
         .await
-        .map_err(|e| format!("rpc start session failed: {e}"))?;
-    agent
+        .map_err(|e| format!("rpc start session failed: {}", e.detail()))?;
+    let sid = agent
         .rpc_parse_session_id(&result)
-        .ok_or_else(|| "rpc start response missing session id".to_string())
+        .ok_or_else(|| "rpc start response missing session id".to_string())?;
+    Ok((sid, result))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_rpc_session_config(
+    agent: &dyn crate::agent::Agent,
+    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+    pending: &crate::agent::rpc::PendingRpcResponses,
+    next_id: &AtomicI64,
+    rpc_session_id: &str,
+    session_meta: &mut serde_json::Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+    apply_mode: bool,
+    plan_mode: bool,
+    trust_level: TrustLevel,
+) -> Result<(), String> {
+    use crate::agent::rpc;
+
+    let model_req_id = rpc::next_request_id(next_id);
+    if let Some(frame_res) =
+        agent.rpc_encode_set_model(model_req_id, rpc_session_id, session_meta, model)
+    {
+        let bytes = frame_res?;
+        let resp = rpc::call(stdin, pending, model_req_id, &bytes)
+            .await
+            .map_err(|e| format!("{} set model failed: {}", agent.display_name(), e.detail()))?;
+        if let Some(new_opts) = resp.get("configOptions") {
+            if let Some(obj) = session_meta.as_object_mut() {
+                obj.insert("configOptions".to_string(), new_opts.clone());
+            }
+        }
+    }
+
+    let effort_req_id = rpc::next_request_id(next_id);
+    if let Some(frame_res) =
+        agent.rpc_encode_set_effort(effort_req_id, rpc_session_id, session_meta, effort)
+    {
+        let bytes = frame_res?;
+        let resp = rpc::call(stdin, pending, effort_req_id, &bytes)
+            .await
+            .map_err(|e| format!("{} set effort failed: {}", agent.display_name(), e.detail()))?;
+        if let Some(new_opts) = resp.get("configOptions") {
+            if let Some(obj) = session_meta.as_object_mut() {
+                obj.insert("configOptions".to_string(), new_opts.clone());
+            }
+        }
+    }
+
+    if apply_mode {
+        let mode_req_id = rpc::next_request_id(next_id);
+        if let Some(frame_res) = agent.rpc_encode_set_mode(
+            mode_req_id,
+            rpc_session_id,
+            session_meta,
+            plan_mode,
+            trust_level,
+        ) {
+            let bytes = frame_res?;
+            rpc::call(stdin, pending, mode_req_id, &bytes)
+                .await
+                .map_err(|e| {
+                    format!("{} set mode failed: {}", agent.display_name(), e.detail())
+                })?;
+            if let Some(modes) = session_meta
+                .as_object_mut()
+                .and_then(|o| o.get_mut("modes"))
+                .and_then(|m| m.as_object_mut())
+            {
+                let mode_id = if plan_mode {
+                    "plan"
+                } else if trust_level == TrustLevel::FullAuto {
+                    "auto"
+                } else {
+                    "default"
+                };
+                modes.insert(
+                    "currentModeId".to_string(),
+                    serde_json::Value::String(mode_id.to_string()),
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn effort_from_flags(thinking_mode: bool, fast_mode: bool) -> Option<String> {
-    // Map Verun's thinking/fast binary knobs to a Codex reasoning effort
-    // string. Mirrors t3code's mapping in `CodexSessionRuntime`.
     match (thinking_mode, fast_mode) {
         (true, _) => Some("high".to_string()),
         (_, true) => Some("low".to_string()),
@@ -3109,15 +3305,7 @@ fn effort_from_flags(thinking_mode: bool, fast_mode: bool) -> Option<String> {
 }
 
 /// Watch the JSON-RPC response for a turn request.
-///
-/// Codex app-server resolves `turn/start` synchronously (not at
-/// `turn/completed`): the response body is `{turn: {id, status:"inProgress", …}}`,
-/// and we extract `turn.id` into `current_turn_id` so a subsequent
-/// `turn/interrupt` can carry the required `turnId`. Protocols without a
-/// per-turn id (Grok ACP) return `None` from `rpc_parse_turn_id` and cancel by
-/// session id instead. On a JSON-RPC error (e.g. a protocol-level rejection),
-/// we flip busy + session-status here so the UI is not stuck in `running` —
-/// the monitor would otherwise never see a turn-end frame.
+#[allow(clippy::too_many_arguments)]
 fn spawn_turn_start_response_watcher(
     app: AppHandle,
     db_tx: DbWriteTx,
@@ -3125,13 +3313,20 @@ fn spawn_turn_start_response_watcher(
     agent_kind: crate::agent::AgentKind,
     busy: Arc<AtomicBool>,
     current_turn_id: Arc<TokioMutex<Option<String>>>,
+    events_tx: tokio::sync::mpsc::UnboundedSender<crate::agent::rpc::RpcEvent>,
     rx: tokio::sync::oneshot::Receiver<Result<serde_json::Value, crate::agent::rpc::JsonRpcError>>,
 ) {
     tokio::spawn(async move {
         let err_msg = match rx.await {
             Ok(Ok(val)) => {
-                if let Some(tid) = agent_kind.implementation().rpc_parse_turn_id(&val) {
+                let agent = agent_kind.implementation();
+                if let Some(tid) = agent.rpc_parse_turn_id(&val) {
                     *current_turn_id.lock().await = Some(tid);
+                }
+                if agent.rpc_decode_turn_response(&val).is_some() {
+                    let _ = events_tx.send(crate::agent::rpc::RpcEvent::PromptCompleted {
+                        result: val,
+                    });
                 }
                 return;
             }
@@ -3431,6 +3626,8 @@ pub async fn spawn_session_process(
             rpc_pending: None,
             rpc_next_id: None,
             rpc_current_turn_id: None,
+            rpc_events_tx: None,
+            rpc_session_meta: None,
         },
     );
 
@@ -5878,6 +6075,8 @@ mod tests {
             rpc_pending: None,
             rpc_next_id: None,
             rpc_current_turn_id: None,
+            rpc_events_tx: None,
+            rpc_session_meta: None,
         }
     }
 
