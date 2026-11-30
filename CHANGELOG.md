@@ -6,6 +6,7 @@
 - Session tabs support inline renaming (right-click -> Rename or double-click) and moving a session into a new task (preserving history, steps, and Claude resume transcript in a fresh worktree)
 - Sidebar improvements: collapsible projects with persisted state and collapsed counts/attention dots, unified task + project search, compact aligned group toolbar, project labels + context menu on Needs you items, fixed inline task rename styling and Escape cancellation, and preserving active task when toggling Archived
 - Fixed `Cmd+Shift+P` global command palette shortcut, `Select` viewport clamping, `RightPanel` tab reactivity, and UnoCSS border/color classes across the sidebar, task panel, and archived page
+- New task composer now opens as a centered command-palette modal floating over the active task (matching Quick Open), with Esc/backdrop dismiss keeping your draft intact
 - Local macOS release script (`scripts/release.sh` / `make release`) supporting signed and notarized Apple Silicon + Intel builds
 
 ## 0.18.0 - 2026-11-28

@@ -281,4 +281,7 @@ test('board navigation preserves the selected task and exits for task or draft n
   openTaskBoard()
   requestNewTaskForProject('p')
   expect(showTaskBoard()).toBe(false)
+  expect(selectedTaskId()).toBe('other-task')
+  setSelectedTaskId('next-task')
+  expect(newTaskProjectId()).toBeNull()
 })

@@ -389,3 +389,39 @@ test('moving a quick task to a project runs it in a new worktree again', async (
   send('Fix the bug')
   await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p', directory: undefined })))
 })
+
+test('palette variant renders a centered dialog overlay, keeps draft on backdrop/Escape dismiss, and stays a dictation target over a selected task', () => {
+  setSelectedTaskId('t1')
+  const close = vi.fn()
+  const dismiss = vi.fn()
+  const { container } = render(() => (
+    <NewTaskView
+      variant="palette"
+      projectId="p"
+      projectOptions={projectOptions}
+      onProjectChange={() => {}}
+      onClose={close}
+      onDismiss={dismiss}
+    />
+  ))
+  expect(screen.getByRole('dialog', { name: 'New task' })).toBeTruthy()
+  expect(mocks.targets.map(t => t.draftId)).toEqual(['new-task:p'])
+
+  fireEvent.input(prompt(), { target: { value: 'Keep this draft' } })
+  // Clicking the backdrop dismisses without wiping the draft
+  const backdrop = container.querySelector('[data-new-task-palette]') as HTMLElement
+  fireEvent.mouseDown(backdrop)
+  expect(dismiss).toHaveBeenCalledOnce()
+  expect(close).not.toHaveBeenCalled()
+  expect(draft()).toBe('Keep this draft')
+
+  // Escape also dismisses without wiping the draft
+  fireEvent.keyDown(window, { key: 'Escape' })
+  expect(dismiss).toHaveBeenCalledTimes(2)
+  expect(draft()).toBe('Keep this draft')
+
+  // Clicking Close draft discards the draft
+  fireEvent.click(screen.getByRole('button', { name: 'Close draft' }))
+  expect(close).toHaveBeenCalledOnce()
+  expect(draft()).toBeNull()
+})

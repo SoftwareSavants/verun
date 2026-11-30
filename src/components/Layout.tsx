@@ -17,7 +17,7 @@ import * as ipc from '../lib/ipc'
 import { hydrateTerminalsForTask } from '../store/terminals'
 import { numberedTasks, navigationTasks } from '../store/sidebarOrder'
 import { projects } from '../store/projects'
-import { selectedProjectId, selectedTaskId, setSelectedTaskId } from '../store/ui'
+import { selectedProjectId, selectedTaskId } from '../store/ui'
 import { modPressed } from '../lib/platform'
 import { setShowQuickOpen } from '../store/ui'
 import { GlobalCommandPalette, setShowGlobalPalette } from './GlobalCommandPalette'
@@ -26,12 +26,6 @@ import { useTaskShortcuts } from '../lib/useTaskShortcuts'
 
 export const Layout: Component = () => {
   const [dragging, setDragging] = createSignal(false)
-  const [lastTaskId, setLastTaskId] = createSignal<string | null>(null)
-  createEffect(() => { const id = selectedTaskId(); if (id) setLastTaskId(id) })
-  const closeDraft = () => {
-    setNewTaskProjectId(null)
-    if (!selectedTaskId()) setSelectedTaskId(lastTaskId())
-  }
 
   // Restore sidebar width from localStorage
   onMount(() => {
@@ -192,26 +186,21 @@ export const Layout: Component = () => {
         <Show when={showTaskBoard() && !showSettings() && !showArchived()}><TaskBoardPage /></Show>
         <Show when={!showSettings() && !showArchived()}>
           <div class="flex-1 min-h-0 flex flex-col" style={{ display: showTaskBoard() ? 'none' : undefined }}>
-          <Show when={newTaskProjectId() && selectedTaskId()}>
-            <div class="flex items-center justify-between px-4 py-1.5 bg-surface-1 border-b-1 border-b-solid border-b-outline/8 text-xs">
-              <button type="button" class="text-text-muted hover:text-text-primary transition-colors text-left" onClick={() => setSelectedTaskId(null)}>
-                Resume draft · New task
-              </button>
-              <button type="button" class="text-text-dim hover:text-text-secondary px-1 rounded" aria-label="Dismiss draft banner" title="Discard draft" onClick={() => setNewTaskProjectId(null)}>
-                ×
-              </button>
-            </div>
-          </Show>
-          <div class="flex-1 min-h-0" style={{ display: newTaskProjectId() && !selectedTaskId() ? 'none' : undefined }}><TaskPanel /></div>
-          {/* One draft, not one per project: moving it to another project keeps what was typed. */}
-          <Show when={newTaskProjectId()}>{projectId =>
-            <div class="flex-1 min-h-0" style={{ display: selectedTaskId() ? 'none' : undefined }}>
-              <NewTaskView projectId={projectId()} projectOptions={draftProjectOptions()} onProjectChange={requestNewTaskForProject} onClose={closeDraft} />
-            </div>
-          }</Show>
+            <div class="flex-1 min-h-0 flex"><TaskPanel /></div>
           </div>
         </Show>
       </div>
+
+      <Show when={newTaskProjectId() && !showSettings() && !showArchived() && !showTaskBoard() ? newTaskProjectId() : null}>{projectId =>
+        <NewTaskView
+          variant="palette"
+          projectId={projectId()}
+          projectOptions={draftProjectOptions()}
+          onProjectChange={requestNewTaskForProject}
+          onClose={() => setNewTaskProjectId(null)}
+          onDismiss={() => setNewTaskProjectId(null)}
+        />
+      }</Show>
 
       <AddProjectDialog
         open={!!addProjectPath()}

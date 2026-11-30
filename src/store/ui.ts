@@ -12,6 +12,7 @@ const [_selectedTaskId, _setSelectedTaskId] = createSignal<string | null>(savedT
 export const selectedTaskId = _selectedTaskId
 export function setSelectedTaskId(id: string | null) {
   setShowTaskBoard(false)
+  if (id !== null) setNewTaskProjectId(null)
   _setSelectedTaskId(id)
   if (id) localStorage.setItem('verun:selectedTaskId', id)
   else localStorage.removeItem('verun:selectedTaskId')
@@ -131,7 +132,7 @@ export const [newTaskProjectId, setNewTaskProjectId] = createSignal<string | nul
 
 export function requestNewTaskForProject(projectId: string) {
   setSelectedProjectId(projectId)
-  setSelectedTaskId(null)
+  setShowTaskBoard(false)
   setShowSettings(false)
   setShowArchived(false)
   setNewTaskProjectId(projectId)
