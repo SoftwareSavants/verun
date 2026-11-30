@@ -322,6 +322,29 @@ describe('<NewSessionMenu />', () => {
 
       expect(rows.map((r) => within(r).queryByRole('img')?.getAttribute('title') ?? null)).toEqual(['Beta · me@beta.dev', null, 'Acme · dev@acme.com'])
     })
+
+    test('always shows a search bar in Recent and filters by name, session id, and resume id', async () => {
+      await showRecent([
+        closedSession({ id: 'sess-alpha-111', resumeSessionId: 'cli-res-999', name: 'Refactor auth' }),
+        closedSession({ id: 'sess-beta-222', resumeSessionId: 'cli-res-888', name: 'Fix tests' }),
+      ])
+
+      const input = screen.getByPlaceholderText(/Search sessions/i) as HTMLInputElement
+      expect(input).toBeTruthy()
+
+      // Search by Verun session id
+      fireEvent.input(input, { target: { value: 'beta-222' } })
+      expect(screen.getAllByTitle('Reopen session').map(el => el.textContent)).toEqual([expect.stringContaining('Fix tests')])
+
+      // Search by CLI resumeSessionId
+      fireEvent.input(input, { target: { value: 'res-999' } })
+      expect(screen.getAllByTitle('Reopen session').map(el => el.textContent)).toEqual([expect.stringContaining('Refactor auth')])
+
+      // Non-matching query shows No matches
+      fireEvent.input(input, { target: { value: 'does-not-exist' } })
+      expect(screen.queryAllByTitle('Reopen session')).toHaveLength(0)
+      expect(screen.getByText('No matches')).toBeTruthy()
+    })
   })
 
   describe('sessions started outside Verun', () => {
@@ -337,6 +360,24 @@ describe('<NewSessionMenu />', () => {
       expect(screen.getByText('Started outside Verun')).toBeTruthy()
       fireEvent.click(screen.getByTitle('Continue this session in Verun'))
       expect(onAdopt).toHaveBeenCalledWith(expect.objectContaining({ resumeId: 'r1' }))
+    })
+
+    test('Recent search filters outside sessions by resumeId and hides No matches when an outside session matches', async () => {
+      vi.mocked(ipc.listOutsideSessions).mockResolvedValueOnce([
+        outside({ resumeId: 'ext-uuid-777', title: 'Deploy worker' }),
+        outside({ resumeId: 'ext-uuid-888', title: 'Other task' }),
+      ] as never)
+      render(() => <NewSessionMenu taskId="t1" projectId="p1" onCreate={onCreate} onReopen={vi.fn()} onAdopt={vi.fn()} />)
+      fireEvent.click(screen.getByTitle('New Session'))
+      fireEvent.mouseEnter(await screen.findByRole('button', { name: /Recent/ }))
+
+      const input = screen.getByPlaceholderText(/Search sessions/i) as HTMLInputElement
+      fireEvent.input(input, { target: { value: 'ext-uuid-777' } })
+
+      const matches = screen.getAllByTitle('Continue this session in Verun')
+      expect(matches).toHaveLength(1)
+      expect(matches[0].textContent).toContain('Deploy worker')
+      expect(screen.queryByText('No matches')).toBeNull()
     })
 
     test('without an adopt handler they are not offered', async () => {

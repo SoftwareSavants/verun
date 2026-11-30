@@ -52,18 +52,18 @@ export const GroupToolbar: Component<{
 }> = props => {
   const [adding, setAdding] = createSignal(false)
   return <div class="px-2 pb-2 no-drag">
-    <div class="flex items-center gap-1 mb-2">
-      <div class="flex-1 min-w-0"><Select label="Project group" value={groupState().scope} onChange={setGroupScope}
+    <div class="flex items-center gap-1 mb-1.5">
+      <div class="flex-1 min-w-0 rounded-md ring-1 ring-outline/8"><Select label="Project group" size="compact" fullWidth value={groupState().scope} onChange={setGroupScope}
         options={[{ value: 'all', label: 'All projects' }, ...groupState().groups.map(g => ({ value: g.id, label: g.name })), { value: 'ungrouped', label: 'Ungrouped' }]} /></div>
       <button class="btn-ghost p-1.5 shrink-0" title="New group" aria-label="New group" onClick={() => setAdding(true)}><FolderPlus size={14} /></button>
       <ViewToggle />
     </div>
     <Show when={adding()}><GroupNameEditor onClose={() => setAdding(false)} /></Show>
     <div class="relative">
-      <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-text-dim pointer-events-none" />
-      <input aria-label="Find any project" placeholder="Find any project…" class="input-base pl-8 pr-7 text-xs" value={projectQuery()}
+      <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-text-dim pointer-events-none" />
+      <input aria-label="Search tasks or projects" placeholder="Search tasks or projects…" class="w-full rounded-md bg-surface-0 ring-1 ring-outline/8 focus:ring-accent/50 pl-7 pr-6 py-1.5 text-xs text-text-primary placeholder:text-text-dim outline-none transition-colors" value={projectQuery()}
         onInput={e => setProjectQuery(e.currentTarget.value)} onKeyDown={e => { e.stopPropagation(); if (e.key === 'Escape') setProjectQuery('') }} />
-      <Show when={projectQuery()}><button aria-label="Clear project search" class="absolute right-2 top-1/2 -translate-y-1/2 text-text-dim" onClick={() => setProjectQuery('')}><X size={12} /></button></Show>
+      <Show when={projectQuery()}><button aria-label="Clear project search" class="absolute right-2 top-1/2 -translate-y-1/2 text-text-dim hover:text-text-secondary" onClick={() => setProjectQuery('')}><X size={12} /></button></Show>
     </div>
     <For each={props.attention}>{group => <button class="w-full mt-2 px-2 py-1.5 rounded-md bg-amber-500/10 text-amber-600 text-[11px] flex items-center gap-1.5 text-left" onClick={() => props.onAttention(group.id)}>
       <AlertCircle size={12} class="shrink-0" /><span class="flex-1 truncate">{group.name} · {group.count} need attention</span><ChevronRight size={12} />

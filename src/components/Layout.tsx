@@ -103,7 +103,7 @@ export const Layout: Component = () => {
         if (pid) ipc.openNewTaskWindow(pid)
         return
       }
-      if (modPressed(e) && e.key === 'n') {
+      if (modPressed(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
         e.preventDefault()
         openNewTask()
       }
@@ -144,7 +144,7 @@ export const Layout: Component = () => {
         setShowArchived(false)
       }
       // Cmd+Shift+P — command palette
-      if (modPressed(e) && e.shiftKey && e.key === 'p') {
+      if (modPressed(e) && e.shiftKey && e.key.toLowerCase() === 'p') {
         e.preventDefault()
         setShowGlobalPalette(true)
         return
@@ -193,7 +193,14 @@ export const Layout: Component = () => {
         <Show when={!showSettings() && !showArchived()}>
           <div class="flex-1 min-h-0 flex flex-col" style={{ display: showTaskBoard() ? 'none' : undefined }}>
           <Show when={newTaskProjectId() && selectedTaskId()}>
-            <button class="text-xs text-text-muted text-left px-5 pt-9 pb-2 bg-surface-1 hover:text-text-primary" onClick={() => setSelectedTaskId(null)}>New task · Draft</button>
+            <div class="flex items-center justify-between px-4 py-1.5 bg-surface-1 border-b-1 border-b-solid border-b-outline/8 text-xs">
+              <button type="button" class="text-text-muted hover:text-text-primary transition-colors text-left" onClick={() => setSelectedTaskId(null)}>
+                Resume draft · New task
+              </button>
+              <button type="button" class="text-text-dim hover:text-text-secondary px-1 rounded" aria-label="Dismiss draft banner" title="Discard draft" onClick={() => setNewTaskProjectId(null)}>
+                ×
+              </button>
+            </div>
           </Show>
           <div class="flex-1 min-h-0" style={{ display: newTaskProjectId() && !selectedTaskId() ? 'none' : undefined }}><TaskPanel /></div>
           {/* One draft, not one per project: moving it to another project keeps what was typed. */}

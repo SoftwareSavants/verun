@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Recent sessions popover now always includes a search bar matching session names and session/resume IDs (including sessions started outside Verun), with fixed input focus and viewport clamping
+- Session tabs support inline renaming (right-click -> Rename or double-click) and moving a session into a new task (preserving history, steps, and Claude resume transcript in a fresh worktree)
+- Sidebar improvements: collapsible projects with persisted state and collapsed counts/attention dots, unified task + project search, compact aligned group toolbar, project labels + context menu on Needs you items, fixed inline task rename styling and Escape cancellation, and preserving active task when toggling Archived
+- Fixed `Cmd+Shift+P` global command palette shortcut, `Select` viewport clamping, `RightPanel` tab reactivity, and UnoCSS border/color classes across the sidebar, task panel, and archived page
+- Local macOS release script (`scripts/release.sh` / `make release`) supporting signed and notarized Apple Silicon + Intel builds
+
 ## 0.18.0 - 2026-11-28
 
 - Antigravity CLI (`agy acp`) replaces retired Gemini CLI with persistent ACP streaming, Gemini 4 Neon (`gemini-4-neon`) default model, config-option model/effort/plan-mode switching, image attachments, structured tool approvals, multi-account support (`GEMINI_HOME` + `agy acp --login` / `GEMINI_API_KEY`), and skill discovery

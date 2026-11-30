@@ -1859,6 +1859,58 @@ pub async fn list_all_session_ids_for_task(
         .map_err(|e| e.to_string())
 }
 
+/// Atomically insert `new_task` and reassign `session_id` to it, reopening the
+/// session if it was closed so it appears in the new task's tab bar.
+pub async fn move_session_to_new_task(
+    pool: &SqlitePool,
+    new_task: &Task,
+    session_id: &str,
+) -> Result<Session, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, name, worktree_path, branch, created_at, port_offset, parent_task_id, agent_type, existing_directory, is_git) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&new_task.id)
+    .bind(&new_task.project_id)
+    .bind(&new_task.name)
+    .bind(&new_task.worktree_path)
+    .bind(&new_task.branch)
+    .bind(new_task.created_at)
+    .bind(new_task.port_offset)
+    .bind(&new_task.parent_task_id)
+    .bind(&new_task.agent_type)
+    .bind(new_task.existing_directory)
+    .bind(new_task.is_git)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("insert task: {e}"))?;
+
+    let updated = sqlx::query(
+        "UPDATE sessions \
+         SET task_id = ?, closed_at = NULL, status = CASE WHEN status = 'closed' THEN 'idle' ELSE status END \
+         WHERE id = ?",
+    )
+    .bind(&new_task.id)
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("move session: {e}"))?;
+
+    if updated.rows_affected() == 0 {
+        return Err(format!("Session {session_id} not found"));
+    }
+
+    let moved = sqlx::query_as::<_, Session>("SELECT * FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("fetch moved session: {e}"))?;
+
+    tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+    Ok(moved)
+}
+
 // Output
 
 pub async fn get_output_lines(
@@ -4893,5 +4945,88 @@ pub(crate) mod tests {
             json,
             serde_json::json!({"projectId": "p-001", "agentType": "claude", "accountId": "a1"})
         );
+    }
+
+    #[tokio::test]
+    async fn move_session_to_new_task_moves_row_and_keeps_history_and_steps() {
+        let pool = test_pool().await;
+        process_write(&pool, DbWrite::InsertProject(make_project()))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertTask(make_task("p-001")))
+            .await
+            .unwrap();
+
+        let mut session = make_session("t-001");
+        session.name = Some("Refactor auth".into());
+        session.resume_session_id = Some("resume-123".into());
+        session.status = "closed".into();
+        session.closed_at = Some(999);
+        process_write(&pool, DbWrite::CreateSession(session))
+            .await
+            .unwrap();
+        process_write(
+            &pool,
+            DbWrite::InsertOutputLines {
+                session_id: "s-001".into(),
+                lines: vec![(r#"{"type":"verun_user_message","text":"hi"}"#.into(), 10)],
+            },
+        )
+        .await
+        .unwrap();
+        process_write(&pool, DbWrite::InsertStep(make_step("s-001", 0)))
+            .await
+            .unwrap();
+
+        let mut new_task = make_task("p-001");
+        new_task.id = "t-002".into();
+        new_task.name = Some("Refactor auth".into());
+        new_task.branch = "refactor-branch".into();
+        new_task.worktree_path = "/tmp/wt-2".into();
+        new_task.parent_task_id = Some("t-001".into());
+        new_task.existing_directory = false;
+        new_task.is_git = true;
+
+        let moved = move_session_to_new_task(&pool, &new_task, "s-001")
+            .await
+            .unwrap();
+
+        assert_eq!(moved.id, "s-001");
+        assert_eq!(moved.task_id, "t-002");
+        assert_eq!(moved.name.as_deref(), Some("Refactor auth"));
+        assert_eq!(moved.resume_session_id.as_deref(), Some("resume-123"));
+        assert_eq!(moved.status, "idle");
+        assert_eq!(moved.closed_at, None);
+
+        assert!(list_sessions_for_task(&pool, "t-001").await.unwrap().is_empty());
+        let new_sessions = list_sessions_for_task(&pool, "t-002").await.unwrap();
+        assert_eq!(new_sessions.len(), 1);
+        assert_eq!(new_sessions[0].id, "s-001");
+
+        let saved_task = get_task(&pool, "t-002").await.unwrap().unwrap();
+        assert_eq!(saved_task.parent_task_id.as_deref(), Some("t-001"));
+        assert_eq!(saved_task.name.as_deref(), Some("Refactor auth"));
+
+        let lines = get_output_lines(&pool, "s-001", None, None).await.unwrap();
+        assert_eq!(lines.len(), 1);
+        let steps = list_steps(&pool, "s-001").await.unwrap();
+        assert_eq!(steps.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_session_name_persists() {
+        let pool = test_pool().await;
+        project_task_session(&pool).await;
+        process_write(
+            &pool,
+            DbWrite::UpdateSessionName {
+                id: "s-001".into(),
+                name: "Custom session".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let saved = get_session(&pool, "s-001").await.unwrap().unwrap();
+        assert_eq!(saved.name.as_deref(), Some("Custom session"));
     }
 }

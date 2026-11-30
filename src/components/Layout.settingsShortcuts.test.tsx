@@ -7,6 +7,7 @@ import { render, cleanup, fireEvent } from '@solidjs/testing-library'
 const mocks = vi.hoisted(() => ({
   selectSettingsSection: vi.fn(),
   settingsSectionForShortcut: vi.fn(),
+  setShowGlobalPalette: vi.fn(),
 }))
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(() => Promise.resolve(() => {})), emit: vi.fn() }))
@@ -23,7 +24,7 @@ vi.mock('./AddProjectDialog', () => ({ AddProjectDialog: () => null }))
 vi.mock('./CloneRepoDialog', () => ({ CloneRepoDialog: () => null }))
 vi.mock('./BtsBuilderDialog', () => ({ BtsBuilderDialog: () => null }))
 vi.mock('./TaskModelPickerHost', () => ({ TaskModelPickerHost: () => null }))
-vi.mock('./GlobalCommandPalette', () => ({ GlobalCommandPalette: () => null, setShowGlobalPalette: vi.fn() }))
+vi.mock('./GlobalCommandPalette', () => ({ GlobalCommandPalette: () => null, setShowGlobalPalette: mocks.setShowGlobalPalette }))
 vi.mock('./SettingsPage', () => ({
   SettingsPage: () => null,
   setSettingsSaveRequested: vi.fn(),
@@ -55,6 +56,7 @@ const press = (digit: number) => fireEvent.keyDown(window, { key: String(digit),
 beforeEach(() => {
   mocks.selectSettingsSection.mockReset()
   mocks.settingsSectionForShortcut.mockReset()
+  mocks.setShowGlobalPalette.mockReset()
   setProjects([project('p1'), project('p2')])
   setShowSettings(true)
   render(() => <Layout />)
@@ -102,5 +104,11 @@ describe('Layout Cmd+digit in Settings', () => {
 
     expect(mocks.settingsSectionForShortcut).not.toHaveBeenCalled()
     expect(mocks.selectSettingsSection).not.toHaveBeenCalled()
+  })
+
+  test('Cmd+Shift+P opens the global command palette even when browsers emit uppercase P', () => {
+    setShowSettings(false)
+    fireEvent.keyDown(window, { key: 'P', shiftKey: true, ctrlKey: true, metaKey: true })
+    expect(mocks.setShowGlobalPalette).toHaveBeenCalledWith(true)
   })
 })

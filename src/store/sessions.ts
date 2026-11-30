@@ -1,7 +1,7 @@
 import { clearsPendingApprovals } from '../lib/sessionActivity'
 import { createStore, produce, reconcile, unwrap } from 'solid-js/store'
 import { listen } from '@tauri-apps/api/event'
-import type { OutsideSession, Session, SessionOutputEvent, SessionStatusEvent, OutputItem, AttachmentRef, ToolApprovalRequest, PolicyAutoApprovedEvent, AutoModeUnavailableEvent, RateLimitInfo, McpServerStatus, Step, AccountSelection, AgentType } from '../types'
+import type { OutsideSession, Session, SessionOutputEvent, SessionStatusEvent, OutputItem, AttachmentRef, ToolApprovalRequest, PolicyAutoApprovedEvent, AutoModeUnavailableEvent, RateLimitInfo, McpServerStatus, Step, AccountSelection, AgentType, TaskWithSession } from '../types'
 import { setSessionMcpServers } from './mcpServers'
 import { addToast } from './ui'
 import { setTasks } from './tasks'
@@ -128,6 +128,25 @@ export async function reopenSession(sessionId: string): Promise<Session> {
 export function updateSessionModel(sessionId: string, model: string | null) {
   setSessions(s => s.id === sessionId, 'model', model)
   ipc.updateSessionModel(sessionId, model)
+}
+
+export function renameSession(sessionId: string, name: string) {
+  const trimmed = name.trim()
+  if (!trimmed) return
+  setSessions(s => s.id === sessionId, 'name', trimmed)
+  void ipc.renameSession(sessionId, trimmed).catch(() => {})
+}
+
+export async function moveSessionToNewTask(sessionId: string): Promise<TaskWithSession> {
+  const result = await ipc.moveSessionToNewTask(sessionId)
+  setTasks(prev => prev.some(t => t.id === result.task.id) ? prev : [result.task, ...prev])
+  setSessions(produce(list => {
+    const idx = list.findIndex(s => s.id === result.session.id)
+    if (idx >= 0) list[idx] = result.session
+    else list.push(result.session)
+  }))
+  seedSessionAggregates(result.session)
+  return result
 }
 
 /**
@@ -607,6 +626,16 @@ export async function initSessionListeners() {
     if (sessions.some(x => x.id === s.id)) return
     setSessions(produce(list => { list.push(s) }))
     seedSessionAggregates(s)
+  })
+
+  await listen<{ session: Session; fromTaskId: string }>('session-moved', (event) => {
+    const { session: moved } = event.payload
+    setSessions(produce(list => {
+      const idx = list.findIndex(x => x.id === moved.id)
+      if (idx >= 0) list[idx] = moved
+      else list.push(moved)
+    }))
+    seedSessionAggregates(moved)
   })
 
   await listen<{ sessionId: string; taskId: string | null }>('session-removed', (event) => {

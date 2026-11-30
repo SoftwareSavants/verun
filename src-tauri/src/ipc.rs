@@ -1128,6 +1128,74 @@ pub async fn update_session_model(
         .map_err(|e| format!("DB write failed: {e}"))
 }
 
+#[tauri::command]
+pub async fn rename_session(
+    app: AppHandle,
+    db_tx: State<'_, DbWriteTx>,
+    session_id: String,
+    name: String,
+) -> Result<(), String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Session name cannot be empty".into());
+    }
+    db_tx
+        .send(db::DbWrite::UpdateSessionName {
+            id: session_id.clone(),
+            name: trimmed.clone(),
+        })
+        .await
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    let _ = app.emit(
+        "session-name",
+        crate::stream::SessionNameEvent {
+            session_id,
+            name: trimmed,
+        },
+    );
+    Ok(())
+}
+
+/// Move an existing session into a brand-new task (preserving its history,
+/// steps, and resume id). Spawns the project's setup hook when a fresh
+/// worktree was created.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn move_session_to_new_task(
+    app: AppHandle,
+    active: State<'_, ActiveMap>,
+    pool: State<'_, SqlitePool>,
+    pty_map: State<'_, ActivePtyMap>,
+    hook_pty_map: State<'_, HookPtyMap>,
+    setup_in_progress: State<'_, SetupInProgress>,
+    session_id: String,
+) -> Result<TaskWithSession, String> {
+    let (new_task, moved_session, setup_env) =
+        task::move_session_to_new_task(&app, active.inner(), pool.inner(), session_id).await?;
+
+    if !new_task.existing_directory {
+        if let Some(project) = db::get_project(pool.inner(), &new_task.project_id).await? {
+            task::spawn_setup_hook(
+                &app,
+                pty_map.inner(),
+                hook_pty_map.inner(),
+                setup_in_progress.inner(),
+                &new_task.id,
+                &new_task.worktree_path,
+                &project.setup_hook,
+                new_task.port_offset,
+                &project.repo_path,
+                setup_env,
+            );
+        }
+    }
+
+    Ok(TaskWithSession {
+        task: new_task,
+        session: moved_session,
+    })
+}
+
 /// Close a session (hides from UI, persists in DB as 'closed')
 #[tauri::command]
 pub async fn close_session(

@@ -1,4 +1,4 @@
-import { Component, Show, createSignal, createMemo } from 'solid-js'
+import { Component, For, Show, createSignal, createMemo } from 'solid-js'
 import { clsx } from 'clsx'
 import { ChevronDown, ChevronRight, Loader2, AlertCircle, Files, Search, GitBranch, PlayCircle } from 'lucide-solid'
 import { CodeChanges } from './CodeChanges'
@@ -54,20 +54,22 @@ export const RightPanel: Component<Props> = (props) => {
     <div class="flex flex-col h-full bg-surface-1">
       {/* Tab bar — icon-only (Cursor/VS Code style) */}
       <div class="flex items-center gap-0.5 px-2 pt-10 pb-1.5 bg-surface-1 shrink-0 drag-region" data-tauri-drag-region>
-        {tabs().map(tab => (
-          <button
-            class={clsx(
-              'h-7 w-7 flex items-center justify-center rounded-md transition-colors no-drag',
-              activeTab() === tab.id
-                ? 'bg-surface-3 text-text-secondary'
-                : 'text-text-dim hover:text-text-muted hover:bg-surface-2'
-            )}
-            onClick={() => setRightPanelTab(tab.id)}
-            title={tab.label}
-          >
-            {(() => { const I = tab.icon; return <I size={15} /> })()}
-          </button>
-        ))}
+        <For each={tabs()}>
+          {tab => (
+            <button
+              class={clsx(
+                'h-7 w-7 flex items-center justify-center rounded-md transition-colors no-drag',
+                activeTab() === tab.id
+                  ? 'bg-surface-3 text-text-secondary'
+                  : 'text-text-dim hover:text-text-muted hover:bg-surface-2'
+              )}
+              onClick={() => setRightPanelTab(tab.id)}
+              title={tab.label}
+            >
+              {(() => { const I = tab.icon; return <I size={15} /> })()}
+            </button>
+          )}
+        </For>
       </div>
 
       {/* Content */}

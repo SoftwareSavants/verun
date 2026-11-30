@@ -4,8 +4,9 @@ import type { AccountSelection, AgentType, ModelOption, OutsideSession, Session 
 import { AGENT_DISPLAY_NAMES } from '../types'
 import { agents } from '../store/agents'
 import { clsx } from 'clsx'
-import { Plus, ChevronRight, Loader2, Search, History } from 'lucide-solid'
+import { Plus, ChevronRight, Loader2, Search, History, X } from 'lucide-solid'
 import { registerDismissable } from '../lib/dismissable'
+import { clampToViewport } from '../lib/clampToViewport'
 import { agentIcon, meetsVersionReq } from '../lib/agents'
 import { agentRows } from '../lib/accounts'
 import { formatDurationShort } from '../lib/format'
@@ -17,7 +18,6 @@ import { ModelRow } from './ModelRow'
 import { UpdateRequiredDialog } from './UpdateRequiredDialog'
 
 const MODEL_SEARCH_THRESHOLD = 10
-const RECENT_SEARCH_THRESHOLD = 10
 
 interface Props {
   disabled?: boolean
@@ -145,14 +145,39 @@ export const NewSessionMenu: Component<Props> = (props) => {
   const [recentQuery, setRecentQuery] = createSignal('')
   const [updateModel, setUpdateModel] = createSignal<ModelOption | null>(null)
 
-  const showRecentSearch = () => recentSessions().length > RECENT_SEARCH_THRESHOLD
-
   const filteredRecentSessions = createMemo(() => {
-    const q = recentQuery().toLowerCase()
+    const q = recentQuery().trim().toLowerCase()
     const list = recentSessions()
     if (!q) return list
-    return list.filter(s => sessionLabel(s).toLowerCase().includes(q))
+    return list.filter(s =>
+      sessionLabel(s).toLowerCase().includes(q) ||
+      s.id.toLowerCase().includes(q) ||
+      (s.resumeSessionId?.toLowerCase().includes(q) ?? false)
+    )
   })
+
+  const filteredOutsideSessions = createMemo(() => {
+    const q = recentQuery().trim().toLowerCase()
+    const list = outsideSessions()
+    if (!q) return list
+    return list.filter(o =>
+      o.title.toLowerCase().includes(q) ||
+      o.resumeId.toLowerCase().includes(q)
+    )
+  })
+
+  const clampMenuEl = (el: HTMLDivElement) => {
+    requestAnimationFrame(() => {
+      const rect = el.getBoundingClientRect()
+      const next = clampToViewport(
+        { x: rect.left, y: rect.top },
+        rect,
+        { width: window.innerWidth, height: window.innerHeight },
+      )
+      el.style.left = `${next.x}px`
+      el.style.top = `${next.y}px`
+    })
+  }
 
   const hoveredRow = () => {
     const key = hoveredAgent()
@@ -235,7 +260,7 @@ export const NewSessionMenu: Component<Props> = (props) => {
                       <span class="flex-1 font-medium">Recent</span>
                       <ChevronRight size={11} class="text-text-dim shrink-0" />
                     </button>
-                    <div class="my-1 border-t border-outline/8" />
+                    <div class="my-1 h-px bg-outline/8" />
                   </>
                 )
               })()}
@@ -289,28 +314,46 @@ export const NewSessionMenu: Component<Props> = (props) => {
 
           <Show when={hoveredAgent() === '__recent__' && hasRecent()}>
             <div
-              class="fixed z-[102] bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl py-1 w-56 max-h-80 flex flex-col"
+              ref={clampMenuEl}
+              class="fixed z-[102] bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl py-1 w-64 max-h-80 flex flex-col"
               style={{
                 left: `${submenuRect()?.left ?? 0}px`,
                 top: `${submenuRect()?.top ?? 0}px`,
               }}
               onMouseDown={(e) => e.preventDefault()}
             >
-              <Show when={showRecentSearch()}>
-                <div class="px-2 py-1 shrink-0">
-                  <div class="flex items-center gap-1.5 px-2 py-1 rounded bg-surface-1 ring-1 ring-outline/6">
-                    <Search size={10} class="text-text-dim shrink-0" />
-                    <input
-                      type="text"
-                      class="bg-transparent text-[11px] text-text-secondary outline-none w-full placeholder:text-text-dim"
-                      placeholder="Search sessions..."
-                      value={recentQuery()}
-                      onInput={(e) => setRecentQuery(e.currentTarget.value)}
-                      ref={(el) => setTimeout(() => el.focus(), 0)}
-                    />
-                  </div>
+              <div class="px-2 py-1 shrink-0">
+                <div class="flex items-center gap-1.5 px-2 py-1 rounded bg-surface-1 ring-1 ring-outline/8 focus-within:ring-accent/50">
+                  <Search size={10} class="text-text-dim shrink-0" />
+                  <input
+                    type="text"
+                    aria-label="Search recent sessions"
+                    class="bg-transparent text-[11px] text-text-primary outline-none w-full placeholder:text-text-dim"
+                    placeholder="Search sessions or ID…"
+                    value={recentQuery()}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onInput={(e) => setRecentQuery(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && recentQuery()) {
+                        e.stopPropagation()
+                        setRecentQuery('')
+                      }
+                    }}
+                    ref={(el) => setTimeout(() => el.focus(), 0)}
+                  />
+                  <Show when={recentQuery()}>
+                    <button
+                      type="button"
+                      aria-label="Clear session search"
+                      class="text-text-dim hover:text-text-secondary shrink-0"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={() => setRecentQuery('')}
+                    >
+                      <X size={10} />
+                    </button>
+                  </Show>
                 </div>
-              </Show>
+              </div>
               <div class="overflow-y-auto">
                 <For each={filteredRecentSessions()}>
                   {(session) => (
@@ -326,12 +369,14 @@ export const NewSessionMenu: Component<Props> = (props) => {
                     </button>
                   )}
                 </For>
-                <Show when={recentQuery() && filteredRecentSessions().length === 0}>
-                  <div class="px-3 py-2 text-[11px] text-text-dim">No matches</div>
-                </Show>
-                <Show when={outsideSessions().length > 0}>
-                  <div class="px-3 pt-2 pb-1 text-[10px] font-medium text-text-dim" classList={{ 'mt-1 border-t border-outline/8': recentSessions().length > 0 }}>Started outside Verun</div>
-                  <For each={outsideSessions().filter(o => !recentQuery() || o.title.toLowerCase().includes(recentQuery().toLowerCase()))}>
+                <Show when={filteredOutsideSessions().length > 0}>
+                  <div
+                    class="px-3 pt-2 pb-1 text-[10px] font-medium text-text-dim"
+                    classList={{ 'mt-1 border-t-1 border-t-solid border-t-outline/8': filteredRecentSessions().length > 0 }}
+                  >
+                    Started outside Verun
+                  </div>
+                  <For each={filteredOutsideSessions()}>
                     {(session) => (
                       <button
                         class="w-full text-left px-3 py-2 text-xs flex items-center gap-2 transition-colors text-text-secondary hover:text-text-primary hover:bg-surface-3"
@@ -346,12 +391,16 @@ export const NewSessionMenu: Component<Props> = (props) => {
                     )}
                   </For>
                 </Show>
+                <Show when={recentQuery().trim() && filteredRecentSessions().length === 0 && filteredOutsideSessions().length === 0}>
+                  <div class="px-3 py-2 text-[11px] text-text-dim">No matches</div>
+                </Show>
               </div>
             </div>
           </Show>
 
           <Show when={hoveredAgentInfo() && hoveredAgentInfo()!.models.length > 0}>
             <div
+              ref={clampMenuEl}
               data-model-submenu
               class="fixed z-[102] bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl py-1 max-h-80 flex flex-col"
               // The header names the account, so the models of an account grow to fit it (up
@@ -386,6 +435,7 @@ export const NewSessionMenu: Component<Props> = (props) => {
                       class="bg-transparent text-[11px] text-text-secondary outline-none w-full placeholder:text-text-dim"
                       placeholder="Search models..."
                       value={modelQuery()}
+                      onMouseDown={(e) => e.stopPropagation()}
                       onInput={(e) => setModelQuery(e.currentTarget.value)}
                       ref={(el) => setTimeout(() => el.focus(), 0)}
                     />

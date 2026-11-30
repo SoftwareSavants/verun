@@ -4959,6 +4959,158 @@ pub async fn fork_session_to_new_task(
     Ok((new_task, new_session, setup_env))
 }
 
+pub(crate) fn build_moved_task(
+    parent_task: &Task,
+    session: &Session,
+    worktree_path: String,
+    branch: String,
+    port_offset: i64,
+) -> Task {
+    let name = session
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| parent_task.name.clone());
+    Task {
+        id: Uuid::new_v4().to_string(),
+        project_id: parent_task.project_id.clone(),
+        name,
+        worktree_path,
+        branch,
+        created_at: epoch_ms(),
+        merge_base_sha: None,
+        port_offset,
+        archived: false,
+        archived_at: None,
+        last_commit_message: None,
+        parent_task_id: Some(parent_task.id.clone()),
+        agent_type: session.agent_type.clone(),
+        last_pushed_sha: None,
+        existing_directory: parent_task.existing_directory,
+        is_git: parent_task.is_git,
+    }
+}
+
+/// Move an existing session out of its current task into a brand-new task.
+///
+/// For isolated git worktree tasks, creates a fresh worktree seeded with the
+/// parent worktree's current tree (including uncommitted edits) and copies any
+/// Claude JSONL transcript into the new worktree's project directory so
+/// `--resume` keeps working seamlessly. Existing-directory tasks keep pointing
+/// at the same folder.
+pub async fn move_session_to_new_task(
+    app: &AppHandle,
+    active: &ActiveMap,
+    pool: &sqlx::sqlite::SqlitePool,
+    session_id: String,
+) -> Result<(Task, Session, EnvPatch), String> {
+    let session = db::get_session(pool, &session_id)
+        .await?
+        .ok_or_else(|| format!("Session {session_id} not found"))?;
+    if session.status == "running" {
+        return Err("Stop the session before moving it to a new task.".into());
+    }
+    let parent_task = db::get_task(pool, &session.task_id)
+        .await?
+        .ok_or_else(|| format!("Task {} not found", session.task_id))?;
+    let project = db::get_project(pool, &parent_task.project_id)
+        .await?
+        .ok_or_else(|| format!("Project {} not found", parent_task.project_id))?;
+
+    // Shut down any idle persistent CLI (e.g., prewarmed Claude/ACP process)
+    // bound to the old worktree cwd before relocating the session.
+    if let Some((_, mut proc)) = active.remove(&session_id) {
+        graceful_shutdown(&mut proc.child, &proc.stdin).await;
+    }
+
+    let needs_new_worktree = !parent_task.existing_directory && parent_task.is_git;
+
+    // Resolve Claude transcript home and setup hook env before touching disk.
+    let claude_home = if needs_new_worktree && session.resume_session_id.is_some() {
+        fork_claude_home(pool, &session, None, claude_home::process_default()).await?
+    } else {
+        None
+    };
+    let setup_env = if needs_new_worktree {
+        hook_account_env(app, &project.id, &project.setup_hook).await?
+    } else {
+        EnvPatch::default()
+    };
+
+    let (new_worktree_path, branch) = if needs_new_worktree {
+        let repo_path = project.repo_path.clone();
+        let branch = generate_branch_name(&repo_path);
+        let parent_worktree = parent_task.worktree_path.clone();
+        let base_branch = project.base_branch.clone();
+        let branch_for_blocking = branch.clone();
+        let path = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let new_path = crate::worktree::create_worktree(
+                &repo_path,
+                &branch_for_blocking,
+                &base_branch,
+            )?;
+            let parent_wt = std::path::Path::new(&parent_worktree);
+            match crate::snapshots::ephemeral_snapshot(parent_wt) {
+                Ok(Some(temp_sha)) => {
+                    let new_pb = std::path::PathBuf::from(&new_path);
+                    let tree_ref = format!("{temp_sha}^{{tree}}");
+                    run_git_ignoring_env(&new_pb, &["read-tree", "--reset", "-u", &tree_ref])
+                        .map_err(|e| format!("git read-tree on new worktree: {e}"))?;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[verun] move-session ephemeral snapshot failed: {e}");
+                }
+            }
+            Ok(new_path)
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))??;
+        (path, branch)
+    } else {
+        (parent_task.worktree_path.clone(), parent_task.branch.clone())
+    };
+
+    let port_offset = db::next_port_offset(pool, &parent_task.project_id).await?;
+    let new_task = build_moved_task(&parent_task, &session, new_worktree_path, branch, port_offset);
+
+    if let (Some(claude_home), Some(csid)) = (claude_home, session.resume_session_id.clone()) {
+        let parent_wt = parent_task.worktree_path.clone();
+        let new_wt = new_task.worktree_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let src = claude_home.from.session_path(std::path::Path::new(&parent_wt), &csid);
+            if src.exists() {
+                fork_claude_transcript(
+                    &claude_home,
+                    std::path::Path::new(&parent_wt),
+                    &csid,
+                    std::path::Path::new(&new_wt),
+                    &csid,
+                    None,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))??;
+    }
+
+    let moved_session = db::move_session_to_new_task(pool, &new_task, &session.id).await?;
+
+    let _ = app.emit(
+        "task-created",
+        serde_json::json!({ "taskId": new_task.id, "projectId": new_task.project_id }),
+    );
+    let _ = app.emit(
+        "session-moved",
+        serde_json::json!({ "session": moved_session, "fromTaskId": parent_task.id }),
+    );
+
+    Ok((new_task, moved_session, setup_env))
+}
+
 /// Run a git command in `cwd` with inherited `GIT_*` env vars stripped so
 /// the child process always operates on the given directory's own git state.
 fn run_git_ignoring_env(cwd: &std::path::Path, args: &[&str]) -> Result<(), String> {
@@ -6461,5 +6613,60 @@ mod tests {
 
         assert_eq!(refusal, None);
         assert!(!pending.contains_key("r1"));
+    }
+
+    #[test]
+    fn moved_task_prefers_session_name_and_preserves_directory_mode() {
+        let parent = Task {
+            id: "t1".into(),
+            project_id: "p1".into(),
+            name: Some("Parent task".into()),
+            worktree_path: "/repo/wt1".into(),
+            branch: "old-branch".into(),
+            created_at: 1,
+            merge_base_sha: None,
+            port_offset: 0,
+            archived: false,
+            archived_at: None,
+            last_commit_message: None,
+            parent_task_id: None,
+            agent_type: "claude".into(),
+            last_pushed_sha: None,
+            existing_directory: false,
+            is_git: true,
+        };
+        let mut session = Session {
+            id: "s1".into(),
+            task_id: "t1".into(),
+            name: Some("Auth migration".into()),
+            resume_session_id: Some("r1".into()),
+            status: "idle".into(),
+            started_at: 1,
+            ended_at: None,
+            total_cost: 0.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            parent_session_id: None,
+            forked_at_message_uuid: None,
+            agent_type: "antigravity".into(),
+            model: None,
+            closed_at: None,
+            account_id: None,
+        };
+
+        let moved = build_moved_task(&parent, &session, "/repo/wt2".into(), "new-branch".into(), 2);
+        assert_eq!(moved.name.as_deref(), Some("Auth migration"));
+        assert_eq!(moved.parent_task_id.as_deref(), Some("t1"));
+        assert_eq!(moved.agent_type, "antigravity");
+        assert_eq!(moved.worktree_path, "/repo/wt2");
+        assert_eq!(moved.branch, "new-branch");
+        assert!(!moved.existing_directory);
+        assert!(moved.is_git);
+
+        session.name = Some("   ".into());
+        let fallback = build_moved_task(&parent, &session, "/repo/wt2".into(), "new-branch".into(), 2);
+        assert_eq!(fallback.name.as_deref(), Some("Parent task"));
     }
 }

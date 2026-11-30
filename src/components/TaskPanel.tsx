@@ -6,11 +6,13 @@ import {
   ArrowRightLeft,
   ChevronDown,
   ClipboardCopy,
+  CornerUpRight,
   FolderOpen,
   GitCompare,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Play,
   Plus,
   RotateCcw,
@@ -64,7 +66,9 @@ import {
   isHandoffSession,
   loadOutputLines,
   loadSessions,
+  moveSessionToNewTask,
   outputItems,
+  renameSession,
   reopenSession,
   adoptOutsideSession,
   sessionById,
@@ -99,6 +103,7 @@ import {
   addToast,
   clearSessionUnread,
   consumePendingSessionNav,
+  focusOrSelectTask,
   getLastSessionForTask,
   isSessionUnread,
   pickAndAddProject,
@@ -230,7 +235,7 @@ function OpenInButton(props: { path: string }) {
         <ChevronDown size={10} />
       </button>
       <Show when={open()}>
-        <div class="absolute right-0 top-full mt-1 bg-surface-1 border border-border-subtle rounded-lg shadow-lg py-1 z-50 min-w-[120px]">
+        <div class="absolute right-0 top-full mt-1 bg-surface-2 ring-1 ring-outline/8 rounded-lg shadow-xl py-1 z-50 min-w-[120px]">
           <For each={EDITORS}>
             {(editor) => (
               <button
@@ -342,14 +347,30 @@ export const TaskPanel: Component = () => {
   } | null>(null);
   const closeTabMenu = () => setTabMenu(null);
 
-  // Session tab context menu: hand the session off to another harness.
+  // Session tab context menu & inline rename.
   const [sessionMenu, setSessionMenu] = createSignal<{
     x: number;
     y: number;
     session: Session;
   } | null>(null);
+  const [renamingSessionId, setRenamingSessionId] = createSignal<string | null>(null);
   const handoffTargets = (source: Session) =>
     agents.filter((a) => a.installed && a.id !== source.agentType);
+  const handleMoveToNewTask = async (session: Session) => {
+    try {
+      const prevSessions = sessionsForTask(session.taskId);
+      const result = await moveSessionToNewTask(session.id);
+      if (selectedSessionId() === session.id) {
+        const remaining = prevSessions.filter((s) => s.id !== session.id);
+        setSelectedSessionIdForTask(session.taskId, remaining[0]?.id ?? null);
+      }
+      focusOrSelectTask(result.task);
+      setSelectedSessionIdForTask(result.task.id, result.session.id);
+      setMainView(result.task.id, "session");
+    } catch (e) {
+      addToast(`Move to new task failed: ${String(e)}`, "error");
+    }
+  };
   const handleHandoff = async (
     source: Session,
     target: AgentType,
@@ -480,7 +501,7 @@ export const TaskPanel: Component = () => {
                     </p>
                     <div class="flex items-stretch justify-center gap-2">
                       <button
-                        class="flex flex-col items-start justify-center gap-1.5 w-32 h-14 px-3 rounded-md bg-surface-2 ring-1 ring-white/8 text-text-secondary hover:bg-surface-3 hover:text-text-primary transition-colors whitespace-nowrap"
+                        class="flex flex-col items-start justify-center gap-1.5 w-32 h-14 px-3 rounded-md bg-surface-2 ring-1 ring-outline/8 text-text-secondary hover:bg-surface-3 hover:text-text-primary transition-colors whitespace-nowrap"
                         onClick={pickAndAddProject}
                         title="Add an existing project (\u2318O)"
                       >
@@ -488,7 +509,7 @@ export const TaskPanel: Component = () => {
                         <span class="text-[11px]">Add project</span>
                       </button>
                       <button
-                        class="flex flex-col items-start justify-center gap-1.5 w-32 h-14 px-3 rounded-md bg-surface-2 ring-1 ring-white/8 text-text-secondary hover:bg-surface-3 hover:text-text-primary transition-colors whitespace-nowrap"
+                        class="flex flex-col items-start justify-center gap-1.5 w-32 h-14 px-3 rounded-md bg-surface-2 ring-1 ring-outline/8 text-text-secondary hover:bg-surface-3 hover:text-text-primary transition-colors whitespace-nowrap"
                         onClick={() => setShowCloneRepo(true)}
                         title="Clone a GitHub repository"
                       >
@@ -496,7 +517,7 @@ export const TaskPanel: Component = () => {
                         <span class="text-[11px]">Clone repo</span>
                       </button>
                       <button
-                        class="flex flex-col items-start justify-center gap-1.5 w-32 h-14 px-3 rounded-md bg-surface-2 ring-1 ring-white/8 text-text-secondary hover:bg-surface-3 hover:text-text-primary transition-colors whitespace-nowrap"
+                        class="flex flex-col items-start justify-center gap-1.5 w-32 h-14 px-3 rounded-md bg-surface-2 ring-1 ring-outline/8 text-text-secondary hover:bg-surface-3 hover:text-text-primary transition-colors whitespace-nowrap"
                         onClick={() => setShowBtsBuilder(true)}
                         title="Bootstrap a new project"
                       >
@@ -538,7 +559,7 @@ export const TaskPanel: Component = () => {
                   <div class="flex items-center gap-2 min-w-0 no-drag">
                     <TaskHeading projectName={projectById(t().projectId)?.name} taskName={t().name} />
                     <button
-                      class="text-[11px] text-text-tertiary hover:text-text-secondary truncate min-w-0 transition-colors"
+                      class="text-[11px] text-text-dim hover:text-text-secondary truncate min-w-0 transition-colors"
                       title="Click to copy path"
                       onClick={() => {
                         navigator.clipboard.writeText(t().worktreePath);
@@ -745,7 +766,7 @@ export const TaskPanel: Component = () => {
                 <Show when={!creating() && !error()}>
                   {/* Setup hook progress banner — thin status, controls are in header */}
                   <Show when={isSetupRunning(t().id)}>
-                    <div class="flex items-center gap-2 px-4 py-1.5 bg-accent-muted/30 border-b border-accent/10 text-xs text-text-secondary">
+                    <div class="flex items-center gap-2 px-4 py-1.5 bg-accent-muted/30 border-b-1 border-b-solid border-b-accent/15 text-xs text-text-secondary">
                       <Loader2
                         size={11}
                         class="animate-spin text-accent shrink-0"
@@ -754,7 +775,7 @@ export const TaskPanel: Component = () => {
                     </div>
                   </Show>
                   <Show when={setupFailed(t().id)}>
-                    <div class="flex items-center gap-2 px-4 py-1.5 bg-status-error/10 border-b border-status-error/10 text-xs text-status-error/80">
+                    <div class="flex items-center gap-2 px-4 py-1.5 bg-status-error/10 border-b-1 border-b-solid border-b-status-error/15 text-xs text-status-error/80">
                       <AlertCircle size={11} class="shrink-0" />
                       <span>
                         Setup failed
@@ -835,10 +856,58 @@ export const TaskPanel: Component = () => {
                                 <ArrowRightLeft size={9} />
                               </span>
                             </Show>
-                            <span>
-                              {session.name ||
-                                AGENT_DISPLAY_NAMES[session.agentType]}
-                            </span>
+                            <Show
+                              when={renamingSessionId() === session.id}
+                              fallback={
+                                <span
+                                  onDblClick={(e) => {
+                                    e.stopPropagation();
+                                    setRenamingSessionId(session.id);
+                                  }}
+                                >
+                                  {session.name ||
+                                    AGENT_DISPLAY_NAMES[session.agentType]}
+                                </span>
+                              }
+                            >
+                              {(() => {
+                                let cancelled = false;
+                                return (
+                                  <input
+                                    aria-label="Rename session"
+                                    class="text-[11px] bg-surface-1 text-text-primary ring-1 ring-accent/60 rounded px-1 py-0 w-28 outline-none"
+                                    value={
+                                      session.name ||
+                                      AGENT_DISPLAY_NAMES[session.agentType]
+                                    }
+                                    ref={(el) =>
+                                      requestAnimationFrame(() => {
+                                        el.focus();
+                                        el.select();
+                                      })
+                                    }
+                                    onKeyDown={(e) => {
+                                      e.stopPropagation();
+                                      if (e.key === "Enter") {
+                                        const val = e.currentTarget.value.trim();
+                                        if (val) renameSession(session.id, val);
+                                        setRenamingSessionId(null);
+                                      } else if (e.key === "Escape") {
+                                        cancelled = true;
+                                        setRenamingSessionId(null);
+                                      }
+                                    }}
+                                    onBlur={(e) => {
+                                      if (cancelled) return;
+                                      const val = e.currentTarget.value.trim();
+                                      if (val) renameSession(session.id, val);
+                                      setRenamingSessionId(null);
+                                    }}
+                                    onClick={(e) => e.stopPropagation()}
+                                  />
+                                );
+                              })()}
+                            </Show>
                             <SessionTime session={session} />
                             <Show when={sessionCosts[session.id] > 0}>
                               <span class="text-text-dim">
@@ -1047,7 +1116,7 @@ export const TaskPanel: Component = () => {
                                     </>
                                   }
                                 >
-                                  <div class="px-4 py-3 border-t border-border-subtle bg-surface-1 flex items-center gap-3">
+                                  <div class="px-4 py-3 border-t-1 border-t-solid border-t-outline/8 bg-surface-1 flex items-center gap-3">
                                     <Archive
                                       size={16}
                                       class="shrink-0 text-text-dim"
@@ -1117,6 +1186,20 @@ export const TaskPanel: Component = () => {
                       const menu = sessionMenu();
                       if (!menu) return [];
                       return [
+                        {
+                          label: "Rename",
+                          icon: Pencil,
+                          action: () => setRenamingSessionId(menu.session.id),
+                        },
+                        {
+                          label: "Move to new task",
+                          icon: CornerUpRight,
+                          disabled: menu.session.status === "running",
+                          action: () => {
+                            void handleMoveToNewTask(menu.session);
+                          },
+                        },
+                        { separator: true },
                         {
                           label: "Hand off\u2026",
                           icon: ArrowRightLeft,

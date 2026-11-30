@@ -136,7 +136,7 @@ export const ArchivedPage: Component = () => {
         </Show>
 
         <Show when={allArchived().length > 0}>
-          <div class="rounded-lg border border-border-subtle overflow-hidden">
+          <div class="rounded-lg ring-1 ring-outline/8 overflow-hidden">
             <table class="w-full border-collapse">
               <thead>
                 <For each={table.getHeaderGroups()}>
@@ -145,7 +145,7 @@ export const ArchivedPage: Component = () => {
                       <For each={headerGroup.headers}>
                         {header => (
                           <th
-                            class="text-left text-[10px] font-medium text-text-dim uppercase tracking-wider px-3 py-2.5 border-b border-border-subtle"
+                            class="text-left text-[10px] font-medium text-text-dim uppercase tracking-wider px-3 py-2.5 border-b-1 border-b-solid border-b-outline/8"
                             style={{ width: header.getSize() !== 150 ? `${header.getSize()}px` : undefined }}
                           >
                             {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
@@ -163,7 +163,7 @@ export const ArchivedPage: Component = () => {
                     return (
                       <tr
                         class={clsx(
-                          "group/row cursor-pointer transition-colors hover:bg-surface-2 border-b border-border-subtle last:border-b-0",
+                          "group/row cursor-pointer transition-colors hover:bg-surface-2 border-b-1 border-b-solid border-b-outline/8 last:border-b-0",
                           restoring() && "opacity-50 pointer-events-none",
                         )}
                         onClick={() => handleClick(row.original.id, row.original.projectId)}

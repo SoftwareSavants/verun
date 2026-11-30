@@ -14,6 +14,8 @@ vi.mock('../lib/ipc', async (importOriginal) => ({
   listSteps: vi.fn(() => Promise.resolve([])),
   prewarmSession: vi.fn(() => Promise.resolve()),
   createSessionHandoff: vi.fn(),
+  renameSession: vi.fn(() => Promise.resolve()),
+  moveSessionToNewTask: vi.fn(),
 }))
 vi.mock('../lib/lsp', () => ({ getLspClient: vi.fn(() => Promise.resolve()) }))
 vi.mock('../lib/newSession', () => ({ openNewSession: vi.fn() }))
@@ -123,12 +125,53 @@ describe('<TaskPanel /> session handoff', () => {
     setAgents([agent('claude', 'Claude Code'), agent('codex', 'Codex'), agent('antigravity', 'Antigravity'), agent('cursor', 'Cursor', false)])
   })
 
-  test('right-clicking a session tab offers one Hand off item', async () => {
+  test('right-clicking a session tab offers Rename, Move to new task, and Hand off', async () => {
     const tab = await show([makeSession({ id: 's1', agentType: 'claude' })])
     fireEvent.contextMenu(tab('s1').getByText('Claude Code'))
 
     const labels = screen.getAllByRole('button').filter(b => b.hasAttribute('data-menu-item')).map(b => b.textContent)
-    expect(labels).toEqual(['Hand off\u2026'])
+    expect(labels).toEqual(['Rename', 'Move to new task', 'Hand off\u2026'])
+  })
+
+  test('renaming a session saves on Enter and cancels on Escape', async () => {
+    vi.mocked(ipc.renameSession).mockClear()
+    const tab = await show([makeSession({ id: 's1', agentType: 'claude', name: 'Old name' })])
+
+    fireEvent.contextMenu(tab('s1').getByText('Old name'))
+    fireEvent.click(screen.getByText('Rename'))
+
+    const input = tab('s1').getByDisplayValue('Old name') as HTMLInputElement
+    fireEvent.input(input, { target: { value: 'Cancelled' } })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(ipc.renameSession).not.toHaveBeenCalled()
+    expect(tab('s1').getByText('Old name')).toBeTruthy()
+
+    // Double-click also opens inline rename
+    fireEvent.dblClick(tab('s1').getByText('Old name'))
+    const input2 = tab('s1').getByDisplayValue('Old name') as HTMLInputElement
+    input2.value = 'Fresh name'
+    fireEvent.keyDown(input2, { key: 'Enter' })
+
+    expect(ipc.renameSession).toHaveBeenCalledWith('s1', 'Fresh name')
+    expect(tab('s1').getByText('Fresh name')).toBeTruthy()
+  })
+
+  test('Move to new task calls IPC and switches selection to the new task', async () => {
+    const movedTask: Task = { ...task, id: 't2', name: 'Auth work', branch: 'moved-branch', parentTaskId: 't1' }
+    const movedSession = makeSession({ id: 's1', taskId: 't2', name: 'Auth work' })
+    vi.mocked(ipc.moveSessionToNewTask).mockResolvedValue({ task: movedTask, session: movedSession })
+
+    const tab = await show([makeSession({ id: 's1', agentType: 'claude', name: 'Auth work' })])
+    fireEvent.contextMenu(tab('s1').getByText('Auth work'))
+    fireEvent.click(screen.getByText('Move to new task'))
+
+    await waitFor(() => expect(ipc.moveSessionToNewTask).toHaveBeenCalledWith('s1'))
+  })
+
+  test('Move to new task is disabled while a session is running', async () => {
+    const tab = await show([makeSession({ id: 's1', agentType: 'claude', status: 'running' })])
+    fireEvent.contextMenu(tab('s1').getByText('Claude Code'))
+    expect(screen.getByText('Move to new task').hasAttribute('disabled')).toBe(true)
   })
 
   test('Hand off opens the harness picker without the source harness, and the pick hands off', async () => {

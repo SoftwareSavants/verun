@@ -116,6 +116,12 @@ export const sendMessage = (sessionId: string, message: string, attachments?: At
 export const updateSessionModel = (sessionId: string, model: string | null) =>
   invoke<void>('update_session_model', { sessionId, model })
 
+export const renameSession = (sessionId: string, name: string) =>
+  invoke<void>('rename_session', { sessionId, name })
+
+export const moveSessionToNewTask = (sessionId: string) =>
+  invoke<TaskWithSession>('move_session_to_new_task', { sessionId })
+
 // Best-effort pre-warm: for persistent agents (Claude) this spawns the CLI in
 // the background so the first user message doesn't pay the boot cost. No-op
 // for non-persistent agents. Fire-and-forget — callers should swallow errors.

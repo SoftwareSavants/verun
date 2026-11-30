@@ -1,4 +1,4 @@
-import { openTaskBoard, showTaskBoard } from '../store/ui';
+import { openTaskBoard, setShowTaskBoard, showTaskBoard } from '../store/ui';
 import { taskStatus, needsYou } from '../store/taskStatus';
 import { TaskStatusIcon } from './TaskStatusIcon';
 import { KeepAwakeButton } from './KeepAwakeButton';
@@ -47,7 +47,6 @@ import {
 import {
   selectedTaskId,
   setSelectedProjectId,
-  setSelectedTaskId,
   showSettings,
   setShowSettings,
   showArchived,
@@ -96,7 +95,14 @@ interface MenuPos {
 type MenuItem = ContextMenuItem;
 
 const QUEUE_COLLAPSED_KEY = 'verun:needsYouCollapsed';
+const COLLAPSED_PROJECTS_KEY = 'verun:collapsedProjects';
 const readQueueCollapsed = () => { try { return localStorage.getItem(QUEUE_COLLAPSED_KEY) === 'true' } catch { return false } };
+const readCollapsedProjects = (): Set<string> => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_PROJECTS_KEY) ?? '[]');
+    return Array.isArray(raw) ? new Set(raw.filter((x): x is string => typeof x === 'string')) : new Set();
+  } catch { return new Set(); }
+};
 
 export const Sidebar: Component = () => {
   const [queueCollapsed, setQueueCollapsedSignal] = createSignal(readQueueCollapsed());
@@ -104,6 +110,26 @@ export const Sidebar: Component = () => {
     setQueueCollapsedSignal(v);
     try { localStorage.setItem(QUEUE_COLLAPSED_KEY, String(v)) } catch { /* ignore */ }
   };
+  const [collapsedProjects, setCollapsedProjects] = createSignal<Set<string>>(readCollapsedProjects());
+  const isProjectCollapsed = (projectId: string) => collapsedProjects().has(projectId);
+  const toggleProjectCollapsed = (projectId: string) => {
+    setCollapsedProjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      try { localStorage.setItem(COLLAPSED_PROJECTS_KEY, JSON.stringify([...next])); } catch { /* ignore */ }
+      return next;
+    });
+  };
+  const matchingSearchTasks = createMemo(() => {
+    const q = projectQuery().trim().toLowerCase();
+    if (!q) return [];
+    return tasks.filter(t => {
+      if (t.archived) return false;
+      const pName = projectById(t.projectId)?.name ?? '';
+      return (t.name || '').toLowerCase().includes(q) || t.branch.toLowerCase().includes(q) || pName.toLowerCase().includes(q);
+    });
+  });
   const [contextMenu, setContextMenu] = createSignal<{
     pos: MenuPos;
     items: MenuItem[];
@@ -353,26 +379,34 @@ export const Sidebar: Component = () => {
               {task.name || "New task"}
             </span>
           }>
-            <input
-              class="text-xs bg-bg-secondary text-text-primary border border-border-active rounded px-1 py-0 w-full outline-none"
-              value={task.name || ""}
-              ref={(el) => requestAnimationFrame(() => { el.focus(); el.select() })}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const val = e.currentTarget.value.trim()
-                  if (val) updateTaskName(task.id, val)
-                  setRenamingTaskId(null)
-                } else if (e.key === 'Escape') {
-                  setRenamingTaskId(null)
-                }
-              }}
-              onBlur={(e) => {
-                const val = e.currentTarget.value.trim()
-                if (val) updateTaskName(task.id, val)
-                setRenamingTaskId(null)
-              }}
-              onClick={(e) => e.stopPropagation()}
-            />
+            {(() => {
+              let cancelled = false;
+              return (
+                <input
+                  class="text-xs bg-surface-0 text-text-primary ring-1 ring-accent/60 rounded px-1.5 py-0.5 w-full outline-none"
+                  value={task.name || ""}
+                  ref={(el) => requestAnimationFrame(() => { el.focus(); el.select() })}
+                  onKeyDown={(e) => {
+                    e.stopPropagation()
+                    if (e.key === 'Enter') {
+                      const val = e.currentTarget.value.trim()
+                      if (val) updateTaskName(task.id, val)
+                      setRenamingTaskId(null)
+                    } else if (e.key === 'Escape') {
+                      cancelled = true
+                      setRenamingTaskId(null)
+                    }
+                  }}
+                  onBlur={(e) => {
+                    if (cancelled) return
+                    const val = e.currentTarget.value.trim()
+                    if (val) updateTaskName(task.id, val)
+                    setRenamingTaskId(null)
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                />
+              );
+            })()}
           </Show>
           <Show when={task.parentTaskId}>
             <GitBranch size={10} class="shrink-0 text-text-dim" aria-label="Forked task" />
@@ -396,7 +430,7 @@ export const Sidebar: Component = () => {
         <Show when={hasError() && getCloudTaskPhase(task.id)}>
           <button class="btn-ghost text-xs" onClick={e => { e.stopPropagation(); retryCloudTaskImport(task.id) }}>Retry</button>
         </Show>
-        <Show when={!archiving() && !getCloudTaskPhase(task.id)}>
+        <Show when={!archiving() && !getCloudTaskPhase(task.id) && renamingTaskId() !== task.id}>
           <Show when={bindingIdx() !== null}>
             <kbd class={`absolute right-2 ${trailing} h-5 flex items-center leading-none text-[10px] font-mono text-text-dim pointer-events-none group-hover/task:opacity-0 transition-opacity`}>
               {'\u2318'}{bindingIdx()! + 1}
@@ -495,17 +529,32 @@ export const Sidebar: Component = () => {
                 <span class="tabular-nums">{needsYouTasks().length}</span>
               </button>
               <Show when={!queueCollapsed()}>
-                <div>
+                <div class="flex flex-col gap-0.5">
                   <For each={needsYouTasks()}>{(task) => {
                     const status = () => taskStatus(task.id);
+                    const proj = () => projectById(task.projectId);
+                    const selected = () => !isTaskWindowed(task.id) && selectedTaskId() === task.id;
                     return (
-                      <button type="button" class="w-full pl-2 pr-2 py-1.5 flex items-center gap-2 text-left rounded-md hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent"
-                        classList={{ 'bg-surface-2': selectedTaskId() === task.id }}
-                        title={`${task.name || 'New task'}\n${projectById(task.projectId)?.name ?? ''} · ${status().label}`}
-                        onClick={() => { revealProject(task.projectId); focusOrSelectTask(task); }}>
-                        <TaskStatusIcon kind={status().kind} label={status().label} />
-                        <span class="flex-1 min-w-0 text-xs text-text-primary truncate">{task.name || 'New task'}</span>
-                        <span class={clsx('shrink-0 text-[10px] font-medium', status().kind === 'input' ? 'text-status-waiting' : 'text-status-error')}>{status().label}</span>
+                      <button type="button" class="w-full pl-2 pr-2 py-1.5 flex items-start gap-2 text-left rounded-md hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent"
+                        classList={{ 'bg-surface-2': selected() }}
+                        style={selected() ? { 'box-shadow': 'inset 2px 0 0 rgb(var(--accent-rgb))' } : undefined}
+                        title={`${task.name || 'New task'}\n${proj()?.name ?? ''} · ${status().label}`}
+                        onClick={() => { revealProject(task.projectId); focusOrSelectTask(task); }}
+                        onDblClick={() => ipc.openTaskWindow(task.id, task.name || undefined)}
+                        onContextMenu={(e) => showTaskMenu(e, task.id)}>
+                        <span class="h-4 flex items-center shrink-0"><TaskStatusIcon kind={status().kind} label={status().label} /></span>
+                        <span class="flex-1 min-w-0 flex flex-col gap-0.5">
+                          <span class="flex items-center gap-1.5 min-w-0">
+                            <span class="flex-1 min-w-0 text-xs font-medium text-text-primary truncate">{task.name || 'New task'}</span>
+                            <span class={clsx('shrink-0 text-[10px] font-medium', status().kind === 'input' ? 'text-status-waiting' : 'text-status-error')}>{status().label}</span>
+                          </span>
+                          <Show when={proj()}>
+                            <span class="flex items-center gap-1.5 text-[10px] text-text-dim min-w-0">
+                              <span class="w-1.5 h-1.5 rounded-full shrink-0" style={{ 'background-color': projectColor(task.projectId) }} />
+                              <span class="truncate">{proj()!.name}</span>
+                            </span>
+                          </Show>
+                        </span>
                       </button>
                     );
                   }}</For>
@@ -529,12 +578,35 @@ export const Sidebar: Component = () => {
             </>)} />
           </Show>
           <Show when={projectQuery().trim()}>
-            <p class="text-[10px] text-text-dim px-2 py-1">Results from all groups</p>
-            <For each={visibleProjects(projects)}>{project => <button class="w-full px-2 py-2 text-left rounded-md hover:bg-surface-2" onClick={() => reveal(project.id)}>
-              <span class="block text-xs text-text-primary truncate">{project.name}</span>
-              <span class="block text-[10px] text-text-dim">{groupName(projectGroup(project.id))}</span>
-            </button>}</For>
-            <Show when={visibleProjects(projects).length === 0}><p class="text-xs text-text-muted p-2">No matching projects.</p></Show>
+            <Show when={matchingSearchTasks().length > 0}>
+              <p class="text-[10px] font-medium uppercase tracking-wider text-text-dim px-2 pt-1 pb-0.5">Tasks</p>
+              <div class="flex flex-col gap-0.5 mb-2">
+                <For each={matchingSearchTasks()}>{task => {
+                  const status = () => taskStatus(task.id);
+                  const proj = () => projectById(task.projectId);
+                  return (
+                    <button type="button" class="w-full px-2 py-1.5 flex items-start gap-2 text-left rounded-md hover:bg-surface-2"
+                      onClick={() => { revealProject(task.projectId); focusOrSelectTask(task); }}>
+                      <span class="h-4 flex items-center shrink-0"><TaskStatusIcon kind={status().kind} label={status().label} /></span>
+                      <span class="flex-1 min-w-0 flex flex-col gap-0.5">
+                        <span class="text-xs text-text-primary truncate">{task.name || 'New task'}</span>
+                        <span class="text-[10px] text-text-dim truncate">{proj()?.name ?? ''} · {task.branch}</span>
+                      </span>
+                    </button>
+                  );
+                }}</For>
+              </div>
+            </Show>
+            <Show when={visibleProjects(projects).length > 0}>
+              <p class="text-[10px] font-medium uppercase tracking-wider text-text-dim px-2 pt-1 pb-0.5">Projects</p>
+              <For each={visibleProjects(projects)}>{project => <button type="button" class="w-full px-2 py-1.5 text-left rounded-md hover:bg-surface-2" onClick={() => reveal(project.id)}>
+                <span class="block text-xs text-text-primary truncate">{project.name}</span>
+                <span class="block text-[10px] text-text-dim">{groupName(projectGroup(project.id))}</span>
+              </button>}</For>
+            </Show>
+            <Show when={matchingSearchTasks().length === 0 && visibleProjects(projects).length === 0}>
+              <p class="text-xs text-text-muted p-2">No matching tasks or projects.</p>
+            </Show>
           </Show>
           <Show when={!projectQuery().trim() && sidebarView() === 'projects'}>
           <For each={sections()}>{section => <div>
@@ -544,13 +616,26 @@ export const Sidebar: Component = () => {
             <Show when={!section.collapsed}>
               <Show when={section.projects.length === 0}><p class="px-2 py-2 text-[11px] text-text-dim">No projects yet. Right-click a project to move it here.</p></Show>
           <For each={section.projects}>
-            {(project) => (
+            {(project) => {
+              const projectTasks = () => activeTasksByProject()[project.id] || [];
+              const collapsed = () => isProjectCollapsed(project.id);
+              const projectNeedsAttention = () => projectTasks().some(t => needsYou(t.id));
+              return (
               <div class="mb-2">
                 <div
-                  class="w-full text-left px-2 py-1 rounded-md flex items-center justify-between group cursor-pointer min-w-0 hover:bg-surface-2"
+                  class="w-full text-left px-1.5 py-1 rounded-md flex items-center justify-between gap-1 group min-w-0 hover:bg-surface-2"
                   onContextMenu={(e) => showProjectMenu(e, project.id)}
                 >
-                  <span class="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    class="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer focus-visible:ring-2 focus-visible:ring-accent rounded"
+                    aria-expanded={!collapsed()}
+                    aria-label={`${collapsed() ? 'Expand' : 'Collapse'} ${project.name}`}
+                    onClick={() => toggleProjectCollapsed(project.id)}
+                  >
+                    <span class="shrink-0 text-text-dim transition-opacity" classList={{ 'opacity-0 group-hover:opacity-100': !collapsed() }}>
+                      <Show when={collapsed()} fallback={<ChevronDown size={11} />}><ChevronRight size={11} /></Show>
+                    </span>
                     <span
                       class="shrink-0 w-4 h-4 rounded-sm text-[10px] font-semibold uppercase flex items-center justify-center"
                       style={{
@@ -563,9 +648,16 @@ export const Sidebar: Component = () => {
                     <span class="text-[11px] font-semibold text-text-primary truncate">
                       {project.name}
                     </span>
-                  </span>
+                    <Show when={collapsed() && projectTasks().length > 0}>
+                      <span class="text-[10px] tabular-nums text-text-dim shrink-0">{projectTasks().length}</span>
+                    </Show>
+                    <Show when={collapsed() && projectNeedsAttention()}>
+                      <span class="w-1.5 h-1.5 rounded-full bg-status-waiting shrink-0" title="Needs attention" />
+                    </Show>
+                  </button>
                   <button
-                    class="p-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity text-text-muted hover:text-text-secondary shrink-0"
+                    type="button"
+                    class="p-0.5 rounded opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-text-muted hover:text-text-secondary shrink-0"
                     onClick={(e) => {
                       e.stopPropagation();
                       requestNewTaskForProject(project.id);
@@ -576,27 +668,30 @@ export const Sidebar: Component = () => {
                   </button>
                 </div>
 
-                <Show when={(activeTasksByProject()[project.id] || []).length === 0}>
-                  <div class="px-2 pt-1">
-                    <button
-                      class="text-[10px] text-text-dim hover:text-text-muted transition-colors cursor-pointer"
-                      onClick={() => requestNewTaskForProject(project.id)}
-                    >
-                      + New task
-                    </button>
-                  </div>
-                </Show>
+                <Show when={!collapsed()}>
+                  <Show when={projectTasks().length === 0}>
+                    <div class="px-2 pt-1">
+                      <button
+                        class="text-[10px] text-text-dim hover:text-text-muted transition-colors cursor-pointer"
+                        onClick={() => requestNewTaskForProject(project.id)}
+                      >
+                        + New task
+                      </button>
+                    </div>
+                  </Show>
 
-                <Show when={(activeTasksByProject()[project.id] || []).length > 0}>
-                  <div class="mt-1 flex flex-col gap-0.5">
-                    <For each={activeTasksByProject()[project.id] || []}>
-                      {(task) => renderTaskRow(task)}
-                    </For>
-                  </div>
+                  <Show when={projectTasks().length > 0}>
+                    <div class="mt-1 flex flex-col gap-0.5">
+                      <For each={projectTasks()}>
+                        {(task) => renderTaskRow(task)}
+                      </For>
+                    </div>
+                  </Show>
                 </Show>
 
               </div>
-            )}
+              );
+            }}
           </For>
             </Show>
           </div>}</For>
@@ -604,7 +699,7 @@ export const Sidebar: Component = () => {
         </div>
 
         {/* Footer — compact icon strip */}
-        <div class="border-t border-border-subtle flex items-center gap-1 px-2 py-1.5 no-drag">
+        <div class="border-t-1 border-t-solid border-t-outline/8 flex items-center gap-1 px-2 py-1.5 no-drag">
           <button
             class={clsx(
               'p-1.5 rounded-md transition-colors',
@@ -615,7 +710,7 @@ export const Sidebar: Component = () => {
             onClick={() => {
               const next = !showArchived()
               setShowArchived(next)
-              if (next) { setShowSettings(false); setSelectedTaskId(null) }
+              if (next) { setShowSettings(false); setShowTaskBoard(false) }
             }}
             title="Archived"
           >

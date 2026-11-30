@@ -37,3 +37,17 @@ test('mouse choices update the value; disabled selects cannot open', () => {
   expect(change).toHaveBeenCalledWith('cloud')
   expect(screen.queryByRole('listbox')).toBeNull()
 })
+
+test('compact listbox clamps horizontally inside the viewport when anchored near the right edge', () => {
+  Object.defineProperty(window, 'innerWidth', { value: 300, configurable: true })
+  const view = render(() => <Select size="compact" label="Group" value="local" options={options} onChange={() => {}} />)
+  const trigger = view.getByRole('combobox', { name: 'Group' })
+  vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+    left: 250, right: 295, top: 40, bottom: 64, width: 45, height: 24, x: 250, y: 40, toJSON: () => ({}),
+  })
+  fireEvent.click(trigger)
+  const listbox = screen.getByRole('listbox', { name: 'Group' })
+  const left = parseFloat(listbox.style.left)
+  const width = parseFloat(listbox.style.width)
+  expect(left + width).toBeLessThanOrEqual(window.innerWidth - 8)
+})
