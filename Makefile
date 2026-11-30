@@ -1,10 +1,13 @@
-.PHONY: dev build check test test-rust test-frontend lint setup clean
+.PHONY: dev build release check test test-rust test-frontend lint setup clean
 
 dev:
 	pnpm tauri dev --config src-tauri/tauri.dev.conf.json --features dev-notifications
 
 build:
 	pnpm tauri build
+
+release:
+	bash scripts/release.sh
 
 check:
 	bash scripts/check.sh
