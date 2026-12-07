@@ -124,15 +124,45 @@ describe('<Sidebar /> UX improvements', () => {
     expect(selectedTaskId()).toBe('t1')
   })
 
-  test('Needs you items show their project name so tasks across projects are distinguishable', () => {
-    setSessions([makeSession({ id: 's1', taskId: 't1', status: 'running' })])
+  test('attention tasks are ranked above other tasks in their project with distinct styling instead of a separate Needs you section', () => {
+    setTasks([
+      makeTask('t1', 'p1', 'Normal first task', 'normal-first'),
+      makeTask('t3', 'p1', 'Blocked approval task', 'blocked-approval'),
+      makeTask('t2', 'p2', 'Dark mode polish', 'ui-polish'),
+    ])
+    setSessions([makeSession({ id: 's3', taskId: 't3', status: 'running' })])
     setPendingApprovals({
-      s1: [{ requestId: 'r1', sessionId: 's1', toolName: 'Bash', toolInput: { command: 'rm -rf' } }],
+      s3: [{ requestId: 'r1', sessionId: 's3', toolName: 'Bash', toolInput: { command: 'rm -rf' } }],
     })
     render(() => <Sidebar />)
 
-    const region = screen.getByRole('region', { name: 'Needs you' })
-    expect(within(region).getByText('Fix oauth redirect')).toBeTruthy()
-    expect(within(region).getByText('Alpha')).toBeTruthy()
+    expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
+    const rows = Array.from(document.querySelectorAll('[data-sidebar-task]')) as HTMLElement[]
+    const p1Rows = rows.filter(el => el.dataset.sidebarTask === 't1' || el.dataset.sidebarTask === 't3')
+    expect(p1Rows.map(el => el.dataset.sidebarTask)).toEqual(['t3', 't1'])
+    expect(p1Rows[0].dataset.needsAttention).toBe('true')
+    expect(within(p1Rows[0]).getByText('Needs input')).toBeTruthy()
+    expect(p1Rows[1].dataset.needsAttention).toBeUndefined()
+  })
+
+  test('in recent view, attention tasks are ranked at the top of the list without a separate Needs you section', () => {
+    setSidebarView('recent')
+    const now = Date.now()
+    setTasks([
+      { ...makeTask('t1', 'p1', 'Fix oauth redirect', 'oauth-fix'), createdAt: now },
+      { ...makeTask('t2', 'p2', 'Dark mode polish', 'ui-polish'), createdAt: now - 60_000 },
+    ])
+    setSessions([makeSession({ id: 's2', taskId: 't2', status: 'running' })])
+    setPendingApprovals({
+      s2: [{ requestId: 'r1', sessionId: 's2', toolName: 'Bash', toolInput: { command: 'ls' } }],
+    })
+    render(() => <Sidebar />)
+
+    expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
+    const list = screen.getByRole('list', { name: 'Recent tasks' })
+    const rows = Array.from(list.querySelectorAll('[data-sidebar-task]')) as HTMLElement[]
+    expect(rows.map(el => el.dataset.sidebarTask)).toEqual(['t2', 't1'])
+    expect(rows[0].dataset.needsAttention).toBe('true')
+    expect(within(rows[0]).getByText('Needs input')).toBeTruthy()
   })
 })

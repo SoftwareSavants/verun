@@ -9,9 +9,11 @@ export const QUIET_AFTER_MS = 3 * 24 * 3600_000
 export interface RecentRow { id: string; column: BoardColumn; lastActive: number }
 
 export function recentTasks<T extends RecentRow>(rows: readonly T[], now: number, quietAfter = QUIET_AFTER_MS) {
-  // Needs you is pinned above the list; archived work isn't listed.
-  const listed = rows.filter(r => r.column !== 'attention' && r.column !== 'archived').sort((a, b) => b.lastActive - a.lastActive)
-  const isQuiet = (r: T) => r.column !== 'running' && now - r.lastActive > quietAfter
+  // Attention tasks rank above other tasks in-place; archived work isn't listed.
+  const listed = rows
+    .filter(r => r.column !== 'archived')
+    .sort((a, b) => Number(b.column === 'attention') - Number(a.column === 'attention') || b.lastActive - a.lastActive)
+  const isQuiet = (r: T) => r.column !== 'attention' && r.column !== 'running' && now - r.lastActive > quietAfter
   return { recent: listed.filter(r => !isQuiet(r)), quiet: listed.filter(isQuiet) }
 }
 

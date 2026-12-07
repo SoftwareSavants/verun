@@ -40,11 +40,11 @@ Choose models per session, including Claude Opus 5.5, Claude Fable 5.2, GPT-6.1 
 
 ## Full workspace, not just a launcher
 
-- **Needs you queue** - the sidebar pins every task waiting on input, failing CI, conflicting or errored at the top, with the reason on each row; every task shows a distinct status icon that matches the board.
+- **Attention ranking** - tasks waiting on input, failing CI, conflicting, or errored rank at the top of their project (and at the top of the Recent view) with distinct tinting and an inline reason badge instead of being moved to a separate section; every task shows a status icon matching the board.
 - **Keep awake** - Verun keeps your Mac awake while agents are working and lets it sleep once they're idle or waiting on you. Click the cup in the sidebar to keep the screen on for a set time or until you turn it off, sessions or not.
 - **Continue & import outside sessions** - Claude Code and Codex sessions you started in a terminal show under the `+` palette's **Recent** tab; searching or pasting any Verun task/session ID or external agent session ID there (or in New task's **Import ID** tab) opens an existing task/session directly or imports and resumes it.
 - **Quick tasks** - run an agent in any folder, including your home folder or a non-git directory, without adding a project first: the sidebar + menu or `⌘⌥N`. Good for quick investigations and cross-project cleanups.
-- **Recent tasks** - flip the sidebar from projects to one list by recent activity: Needs you pinned on top, then the work you're in the middle of first with each task's project and age, and anything untouched for days folded away. The board orders cards by recent activity too.
+- **Recent tasks** - flip the sidebar from projects to one list by recent activity: attention-needed tasks ranked at the top, then the work you're in the middle of first with each task's project and age, and anything untouched for days folded away. The board orders cards by recent activity too.
 - **Project groups** - organize repositories into collapsible sidebar sections, focus on one group, and search across every group without missing tasks that need attention.
 
 - **Continue from Claude cloud** - search cloud sessions directly in New Task and click one to import its conversation and code onto an independent local branch, without terminal steps. Imports run in the background with sidebar progress and retry. Requires Claude Code signed in with a Claude subscription.

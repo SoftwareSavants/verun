@@ -12,10 +12,10 @@ describe('sidebarOrder', () => {
     expect(ids(o.navigation)).toEqual(['a', 'b', 'c'])
   })
 
-  // Recent view: Needs you on top, then the recent list, as the screen shows them.
+  // Recent view: attention tasks are ranked at the top of recent itself, so numbered and navigation match.
   test('in the recent view, they follow what the screen shows', () => {
-    const o = sidebarOrder('recent', { byProject: [t('a'), t('b'), t('c'), t('d')], recent: [t('c'), t('a')], needsYou: [t('b')] })
-    expect(ids(o.numbered)).toEqual(['c', 'a'])
+    const o = sidebarOrder('recent', { byProject: [t('a'), t('b'), t('c'), t('d')], recent: [t('b'), t('c'), t('a')], needsYou: [t('b')] })
+    expect(ids(o.numbered)).toEqual(['b', 'c', 'a'])
     expect(ids(o.navigation)).toEqual(['b', 'c', 'a'])
   })
 })

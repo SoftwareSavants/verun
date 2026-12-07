@@ -20,7 +20,7 @@ import {
 } from "solid-js";
 import type { Task } from "../types";
 import { formatAgo } from "../lib/format";
-import { sidebarMinute, sidebarNeedsYou, sidebarRecent, numberedTasks } from "../store/sidebarOrder";
+import { sidebarMinute, sidebarNeedsYou, sidebarRecent, numberedTasks, rankedTasksForProject } from "../store/sidebarOrder";
 import { sidebarView } from "../store/sidebarView";
 import { RecentTaskList } from "./RecentTaskList";
 import { refreshTaskGit } from "../store/git";
@@ -94,9 +94,7 @@ interface MenuPos {
 }
 type MenuItem = ContextMenuItem;
 
-const QUEUE_COLLAPSED_KEY = 'verun:needsYouCollapsed';
 const COLLAPSED_PROJECTS_KEY = 'verun:collapsedProjects';
-const readQueueCollapsed = () => { try { return localStorage.getItem(QUEUE_COLLAPSED_KEY) === 'true' } catch { return false } };
 const readCollapsedProjects = (): Set<string> => {
   try {
     const raw = JSON.parse(localStorage.getItem(COLLAPSED_PROJECTS_KEY) ?? '[]');
@@ -105,11 +103,6 @@ const readCollapsedProjects = (): Set<string> => {
 };
 
 export const Sidebar: Component = () => {
-  const [queueCollapsed, setQueueCollapsedSignal] = createSignal(readQueueCollapsed());
-  const setQueueCollapsed = (v: boolean) => {
-    setQueueCollapsedSignal(v);
-    try { localStorage.setItem(QUEUE_COLLAPSED_KEY, String(v)) } catch { /* ignore */ }
-  };
   const [collapsedProjects, setCollapsedProjects] = createSignal<Set<string>>(readCollapsedProjects());
   const isProjectCollapsed = (projectId: string) => collapsedProjects().has(projectId);
   const toggleProjectCollapsed = (projectId: string) => {
@@ -168,7 +161,7 @@ export const Sidebar: Component = () => {
 
   const activeTasksByProject = createMemo(() => {
     const byProject: Record<string, typeof tasks> = {}
-    for (const p of projects) byProject[p.id] = activeTasksForProject(p.id)
+    for (const p of projects) byProject[p.id] = rankedTasksForProject(p.id)
     return byProject
   })
 
@@ -343,6 +336,9 @@ export const Sidebar: Component = () => {
     const handleClick = () => focusOrSelectTask(task);
 
     const isSelected = () => !windowed() && selectedTaskId() === task.id;
+    const attention = () => needsYou(task.id) || hasError();
+    const isWaiting = () => !hasError() && status().kind === 'input';
+    const attentionLabel = () => hasError() ? 'Setup failed' : status().label;
     // The shortcut and archive button sit on the meta line in a tile, beside
     // the title in a plain row.
     const trailing = meta ? 'bottom-[3px]' : 'top-1/2 -translate-y-1/2';
@@ -351,12 +347,21 @@ export const Sidebar: Component = () => {
 
     return (
       <div
+        data-sidebar-task={task.id}
+        data-needs-attention={attention() ? 'true' : undefined}
         class={clsx(
-          "group/task relative pl-2 pr-2 py-1.5 rounded-md flex gap-2 cursor-pointer",
+          "group/task relative pl-2 pr-2 py-1.5 rounded-md flex gap-2 cursor-pointer transition-colors",
           meta ? "items-start" : "items-center",
           isSelected()
-            ? "bg-surface-2"
-            : "hover:bg-surface-2",
+            ? clsx(
+                "bg-surface-2",
+                attention() && (isWaiting() ? "ring-1 ring-status-waiting/35" : "ring-1 ring-status-error/35"),
+              )
+            : attention()
+              ? (isWaiting()
+                  ? "bg-status-waiting/10 ring-1 ring-status-waiting/20 hover:bg-status-waiting/15"
+                  : "bg-status-error/10 ring-1 ring-status-error/20 hover:bg-status-error/15")
+              : "hover:bg-surface-2",
           archiving() && "opacity-50 pointer-events-none",
           windowed() && "opacity-60",
         )}
@@ -370,11 +375,12 @@ export const Sidebar: Component = () => {
           <TaskStatusIcon kind={hasError() ? 'failed' : status().kind} label={hasError() ? 'Setup failed' : status().label} />
         </span>
         <div class="flex-1 min-w-0 flex flex-col gap-0.5">
-        <div class={clsx("min-w-0 flex items-center gap-1.5", meta ? "h-4" : bindingIdx() !== null && "pr-5")}>
+        <div class={clsx("min-w-0 flex items-center gap-1.5", meta ? "h-4" : (bindingIdx() !== null || attention()) && "pr-6")}>
           <Show when={renamingTaskId() === task.id} fallback={
             <span class={clsx(
               "text-xs truncate",
-              unread() || isSelected() ? "text-text-primary font-medium" : "text-text-secondary"
+              attention() && "flex-1 min-w-0",
+              attention() || unread() || isSelected() ? "text-text-primary font-medium" : "text-text-secondary"
             )}>
               {task.name || "New task"}
             </span>
@@ -421,6 +427,16 @@ export const Sidebar: Component = () => {
           </Show>
           <Show when={cloudPhase()}>
             <span class="text-[10px] text-text-dim truncate">{cloudPhase()}</span>
+          </Show>
+          <Show when={attention() && !cloudPhase() && renamingTaskId() !== task.id}>
+            <span
+              class={clsx(
+                "shrink-0 text-[10px] font-medium",
+                isWaiting() ? "text-status-waiting" : "text-status-error",
+              )}
+            >
+              {attentionLabel()}
+            </span>
           </Show>
         </div>
         <Show when={meta}>
@@ -520,55 +536,13 @@ export const Sidebar: Component = () => {
         <GroupToolbar attention={otherAttention()} onAttention={jumpToAttention} />
         {/* Project + task list */}
         <div class="flex-1 overflow-y-auto overflow-x-hidden px-2 no-drag">
-          <Show when={!projectQuery().trim() && (needsYouTasks().length > 0 || unknownCount() > 0)}>
-            <section aria-label="Needs you" class="mb-2 pb-2 border-b-1 border-b-solid border-b-outline/8">
-              <button type="button" class="w-full px-2 py-1 flex items-center gap-1.5 rounded text-[11px] font-semibold text-status-waiting hover:bg-surface-2"
-                aria-expanded={!queueCollapsed()} onClick={() => setQueueCollapsed(!queueCollapsed())}>
-                <Show when={queueCollapsed()} fallback={<ChevronDown size={12} />}><ChevronRight size={12} /></Show>
-                <span class="flex-1 text-left">Needs you</span>
-                <span class="tabular-nums">{needsYouTasks().length}</span>
-              </button>
-              <Show when={!queueCollapsed()}>
-                <div class="flex flex-col gap-0.5">
-                  <For each={needsYouTasks()}>{(task) => {
-                    const status = () => taskStatus(task.id);
-                    const proj = () => projectById(task.projectId);
-                    const selected = () => !isTaskWindowed(task.id) && selectedTaskId() === task.id;
-                    return (
-                      <button type="button" class="w-full pl-2 pr-2 py-1.5 flex items-start gap-2 text-left rounded-md hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent"
-                        classList={{ 'bg-surface-2': selected() }}
-                        style={selected() ? { 'box-shadow': 'inset 2px 0 0 rgb(var(--accent-rgb))' } : undefined}
-                        title={`${task.name || 'New task'}\n${proj()?.name ?? ''} · ${status().label}`}
-                        onClick={() => { revealProject(task.projectId); focusOrSelectTask(task); }}
-                        onDblClick={() => ipc.openTaskWindow(task.id, task.name || undefined)}
-                        onContextMenu={(e) => showTaskMenu(e, task.id)}>
-                        <span class="h-4 flex items-center shrink-0"><TaskStatusIcon kind={status().kind} label={status().label} /></span>
-                        <span class="flex-1 min-w-0 flex flex-col gap-0.5">
-                          <span class="flex items-center gap-1.5 min-w-0">
-                            <span class="flex-1 min-w-0 text-xs font-medium text-text-primary truncate">{task.name || 'New task'}</span>
-                            <span class={clsx('shrink-0 text-[10px] font-medium', status().kind === 'input' ? 'text-status-waiting' : 'text-status-error')}>{status().label}</span>
-                          </span>
-                          <Show when={proj()}>
-                            <span class="flex items-center gap-1.5 text-[10px] text-text-dim min-w-0">
-                              <span class="w-1.5 h-1.5 rounded-full shrink-0" style={{ 'background-color': projectColor(task.projectId) }} />
-                              <span class="truncate">{proj()!.name}</span>
-                            </span>
-                          </Show>
-                        </span>
-                      </button>
-                    );
-                  }}</For>
-                  <Show when={unknownCount() > 0}>
-                    <button type="button" class="w-full pl-2 pr-2 py-1.5 flex items-center gap-2 text-left rounded-md text-[11px] text-text-muted hover:bg-surface-2 hover:text-text-primary"
-                      title="Claude's status can't be read for these tasks, so they may be waiting on you. Open the board to check them."
-                      onClick={openTaskBoard}>
-                      <TaskStatusIcon kind="unknown" label="Status unavailable" />
-                      <span class="flex-1">{unknownCount()} with unknown status</span>
-                    </button>
-                  </Show>
-                </div>
-              </Show>
-            </section>
+          <Show when={!projectQuery().trim() && unknownCount() > 0}>
+            <button type="button" class="w-full mb-1.5 pl-2 pr-2 py-1.5 flex items-center gap-2 text-left rounded-md text-[11px] text-text-muted hover:bg-surface-2 hover:text-text-primary"
+              title="Claude's status can't be read for these tasks, so they may be waiting on you. Open the board to check them."
+              onClick={openTaskBoard}>
+              <TaskStatusIcon kind="unknown" label="Status unavailable" />
+              <span class="flex-1">{unknownCount()} with unknown status</span>
+            </button>
           </Show>
           <Show when={!projectQuery().trim() && sidebarView() === 'recent'}>
             <RecentTaskList recent={recentView().recent} quiet={recentView().quiet} row={r => renderTaskRow(r().task, () => <>

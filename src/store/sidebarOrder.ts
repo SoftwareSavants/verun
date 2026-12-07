@@ -16,8 +16,14 @@ const [minute, setMinute] = createSignal(Math.floor(Date.now() / 60_000) * 60_00
 setInterval(() => setMinute(Math.floor(Date.now() / 60_000) * 60_000), 60_000)
 export { minute as sidebarMinute }
 
+/** Active tasks for one project, with attention-needed tasks ranked first. */
+export const rankedTasksForProject = (projectId: string) => {
+  const list = activeTasksForProject(projectId)
+  return [...list].sort((a, b) => Number(needsYou(b.id)) - Number(needsYou(a.id)))
+}
+
 const lists = createRoot(() => {
-  const byProject = createMemo(() => visibleProjects(projects).flatMap(p => activeTasksForProject(p.id)))
+  const byProject = createMemo(() => visibleProjects(projects).flatMap(p => rankedTasksForProject(p.id)))
   // Everything blocked on the manager in the current scope, in sidebar order.
   const needsYouTasks = createMemo(() => byProject().filter(t => needsYou(t.id)))
   // Recent view: every task in scope in one list, newest first.

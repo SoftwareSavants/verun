@@ -10,8 +10,15 @@ test('one list, most recently active first, whatever the status', () => {
   expect(recent.map(r => r.id)).toEqual(['idle-now', 'run-1h', 'pr-2h', 'idle-5h'])
 })
 
-test('what needs you is pinned above the list, so it is left out of it', () => {
-  expect(recentTasks([row('ask', 'attention', 1), row('a', 'idle', 2)], now).recent.map(r => r.id)).toEqual(['a'])
+test('attention tasks stay in the list, ranked above other tasks, and never fold into quiet', () => {
+  const { recent, quiet } = recentTasks([
+    row('idle-now', 'idle', 0),
+    row('ask-old', 'attention', 24 * 10),
+    row('ask-1h', 'attention', 1),
+    row('idle-2h', 'idle', 2),
+  ], now)
+  expect(recent.map(r => r.id)).toEqual(['ask-1h', 'ask-old', 'idle-now', 'idle-2h'])
+  expect(quiet).toEqual([])
 })
 
 test('tasks quiet for days fold away; running ones never do', () => {

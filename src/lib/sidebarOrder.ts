@@ -11,7 +11,7 @@ export function sidebarOrder<T extends { id: string }>(
   lists: { byProject: readonly T[]; recent: readonly T[]; needsYou: readonly T[] },
 ): { numbered: T[]; navigation: T[] } {
   if (view === 'recent') {
-    return { numbered: [...lists.recent], navigation: [...lists.needsYou, ...lists.recent] }
+    return { numbered: [...lists.recent], navigation: [...lists.recent] }
   }
   return { numbered: [...lists.byProject], navigation: [...lists.byProject] }
 }
