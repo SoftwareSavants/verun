@@ -2,10 +2,9 @@
 
 ## Unreleased
 
-- Import by ID in both the New task and New session palettes: paste a Verun task/session ID or an external agent session ID to open it directly (reopening if closed), auto-detect local Claude/Codex transcripts across accounts, or resume by ID with any installed agent
-- Task `+` (New session) button now opens the same centered command-palette modal as New task, with `New`, `Recent`, and `Import ID` tabs
-
-- Recent sessions popover now always includes a search bar matching session names and session/resume IDs (including sessions started outside Verun), with fixed input focus and viewport clamping
+- Import by ID in both the New task palette (`Import ID` tab) and the task `+` palette's always-visible `Recent` tab (searching by ID automatically triggers lookup to open existing Verun tasks/sessions, detect local Claude/Codex transcripts across accounts, or resume by ID with any installed agent)
+- Task `+` (New session) button now opens the same centered command-palette modal as New task, with `New` and `Recent` tabs
+- Demo / UI lab harness (`uilab.html`) now seeds installed agents, closed sessions, outside sessions, and interactive create/reopen/adopt/import mocks- Recent sessions popover now always includes a search bar matching session names and session/resume IDs (including sessions started outside Verun), with fixed input focus and viewport clamping
 - Session tabs support inline renaming (right-click -> Rename or double-click) and moving a session into a new task (preserving history, steps, and Claude resume transcript in a fresh worktree)
 - Sidebar improvements: collapsible projects with persisted state and collapsed counts/attention dots, unified task + project search, compact aligned group toolbar, project labels + context menu on Needs you items, fixed inline task rename styling and Escape cancellation, and preserving active task when toggling Archived
 - Fixed `Cmd+Shift+P` global command palette shortcut, `Select` viewport clamping, `RightPanel` tab reactivity, and UnoCSS border/color classes across the sidebar, task panel, and archived page

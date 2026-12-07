@@ -4,7 +4,7 @@ import type { AccountSelection, AgentType, ModelOption, OutsideSession, Session 
 import { AGENT_DISPLAY_NAMES } from '../types'
 import { agents } from '../store/agents'
 import { clsx } from 'clsx'
-import { Plus, ChevronRight, Loader2, Search, History, Hash, X, Sparkles } from 'lucide-solid'
+import { Plus, ChevronRight, Loader2, Search, History, X, Sparkles } from 'lucide-solid'
 import { registerDismissable } from '../lib/dismissable'
 import { agentIcon, meetsVersionReq } from '../lib/agents'
 import { agentRows } from '../lib/accounts'
@@ -19,7 +19,7 @@ import { ImportByIdPanel } from './ImportByIdPanel'
 
 const MODEL_SEARCH_THRESHOLD = 10
 
-type PaletteTab = 'new' | 'recent' | 'import'
+type PaletteTab = 'new' | 'recent'
 
 interface Props {
   disabled?: boolean
@@ -42,11 +42,11 @@ export const NewSessionMenu: Component<Props> = (props) => {
   const [hoveredAgent, setHoveredAgent] = createSignal<string | null>(null)
   const [recentSessions, setRecentSessions] = createSignal<Session[]>([])
   const [outsideSessions, setOutsideSessions] = createSignal<OutsideSession[]>([])
-  const hasRecent = () => recentSessions().length > 0 || outsideSessions().length > 0
   const recentCount = () => recentSessions().length + outsideSessions().length
   const [reopeningId, setReopeningId] = createSignal<string | null>(null)
   const [modelQuery, setModelQuery] = createSignal('')
   const [recentQuery, setRecentQuery] = createSignal('')
+  const [enterTick, setEnterTick] = createSignal(0)
   const [updateModel, setUpdateModel] = createSignal<ModelOption | null>(null)
 
   const installedAgents = () => {
@@ -226,29 +226,18 @@ export const NewSessionMenu: Component<Props> = (props) => {
                     >
                       <Sparkles size={11} />New
                     </button>
-                    <Show when={hasRecent()}>
-                      <button
-                        type="button"
-                        aria-pressed={tab() === 'recent'}
-                        onClick={() => { setTab('recent'); setRecentQuery('') }}
-                        class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
-                        classList={{ 'bg-surface-3 text-text-primary': tab() === 'recent', 'text-text-muted hover:text-text-secondary': tab() !== 'recent' }}
-                      >
-                        <History size={11} />Recent
+                    <button
+                      type="button"
+                      aria-pressed={tab() === 'recent'}
+                      onClick={() => { setTab('recent'); setRecentQuery('') }}
+                      class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
+                      classList={{ 'bg-surface-3 text-text-primary': tab() === 'recent', 'text-text-muted hover:text-text-secondary': tab() !== 'recent' }}
+                    >
+                      <History size={11} />Recent
+                      <Show when={recentCount() > 0}>
                         <span class="text-[10px] tabular-nums text-text-dim">{recentCount()}</span>
-                      </button>
-                    </Show>
-                    <Show when={props.taskId && props.projectId}>
-                      <button
-                        type="button"
-                        aria-pressed={tab() === 'import'}
-                        onClick={() => setTab('import')}
-                        class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
-                        classList={{ 'bg-surface-3 text-text-primary': tab() === 'import', 'text-text-muted hover:text-text-secondary': tab() !== 'import' }}
-                      >
-                        <Hash size={11} />Import ID
-                      </button>
-                    </Show>
+                      </Show>
+                    </button>
                   </div>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
@@ -392,15 +381,18 @@ export const NewSessionMenu: Component<Props> = (props) => {
                         <Search size={12} class="text-text-dim shrink-0" />
                         <input
                           type="text"
-                          aria-label="Search recent sessions"
+                          aria-label="Search recent sessions or paste ID"
                           class="bg-transparent text-xs text-text-primary outline-none w-full placeholder:text-text-dim"
-                          placeholder="Search sessions or ID…"
+                          placeholder="Search sessions or paste any ID to open / import…"
                           value={recentQuery()}
                           onInput={(e) => setRecentQuery(e.currentTarget.value)}
                           onKeyDown={(e) => {
                             if (e.key === 'Escape' && recentQuery()) {
                               e.stopPropagation()
                               setRecentQuery('')
+                            } else if (e.key === 'Enter' && !e.isComposing && recentQuery().trim()) {
+                              e.preventDefault()
+                              setEnterTick(t => t + 1)
                             }
                           }}
                           ref={(el) => queueMicrotask(() => el.focus())}
@@ -458,20 +450,29 @@ export const NewSessionMenu: Component<Props> = (props) => {
                           )}
                         </For>
                       </Show>
+                      <Show when={!recentQuery().trim() && recentCount() === 0}>
+                        <div class="px-3 py-6 text-center text-xs text-text-dim">
+                          No recent sessions yet. Paste any Verun task/session ID or external agent session ID above to open or import it.
+                        </div>
+                      </Show>
                       <Show when={recentQuery().trim() && filteredRecentSessions().length === 0 && filteredOutsideSessions().length === 0}>
-                        <div class="px-3 py-6 text-center text-xs text-text-dim">No matches</div>
+                        <div class="px-3 pt-2 pb-1 text-[11px] text-text-dim">No matches</div>
+                      </Show>
+                      <Show when={props.taskId && props.projectId}>
+                        <ImportByIdPanel
+                          projectId={props.projectId!}
+                          targetTaskId={props.taskId}
+                          defaultAgent={props.defaultAgent}
+                          externalQuery={recentQuery()}
+                          hasLocalMatches={filteredRecentSessions().length > 0 || filteredOutsideSessions().length > 0}
+                          skipVerunSessionIds={filteredRecentSessions().map(s => s.id)}
+                          skipOutsideResumeIds={filteredOutsideSessions().map(o => o.resumeId)}
+                          enterTick={enterTick()}
+                          onDone={closeMenu}
+                        />
                       </Show>
                     </div>
                   </div>
-                </Show>
-
-                <Show when={tab() === 'import' && props.taskId && props.projectId}>
-                  <ImportByIdPanel
-                    projectId={props.projectId!}
-                    targetTaskId={props.taskId}
-                    defaultAgent={props.defaultAgent}
-                    onDone={closeMenu}
-                  />
                 </Show>
               </div>
             </section>

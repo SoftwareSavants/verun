@@ -29,12 +29,27 @@ export interface ImportByIdPanelProps {
   /** Called when lookup detects an outside session matching a known Verun project. */
   onSuggestProject?: (projectId: string) => void
   onDone: () => void
+  /**
+   * Embedded mode (used inside Recent tab): drives lookup from a parent search input
+   * instead of rendering a separate ID input box.
+   */
+  externalQuery?: string
+  /** In embedded mode, skip showing the notFound fallback while local Recent results exist. */
+  hasLocalMatches?: boolean
+  /** In embedded mode, skip duplicating Verun sessions already listed in Recent. */
+  skipVerunSessionIds?: string[]
+  /** In embedded mode, skip duplicating outside sessions already listed in Recent. */
+  skipOutsideResumeIds?: string[]
+  /** Increment to trigger an immediate lookup (e.g. when pressing Enter in parent input). */
+  enterTick?: number
 }
 
 const RESUMABLE_FALLBACK: AgentType[] = ['claude', 'codex', 'antigravity', 'cursor', 'opencode', 'grok']
 
 export const ImportByIdPanel: Component<ImportByIdPanelProps> = (props) => {
-  const [query, setQuery] = createSignal('')
+  const [internalQuery, setInternalQuery] = createSignal('')
+  const isEmbedded = () => props.externalQuery !== undefined
+  const query = () => (props.externalQuery !== undefined ? props.externalQuery : internalQuery())
   const [lookingUp, setLookingUp] = createSignal(false)
   const [result, setResult] = createSignal<ipc.SessionLookupResult | null>(null)
   const [manualAgent, setManualAgent] = createSignal<AgentType>(props.defaultAgent ?? 'claude')
@@ -43,6 +58,7 @@ export const ImportByIdPanel: Component<ImportByIdPanelProps> = (props) => {
   const [error, setError] = createSignal('')
   let inputRef: HTMLInputElement | undefined
   let lookupSeq = 0
+  let lastEnterTick = props.enterTick ?? 0
 
   const agentOptions = () => {
     const installed = agents.filter(a => a.installed).map(a => a.id)
@@ -86,6 +102,14 @@ export const ImportByIdPanel: Component<ImportByIdPanelProps> = (props) => {
     }
     const timer = setTimeout(() => { void runLookup(q) }, 180)
     onCleanup(() => clearTimeout(timer))
+  })
+
+  createEffect(() => {
+    const tick = props.enterTick ?? 0
+    if (tick > lastEnterTick) {
+      lastEnterTick = tick
+      if (query().trim()) void runLookup(query())
+    }
   })
 
   const openExistingTask = (task: ipc.SessionLookupResult & { kind: 'verunTask' }) => {
@@ -173,52 +197,71 @@ export const ImportByIdPanel: Component<ImportByIdPanelProps> = (props) => {
     }
   }
 
+  const shouldShowResult = () => {
+    const res = result()
+    if (!res) return false
+    if (res.kind === 'verunSession' && props.skipVerunSessionIds?.includes(res.session.id)) return false
+    if (res.kind === 'outsideSession' && props.skipOutsideResumeIds?.includes(res.session.resumeId)) return false
+    if (res.kind === 'notFound' && isEmbedded() && props.hasLocalMatches) return false
+    return true
+  }
+
   return (
-    <div class="p-4 flex flex-col gap-3">
-      <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-surface-0 ring-1 ring-outline/10 focus-within:ring-accent/50 transition-colors">
-        <Hash size={13} class="text-text-dim shrink-0" />
-        <input
-          ref={(el) => { inputRef = el; queueMicrotask(() => el.focus()) }}
-          type="text"
-          aria-label="Session or task ID"
-          placeholder="Paste a Claude, Codex, Antigravity, or Verun session/task ID…"
-          class="flex-1 bg-transparent text-xs font-mono text-text-primary placeholder:text-text-dim placeholder:font-sans outline-none min-w-0"
-          value={query()}
-          disabled={busy()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.isComposing) {
-              e.preventDefault()
-              triggerPrimary()
-            }
-          }}
-          autocomplete="off"
-          autocorrect="off"
-          autocapitalize="off"
-          spellcheck={false}
-        />
-        <Show when={lookingUp()}>
-          <Loader2 size={13} class="animate-spin text-text-dim shrink-0" />
-        </Show>
-        <Show when={!lookingUp() && query()}>
-          <button
-            type="button"
-            aria-label="Clear ID"
-            class="text-text-dim hover:text-text-secondary shrink-0"
-            onClick={() => { setQuery(''); inputRef?.focus() }}
-          >
-            <X size={13} />
-          </button>
-        </Show>
-      </div>
+    <Show when={!isEmbedded() || query().trim().length > 0}>
+      <div class={isEmbedded() ? 'px-1 pt-2 pb-1 flex flex-col gap-2' : 'p-4 flex flex-col gap-3'}>
+        <Show when={!isEmbedded()}>
+          <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-surface-0 ring-1 ring-outline/10 focus-within:ring-accent/50 transition-colors">
+            <Hash size={13} class="text-text-dim shrink-0" />
+            <input
+              ref={(el) => { inputRef = el; queueMicrotask(() => el.focus()) }}
+              type="text"
+              aria-label="Session or task ID"
+              placeholder="Paste a Claude, Codex, Antigravity, or Verun session/task ID…"
+              class="flex-1 bg-transparent text-xs font-mono text-text-primary placeholder:text-text-dim placeholder:font-sans outline-none min-w-0"
+              value={query()}
+              disabled={busy()}
+              onInput={(e) => setInternalQuery(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.isComposing) {
+                  e.preventDefault()
+                  triggerPrimary()
+                }
+              }}
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck={false}
+            />
+            <Show when={lookingUp()}>
+              <Loader2 size={13} class="animate-spin text-text-dim shrink-0" />
+            </Show>
+            <Show when={!lookingUp() && query()}>
+              <button
+                type="button"
+                aria-label="Clear ID"
+                class="text-text-dim hover:text-text-secondary shrink-0"
+                onClick={() => { setInternalQuery(''); inputRef?.focus() }}
+              >
+                <X size={13} />
+              </button>
+            </Show>
+          </div>
 
-      <Show when={!query().trim()}>
-        <p class="text-xs text-text-muted leading-relaxed">
-          Paste any Verun task/session ID or CLI resume ID. If it already exists in Verun, it opens directly; otherwise Verun locates local Claude/Codex transcripts automatically or imports it to resume with your chosen agent.
-        </p>
-      </Show>
+          <Show when={!query().trim()}>
+            <p class="text-xs text-text-muted leading-relaxed">
+              Paste any Verun task/session ID or CLI resume ID. If it already exists in Verun, it opens directly; otherwise Verun locates local Claude/Codex transcripts automatically or imports it to resume with your chosen agent.
+            </p>
+          </Show>
+        </Show>
 
-      <Show when={result()}>
+        <Show when={isEmbedded() && lookingUp() && !shouldShowResult()}>
+          <div class="px-2 py-1.5 flex items-center gap-1.5 text-[11px] text-text-dim">
+            <Loader2 size={11} class="animate-spin shrink-0" />
+            <span>Looking up ID…</span>
+          </div>
+        </Show>
+
+        <Show when={shouldShowResult() ? result() : null}>
         {(res) => (
           <>
             <Show when={res().kind === 'verunTask'}>
@@ -298,6 +341,7 @@ export const ImportByIdPanel: Component<ImportByIdPanelProps> = (props) => {
                     <div class="flex-1 min-w-0">
                       <div class="flex items-center gap-1.5">
                         <span class="text-xs font-medium text-text-primary truncate">{found.session.title}</span>
+                        <span class="px-1.5 py-0.5 rounded bg-accent/15 text-accent text-[10px] font-medium shrink-0">Found on this Mac</span>
                         <span class="px-1.5 py-0.5 rounded bg-surface-3 text-text-secondary text-[10px] shrink-0">
                           {AGENT_DISPLAY_NAMES[found.session.agentType]}
                         </span>
@@ -328,7 +372,7 @@ export const ImportByIdPanel: Component<ImportByIdPanelProps> = (props) => {
               <div class="rounded-lg bg-surface-2 ring-1 ring-outline/10 p-3 flex flex-col gap-2.5">
                 <div class="flex items-center gap-1.5 text-xs text-text-secondary">
                   <Sparkles size={13} class="text-text-dim shrink-0" />
-                  <span>Not tracked yet — pick the agent to import &amp; resume this ID directly:</span>
+                  <span>Import by ID — pick the agent to resume <span class="font-mono text-text-primary">{query().trim()}</span>:</span>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
                   <For each={agentOptions()}>
@@ -380,11 +424,12 @@ export const ImportByIdPanel: Component<ImportByIdPanelProps> = (props) => {
             </Show>
           </>
         )}
-      </Show>
+        </Show>
 
-      <Show when={error()}>
-        <p role="alert" class="text-xs text-status-error">{error()}</p>
-      </Show>
-    </div>
+        <Show when={error()}>
+          <p role="alert" class="text-xs text-status-error">{error()}</p>
+        </Show>
+      </div>
+    </Show>
   )
 }

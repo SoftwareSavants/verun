@@ -4,7 +4,7 @@
  * Not included in production builds (tree-shaken when the env var is absent).
  */
 
-import type { Project, Task, Session, OutputLine, GitStatus, BranchCommit, PrInfo, CiCheck, GitHubRepo, Problem } from '../types'
+import type { AgentInfo, Project, Task, Session, OutsideSession, OutputLine, GitStatus, BranchCommit, PrInfo, CiCheck, GitHubRepo, Problem } from '../types'
 
 const T = 1744617600000 // 2025-04-14 00:00:00 UTC
 const Ts = T / 1000     // seconds
@@ -763,3 +763,225 @@ export const DEMO_UNREAD_TASK_IDS = ['demo-task-ctx', 'demo-task-diff']
 
 // Tasks whose start command (dev server) should appear as running
 export const DEMO_START_COMMAND_TASK_IDS = ['demo-task-md', 'demo-task-dark', 'demo-task-jwt']
+
+// ---------------------------------------------------------------------------
+// Agents, closed sessions, and outside sessions for interactive demo / UI lab
+// ---------------------------------------------------------------------------
+
+export const DEMO_AGENTS: AgentInfo[] = [
+  {
+    id: 'claude',
+    name: 'Claude Code',
+    installHint: 'npm i -g @anthropic-ai/claude-code',
+    updateHint: 'claude update',
+    docsUrl: 'https://docs.anthropic.com/en/docs/claude-code',
+    installed: true,
+    cliVersion: '2.1.40',
+    supportsStreaming: true,
+    supportsResume: true,
+    supportsPlanMode: true,
+    supportsModelSelection: true,
+    supportsEffort: true,
+    supportsSkills: true,
+    supportsAttachments: true,
+    supportsFork: true,
+    accountSupport: null,
+    models: [
+      { id: 'claude-opus-4-6', label: 'Opus 4.6', description: 'Most capable for complex architecture and debugging' },
+      { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', description: 'Balanced speed and intelligence for daily coding' },
+      { id: 'claude-haiku-4-5', label: 'Haiku 4.5', description: 'Fastest for quick edits and lookups' },
+    ],
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    installHint: 'npm i -g @openai/codex',
+    updateHint: 'npm i -g @openai/codex@latest',
+    docsUrl: 'https://github.com/openai/codex',
+    installed: true,
+    cliVersion: '0.42.0',
+    supportsStreaming: true,
+    supportsResume: true,
+    supportsPlanMode: true,
+    supportsModelSelection: true,
+    supportsEffort: true,
+    supportsSkills: true,
+    supportsAttachments: true,
+    supportsFork: false,
+    accountSupport: null,
+    models: [
+      { id: 'gpt-5.4', label: 'GPT-5.4', description: 'Flagship reasoning and coding model' },
+      { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', description: 'Optimized for fast agentic edits' },
+    ],
+  },
+  {
+    id: 'antigravity',
+    name: 'Antigravity',
+    installHint: 'brew install antigravity',
+    updateHint: 'brew upgrade antigravity',
+    docsUrl: 'https://antigravity.google',
+    installed: true,
+    cliVersion: '1.2.0',
+    supportsStreaming: true,
+    supportsResume: true,
+    supportsPlanMode: true,
+    supportsModelSelection: true,
+    supportsEffort: true,
+    supportsSkills: true,
+    supportsAttachments: true,
+    supportsFork: false,
+    accountSupport: null,
+    models: [
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', description: 'Default Antigravity model with fast tool use' },
+      { id: 'gemini-3-pro', label: 'Gemini 3 Pro', description: 'Deep reasoning across large codebases' },
+    ],
+  },
+  {
+    id: 'cursor',
+    name: 'Cursor',
+    installHint: 'Install Cursor CLI from Cursor settings',
+    updateHint: 'Update Cursor',
+    docsUrl: 'https://cursor.com',
+    installed: true,
+    cliVersion: '1.0.0',
+    supportsStreaming: true,
+    supportsResume: true,
+    supportsPlanMode: false,
+    supportsModelSelection: false,
+    supportsEffort: false,
+    supportsSkills: false,
+    supportsAttachments: false,
+    supportsFork: false,
+    accountSupport: null,
+    models: [],
+  },
+  {
+    id: 'grok',
+    name: 'Grok',
+    installHint: 'npm i -g @xai/grok-cli',
+    updateHint: 'npm i -g @xai/grok-cli@latest',
+    docsUrl: 'https://x.ai',
+    installed: true,
+    cliVersion: '0.8.0',
+    supportsStreaming: true,
+    supportsResume: true,
+    supportsPlanMode: false,
+    supportsModelSelection: false,
+    supportsEffort: false,
+    supportsSkills: false,
+    supportsAttachments: false,
+    supportsFork: false,
+    accountSupport: null,
+    models: [],
+  },
+]
+
+export const DEMO_CLOSED_SESSIONS: Session[] = [
+  {
+    id: 'demo-sess-closed-1',
+    taskId: 'demo-task-md',
+    name: 'Investigate Prism grammar conflicts',
+    resumeSessionId: 'cc-8f31a92c-410b',
+    status: 'idle',
+    startedAt: T - 3 * 3_600_000,
+    endedAt: T - 2.4 * 3_600_000,
+    closedAt: T - 2.3 * 3_600_000,
+    totalCost: 0.032,
+    inputTokens: 4820,
+    outputTokens: 640,
+    cacheReadTokens: 12000,
+    cacheWriteTokens: 0,
+    parentSessionId: null,
+    forkedAtMessageUuid: null,
+    agentType: 'claude',
+    model: 'claude-sonnet-4-6',
+    accountId: null,
+  },
+  {
+    id: 'demo-sess-closed-2',
+    taskId: 'demo-task-md',
+    name: 'Benchmark markdown AST rendering',
+    resumeSessionId: 'cx-7d20e41a-992f',
+    status: 'idle',
+    startedAt: T - 26 * 3_600_000,
+    endedAt: T - 25.5 * 3_600_000,
+    closedAt: T - 25 * 3_600_000,
+    totalCost: 0.018,
+    inputTokens: 3100,
+    outputTokens: 410,
+    cacheReadTokens: 6400,
+    cacheWriteTokens: 0,
+    parentSessionId: null,
+    forkedAtMessageUuid: null,
+    agentType: 'codex',
+    model: 'gpt-5.4',
+    accountId: null,
+  },
+  {
+    id: 'demo-sess-closed-3',
+    taskId: 'demo-task-dark',
+    name: 'Audit contrast tokens in light mode',
+    resumeSessionId: 'ag-5c11e901-7f4d',
+    status: 'idle',
+    startedAt: T - 14 * 3_600_000,
+    endedAt: T - 13.6 * 3_600_000,
+    closedAt: T - 13.5 * 3_600_000,
+    totalCost: 0.014,
+    inputTokens: 2400,
+    outputTokens: 320,
+    cacheReadTokens: 4000,
+    cacheWriteTokens: 0,
+    parentSessionId: null,
+    forkedAtMessageUuid: null,
+    agentType: 'antigravity',
+    model: 'gemini-4-neon',
+    accountId: null,
+  },
+]
+
+export const DEMO_OUTSIDE_SESSIONS: Record<string, OutsideSession[]> = {
+  'demo-task-md': [
+    {
+      agentType: 'claude',
+      resumeId: 'cli-3e7b1109-md',
+      title: 'Debug hljs copy-button overlap in narrow pane',
+      updatedAt: Date.now() - 18 * 60_000,
+      sourceCwd: '/Users/dev/verun/.verun/worktrees/fix-markdown',
+      accountId: null,
+    },
+    {
+      agentType: 'codex',
+      resumeId: 'cli-9a04c812-md',
+      title: 'Add unit tests for fenced code block themes',
+      updatedAt: Date.now() - 2 * 3_600_000,
+      sourceCwd: '/Users/dev/verun',
+      accountId: null,
+    },
+  ],
+}
+
+/** External transcripts on disk across repos for testing ID lookup/import in demo mode. */
+export const DEMO_EXTERNAL_DISK_SESSIONS: Array<{ session: OutsideSession; matchedProjectId: string | null }> = [
+  {
+    session: {
+      agentType: 'claude',
+      resumeId: 'ext-claude-4a91f2e0',
+      title: 'Fix sidebar collapse state persistence',
+      updatedAt: Date.now() - 42 * 60_000,
+      sourceCwd: '/Users/dev/verun',
+      accountId: null,
+    },
+    matchedProjectId: 'demo-proj-verun',
+  },
+  {
+    session: {
+      agentType: 'codex',
+      resumeId: 'ext-codex-9b82c1d0',
+      title: 'Add exponential backoff to webhook retries',
+      updatedAt: Date.now() - 3 * 3_600_000,
+      sourceCwd: '/Users/dev/api-server',
+      accountId: null,
+    },
+    matchedProjectId: 'demo-proj-api',
+  },
+]

@@ -181,7 +181,9 @@ export const taskLastActive = (): Promise<Record<string, number>> =>
     : invoke<Record<string, number>>('task_last_active')
 
 export const listClosedSessions = (taskId: string): Promise<Session[]> =>
-  DEMO ? Promise.resolve([]) : invoke<Session[]>('list_closed_sessions', { taskId })
+  DEMO
+    ? seed().then(d => d.DEMO_CLOSED_SESSIONS.filter(s => s.taskId === taskId))
+    : invoke<Session[]>('list_closed_sessions', { taskId })
 
 export const reopenSession = (sessionId: string) =>
   invoke<Session>('reopen_session', { sessionId })
@@ -212,7 +214,8 @@ export const forkSessionToNewTask = (
 export const ensureQuickProject = () => invoke<Project>('ensure_quick_project')
 
 export const listOutsideSessions = (taskId: string) =>
-  DEMO ? Promise.resolve([] as import('../types').OutsideSession[])
+  DEMO
+    ? seed().then(d => [...(d.DEMO_OUTSIDE_SESSIONS[taskId] ?? [])])
     : invoke<import('../types').OutsideSession[]>('list_outside_sessions', { taskId })
 export const adoptOutsideSession = (taskId: string, session: import('../types').OutsideSession) =>
   invoke<Session>('adopt_outside_session', { taskId, session })
@@ -527,7 +530,7 @@ export const checkAgent = (agentType: AgentType) =>
   invoke<string>('check_agent', { agentType })
 
 export const listAvailableAgents = () =>
-  invoke<AgentInfo[]>('list_available_agents')
+  DEMO ? seed().then(d => d.DEMO_AGENTS) : invoke<AgentInfo[]>('list_available_agents')
 
 export const refreshAgents = () =>
   invoke<void>('refresh_agents')

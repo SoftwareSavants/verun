@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library'
 
 // The "+" menu of a task: an agent row opens the models of that agent, and a
 // model starts a session. A harness with added accounts is a row for each
@@ -203,12 +203,13 @@ describe('<NewSessionMenu />', () => {
       expect(submenuHeader()!.getAttribute('title')).toBe('Claude Code · Acme')
     })
 
-    test('renders as a centered palette dialog with backdrop and Escape dismissal, plus an Import ID tab', () => {
+    test('renders as a centered palette dialog with backdrop and Escape dismissal, and Recent is always available without a separate Import ID tab', () => {
       show()
 
       expect(screen.getByRole('dialog', { name: 'New session' })).toBeTruthy()
-      fireEvent.click(screen.getByRole('button', { name: /Import ID/i }))
-      expect(screen.getByRole('textbox', { name: 'Session or task ID' })).toBeTruthy()
+      expect(screen.queryByRole('button', { name: /Import ID/i })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: /Recent/i }))
+      expect(screen.getByPlaceholderText(/Search sessions/i)).toBeTruthy()
 
       fireEvent.keyDown(window, { key: 'Escape' })
       expect(screen.queryByRole('dialog', { name: 'New session' })).toBeNull()
@@ -218,6 +219,32 @@ describe('<NewSessionMenu />', () => {
       const backdrop = document.querySelector('[data-new-session-palette]') as HTMLElement
       fireEvent.mouseDown(backdrop)
       expect(screen.queryByRole('dialog', { name: 'New session' })).toBeNull()
+    })
+
+    test('searching by ID in Recent triggers lookup and offers inline import when found on disk or unknown', async () => {
+      vi.mocked(ipc.lookupSessionById).mockResolvedValueOnce({
+        kind: 'outsideSession',
+        session: { agentType: 'claude', resumeId: 'ext-disk-42', title: 'Fix auth bug', updatedAt: Date.now(), sourceCwd: '/repo', accountId: null },
+        matchedProjectId: 'p1',
+      })
+      vi.mocked(ipc.importSessionById).mockResolvedValueOnce({
+        task: { id: 't1', projectId: 'p1', name: 'Task 1', worktreePath: '/wt', branch: 'b', createdAt: 1, mergeBaseSha: null, portOffset: 0, archived: false, archivedAt: null, lastCommitMessage: null, parentTaskId: null, agentType: 'claude' },
+        session: makeSession({ id: 's-imp', taskId: 't1', resumeSessionId: 'ext-disk-42' }),
+      })
+
+      show()
+      fireEvent.click(screen.getByRole('button', { name: /Recent/i }))
+      const input = screen.getByPlaceholderText(/Search sessions/i)
+      fireEvent.input(input, { target: { value: 'ext-disk-42' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      expect(await screen.findByText('Found on this Mac')).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: /Import session/i }))
+      await waitFor(() => expect(ipc.importSessionById).toHaveBeenCalledWith(expect.objectContaining({
+        resumeId: 'ext-disk-42',
+        agentType: 'claude',
+        targetTaskId: 't1',
+      })))
     })
 
     test('a harness without accounts has models and no header, also right after a row that has one', () => {
@@ -393,8 +420,10 @@ describe('<NewSessionMenu />', () => {
     test('without an adopt handler they are not offered', async () => {
       vi.mocked(ipc.listOutsideSessions).mockResolvedValueOnce([outside()] as never)
       show({ onReopen: vi.fn() })
+      fireEvent.click(screen.getByRole('button', { name: /Recent/ }))
       await Promise.resolve()
-      expect(screen.queryByRole('button', { name: /Recent/ })).toBeNull()
+      expect(screen.queryByText('Started outside Verun')).toBeNull()
+      expect(screen.queryByTitle('Continue this session in Verun')).toBeNull()
     })
   })
 })
