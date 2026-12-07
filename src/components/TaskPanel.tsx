@@ -792,6 +792,7 @@ export const TaskPanel: Component = () => {
                     {/* New session button */}
                     <NewSessionMenu
                       taskId={t().id}
+                      taskName={t().name}
                       projectId={t().projectId}
                       defaultAgent={
                         projectById(t().projectId)?.defaultAgentType

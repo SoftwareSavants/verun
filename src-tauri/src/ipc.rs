@@ -1448,6 +1448,38 @@ pub async fn adopt_outside_session(
 }
 
 #[tauri::command]
+pub async fn lookup_session_by_id(
+    pool: State<'_, SqlitePool>,
+    id: String,
+) -> Result<crate::outside_sessions::SessionLookupResult, String> {
+    crate::outside_sessions::lookup_by_id(pool.inner(), &id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn import_session_by_id(
+    app: AppHandle,
+    pool: State<'_, SqlitePool>,
+    db_tx: State<'_, DbWriteTx>,
+    pty_map: State<'_, ActivePtyMap>,
+    hook_pty_map: State<'_, HookPtyMap>,
+    setup_in_progress: State<'_, SetupInProgress>,
+    input: crate::outside_sessions::ImportSessionByIdInput,
+) -> Result<TaskWithSession, String> {
+    let (task, session) = crate::outside_sessions::import_by_id(
+        &app,
+        pool.inner(),
+        db_tx.inner(),
+        pty_map.inner(),
+        hook_pty_map.inner(),
+        setup_in_progress.inner(),
+        input,
+    )
+    .await?;
+    Ok(TaskWithSession { task, session })
+}
+
+#[tauri::command]
 pub async fn reopen_session(
     app: AppHandle,
     pool: State<'_, SqlitePool>,

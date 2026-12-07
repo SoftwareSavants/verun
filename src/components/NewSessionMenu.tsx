@@ -4,9 +4,8 @@ import type { AccountSelection, AgentType, ModelOption, OutsideSession, Session 
 import { AGENT_DISPLAY_NAMES } from '../types'
 import { agents } from '../store/agents'
 import { clsx } from 'clsx'
-import { Plus, ChevronRight, Loader2, Search, History, X } from 'lucide-solid'
+import { Plus, ChevronRight, Loader2, Search, History, Hash, X, Sparkles } from 'lucide-solid'
 import { registerDismissable } from '../lib/dismissable'
-import { clampToViewport } from '../lib/clampToViewport'
 import { agentIcon, meetsVersionReq } from '../lib/agents'
 import { agentRows } from '../lib/accounts'
 import { formatDurationShort } from '../lib/format'
@@ -16,13 +15,17 @@ import { AccountDot } from './AccountDot'
 import { AgentRowName } from './AgentRowName'
 import { ModelRow } from './ModelRow'
 import { UpdateRequiredDialog } from './UpdateRequiredDialog'
+import { ImportByIdPanel } from './ImportByIdPanel'
 
 const MODEL_SEARCH_THRESHOLD = 10
+
+type PaletteTab = 'new' | 'recent' | 'import'
 
 interface Props {
   disabled?: boolean
   defaultAgent?: AgentType
   taskId?: string
+  taskName?: string | null
   /** The project of the task: its account for each harness is the one listed first. */
   projectId?: string
   /** `account` is the choice of the row picked; a harness without accounts has none. */
@@ -35,15 +38,16 @@ interface Props {
 export const NewSessionMenu: Component<Props> = (props) => {
   const [open, setOpen] = createSignal(false)
   const [creating, setCreating] = createSignal(false)
-  const [menuRect, setMenuRect] = createSignal<{ left: number; top: number } | null>(null)
-  // The row the pointer is on: an `AgentRow.key`, or `__recent__`.
+  const [tab, setTab] = createSignal<PaletteTab>('new')
   const [hoveredAgent, setHoveredAgent] = createSignal<string | null>(null)
-  const [submenuRect, setSubmenuRect] = createSignal<{ left: number; top: number } | null>(null)
   const [recentSessions, setRecentSessions] = createSignal<Session[]>([])
   const [outsideSessions, setOutsideSessions] = createSignal<OutsideSession[]>([])
   const hasRecent = () => recentSessions().length > 0 || outsideSessions().length > 0
+  const recentCount = () => recentSessions().length + outsideSessions().length
   const [reopeningId, setReopeningId] = createSignal<string | null>(null)
-  let buttonRef: HTMLButtonElement | undefined
+  const [modelQuery, setModelQuery] = createSignal('')
+  const [recentQuery, setRecentQuery] = createSignal('')
+  const [updateModel, setUpdateModel] = createSignal<ModelOption | null>(null)
 
   const installedAgents = () => {
     const list = agents.filter(a => a.installed)
@@ -55,17 +59,13 @@ export const NewSessionMenu: Component<Props> = (props) => {
     })
   }
 
-  // A harness with accounts is a row for each, with its own models. Those rows
-  // are longer (`Claude Code · Acme`), so the menu grows to fit them, up to a point.
   const rows = createMemo(() => agentRows(installedAgents(), props.projectId))
-  const hasAccounts = () => rows().some(r => r.choice)
 
   const openMenu = () => {
-    if (buttonRef) {
-      const r = buttonRef.getBoundingClientRect()
-      setMenuRect({ left: r.left, top: r.bottom + 4 })
-    }
-    setHoveredAgent(null)
+    setTab('new')
+    setModelQuery('')
+    setRecentQuery('')
+    setHoveredAgent(rows()[0]?.key ?? null)
     setOpen(true)
     const tid = props.taskId
     if (tid && props.onReopen) {
@@ -119,16 +119,9 @@ export const NewSessionMenu: Component<Props> = (props) => {
     onCleanup(unregister)
   })
 
-  const handleAgentHover = (key: string, rowEl: HTMLButtonElement | null) => {
-    if (hoveredAgent() !== key) {
-      setModelQuery('')
-      setRecentQuery('')
-    }
+  const selectAgentRow = (key: string) => {
+    if (hoveredAgent() !== key) setModelQuery('')
     setHoveredAgent(key)
-    if (rowEl) {
-      const r = rowEl.getBoundingClientRect()
-      setSubmenuRect({ left: r.right - 4, top: r.top - 4 })
-    }
   }
 
   const handleSelect = async (agentType: AgentType, model?: string, account?: AccountSelection) => {
@@ -140,10 +133,6 @@ export const NewSessionMenu: Component<Props> = (props) => {
       setCreating(false)
     }
   }
-
-  const [modelQuery, setModelQuery] = createSignal('')
-  const [recentQuery, setRecentQuery] = createSignal('')
-  const [updateModel, setUpdateModel] = createSignal<ModelOption | null>(null)
 
   const filteredRecentSessions = createMemo(() => {
     const q = recentQuery().trim().toLowerCase()
@@ -166,25 +155,11 @@ export const NewSessionMenu: Component<Props> = (props) => {
     )
   })
 
-  const clampMenuEl = (el: HTMLDivElement) => {
-    requestAnimationFrame(() => {
-      const rect = el.getBoundingClientRect()
-      const next = clampToViewport(
-        { x: rect.left, y: rect.top },
-        rect,
-        { width: window.innerWidth, height: window.innerHeight },
-      )
-      el.style.left = `${next.x}px`
-      el.style.top = `${next.y}px`
-    })
-  }
-
   const hoveredRow = () => {
     const key = hoveredAgent()
     return key ? rows().find(r => r.key === key) : undefined
   }
   const hoveredAgentInfo = () => hoveredRow()?.agent
-
   const hoveredModels = () => hoveredAgentInfo()?.models ?? []
   const showModelSearch = () => hoveredModels().length > MODEL_SEARCH_THRESHOLD
 
@@ -210,7 +185,6 @@ export const NewSessionMenu: Component<Props> = (props) => {
   return (
     <>
       <button
-        ref={buttonRef}
         class="sticky left-0 z-20 h-8 w-8 shrink-0 flex items-center justify-center bg-surface-1 text-text-dim hover:text-text-secondary hover:bg-surface-2 transition-colors disabled:opacity-40"
         onClick={openMenu}
         disabled={props.disabled || creating() || !!reopeningId()}
@@ -224,240 +198,284 @@ export const NewSessionMenu: Component<Props> = (props) => {
       <Show when={open()}>
         <Portal>
           <div
-            class="fixed inset-0 z-[100]"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={closeMenu}
-            onContextMenu={(e) => { e.preventDefault(); closeMenu() }}
-          />
-
-          <div
-            data-new-session-menu
-            class="fixed z-[101] bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl py-1"
-            classList={{ 'w-52': !hasAccounts(), 'min-w-52 w-max max-w-80': hasAccounts() }}
-            style={{
-              left: `${menuRect()?.left ?? 0}px`,
-              top: `${menuRect()?.top ?? 0}px`,
-            }}
-            onMouseDown={(e) => e.preventDefault()}
+            data-new-session-palette
+            class="fixed inset-0 z-60 bg-black/50 backdrop-blur-[2px] flex items-start justify-center pt-[14vh] px-4"
+            onMouseDown={(e) => { if (e.target === e.currentTarget) closeMenu() }}
           >
-            <Show when={hasRecent()}>
-              {(() => {
-                let recentRowRef: HTMLButtonElement | undefined
-                const isHovered = () => hoveredAgent() === '__recent__'
-                return (
-                  <>
-                    <button
-                      ref={recentRowRef}
-                      class={clsx(
-                        'w-full text-left px-3 py-2 text-xs flex items-center gap-2 transition-colors',
-                        isHovered()
-                          ? 'text-text-primary bg-surface-3'
-                          : 'text-text-secondary hover:text-text-primary hover:bg-surface-3'
-                      )}
-                      onMouseEnter={() => handleAgentHover('__recent__', recentRowRef ?? null)}
-                    >
-                      <History size={13} class="text-text-dim" />
-                      <span class="flex-1 font-medium">Recent</span>
-                      <ChevronRight size={11} class="text-text-dim shrink-0" />
-                    </button>
-                    <div class="my-1 h-px bg-outline/8" />
-                  </>
-                )
-              })()}
-            </Show>
-            <Show
-              when={installedAgents().length > 0}
-              fallback={
-                <div class="px-3 py-2 text-xs text-text-dim">No agents installed</div>
-              }
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-label="New session"
+              class="w-full max-w-[640px] max-h-[76vh] bg-surface-2 ring-1 ring-outline/12 rounded-xl shadow-2xl overflow-hidden flex flex-col"
             >
-              <For each={rows()}>
-                {(row) => {
-                  let rowRef: HTMLButtonElement | undefined
-                  const hasModels = () => row.agent.models.length > 0
-                  const isHovered = () => hoveredAgent() === row.key
-                  const icon = () => agentIcon(row.agent.id)
-
-                  return (
-                    <button
-                      ref={rowRef}
-                      title={row.choice ? row.name : undefined}
-                      class={clsx(
-                        'w-full text-left px-3 py-2 text-xs flex items-center gap-2 transition-colors',
-                        isHovered()
-                          ? 'text-text-primary bg-surface-3'
-                          : 'text-text-secondary hover:text-text-primary hover:bg-surface-3'
-                      )}
-                      onMouseEnter={() => handleAgentHover(row.key, rowRef ?? null)}
-                      onClick={() => {
-                        if (!hasModels()) {
-                          handleSelect(row.agent.id, undefined, row.choice?.selection)
-                        }
-                      }}
-                    >
-                      <SvgIcon svg={icon()} size={13} />
-                      <span class="flex-1 min-w-0">
-                        <AgentRowName row={row} class="font-medium" />
-                        <Show when={row.detail}>
-                          <span class="block truncate text-[10px] text-text-dim">{row.detail}</span>
-                        </Show>
-                      </span>
-                      <Show when={hasModels()}>
-                        <ChevronRight size={11} class="text-text-dim shrink-0" />
-                      </Show>
-                    </button>
-                  )
-                }}
-              </For>
-            </Show>
-          </div>
-
-          <Show when={hoveredAgent() === '__recent__' && hasRecent()}>
-            <div
-              ref={clampMenuEl}
-              class="fixed z-[102] bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl py-1 w-64 max-h-80 flex flex-col"
-              style={{
-                left: `${submenuRect()?.left ?? 0}px`,
-                top: `${submenuRect()?.top ?? 0}px`,
-              }}
-              onMouseDown={(e) => e.preventDefault()}
-            >
-              <div class="px-2 py-1 shrink-0">
-                <div class="flex items-center gap-1.5 px-2 py-1 rounded bg-surface-1 ring-1 ring-outline/8 focus-within:ring-accent/50">
-                  <Search size={10} class="text-text-dim shrink-0" />
-                  <input
-                    type="text"
-                    aria-label="Search recent sessions"
-                    class="bg-transparent text-[11px] text-text-primary outline-none w-full placeholder:text-text-dim"
-                    placeholder="Search sessions or ID…"
-                    value={recentQuery()}
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onInput={(e) => setRecentQuery(e.currentTarget.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape' && recentQuery()) {
-                        e.stopPropagation()
-                        setRecentQuery('')
-                      }
-                    }}
-                    ref={(el) => setTimeout(() => el.focus(), 0)}
-                  />
-                  <Show when={recentQuery()}>
+              <header class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b-1 border-b-solid border-b-outline/8 bg-surface-2 shrink-0">
+                <div class="min-w-0 flex items-center gap-2 text-xs text-text-muted">
+                  <Plus size={13} class="text-accent shrink-0" />
+                  <span class="font-medium text-text-primary shrink-0">New session</span>
+                  <Show when={props.taskName}>
+                    <span class="text-text-dim shrink-0">/</span>
+                    <span class="text-text-secondary truncate max-w-36" title={props.taskName ?? ''}>{props.taskName}</span>
+                  </Show>
+                  <div role="group" aria-label="Session source" class="flex items-center rounded-md bg-surface-1 ring-1 ring-outline/8 p-0.5 ml-1">
                     <button
                       type="button"
-                      aria-label="Clear session search"
-                      class="text-text-dim hover:text-text-secondary shrink-0"
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={() => setRecentQuery('')}
+                      aria-pressed={tab() === 'new'}
+                      onClick={() => setTab('new')}
+                      class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
+                      classList={{ 'bg-surface-3 text-text-primary': tab() === 'new', 'text-text-muted hover:text-text-secondary': tab() !== 'new' }}
                     >
-                      <X size={10} />
+                      <Sparkles size={11} />New
                     </button>
-                  </Show>
-                </div>
-              </div>
-              <div class="overflow-y-auto">
-                <For each={filteredRecentSessions()}>
-                  {(session) => (
-                    <button
-                      class="w-full text-left px-3 py-2 text-xs flex items-center gap-2 transition-colors text-text-secondary hover:text-text-primary hover:bg-surface-3"
-                      onClick={() => handleReopen(session)}
-                      title="Reopen session"
-                    >
-                      <SvgIcon svg={agentIcon(session.agentType)} size={13} />
-                      <AccountDot accountId={session.accountId} />
-                      <span class="flex-1 truncate">{sessionLabel(session)}</span>
-                      <span class="text-[10px] text-text-dim shrink-0">{relativeTime(session)}</span>
-                    </button>
-                  )}
-                </For>
-                <Show when={filteredOutsideSessions().length > 0}>
-                  <div
-                    class="px-3 pt-2 pb-1 text-[10px] font-medium text-text-dim"
-                    classList={{ 'mt-1 border-t-1 border-t-solid border-t-outline/8': filteredRecentSessions().length > 0 }}
-                  >
-                    Started outside Verun
-                  </div>
-                  <For each={filteredOutsideSessions()}>
-                    {(session) => (
+                    <Show when={hasRecent()}>
                       <button
-                        class="w-full text-left px-3 py-2 text-xs flex items-center gap-2 transition-colors text-text-secondary hover:text-text-primary hover:bg-surface-3"
-                        onClick={() => handleAdopt(session)}
-                        title="Continue this session in Verun"
+                        type="button"
+                        aria-pressed={tab() === 'recent'}
+                        onClick={() => { setTab('recent'); setRecentQuery('') }}
+                        class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
+                        classList={{ 'bg-surface-3 text-text-primary': tab() === 'recent', 'text-text-muted hover:text-text-secondary': tab() !== 'recent' }}
                       >
-                        <SvgIcon svg={agentIcon(session.agentType)} size={13} />
-                        <AccountDot accountId={session.accountId} />
-                        <span class="flex-1 truncate">{session.title}</span>
-                        <span class="text-[10px] text-text-dim shrink-0">{formatDurationShort(Date.now() - session.updatedAt)}</span>
+                        <History size={11} />Recent
+                        <span class="text-[10px] tabular-nums text-text-dim">{recentCount()}</span>
                       </button>
-                    )}
-                  </For>
-                </Show>
-                <Show when={recentQuery().trim() && filteredRecentSessions().length === 0 && filteredOutsideSessions().length === 0}>
-                  <div class="px-3 py-2 text-[11px] text-text-dim">No matches</div>
-                </Show>
-              </div>
-            </div>
-          </Show>
-
-          <Show when={hoveredAgentInfo() && hoveredAgentInfo()!.models.length > 0}>
-            <div
-              ref={clampMenuEl}
-              data-model-submenu
-              class="fixed z-[102] bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl py-1 max-h-80 flex flex-col"
-              // The header names the account, so the models of an account grow to fit it (up
-              // to a point), as the menu does; those of a harness without accounts keep w-44.
-              classList={{ 'w-44': !hoveredRow()?.choice, 'min-w-44 w-max max-w-80': !!hoveredRow()?.choice }}
-              style={{
-                left: `${submenuRect()?.left ?? 0}px`,
-                top: `${submenuRect()?.top ?? 0}px`,
-              }}
-              onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => {}}
-            >
-              {/* The rows of a harness's accounts open the same models, and the pointer crosses
-                  them on its way here: this says which account the session will start on. */}
-              <Show when={hoveredRow()?.choice ? hoveredRow() : undefined}>
-                {(row) => (
-                  <div
-                    data-submenu-header
-                    title={row().name}
-                    class="px-3 py-1.5 mb-1 shrink-0 text-[11px] font-semibold text-text-primary border-b-1 border-b-solid border-b-outline/8"
-                  >
-                    <AgentRowName row={row()} />
-                  </div>
-                )}
-              </Show>
-              <Show when={showModelSearch()}>
-                <div class="px-2 py-1 shrink-0">
-                  <div class="flex items-center gap-1.5 px-2 py-1 rounded bg-surface-1 ring-1 ring-outline/6">
-                    <Search size={10} class="text-text-dim shrink-0" />
-                    <input
-                      type="text"
-                      class="bg-transparent text-[11px] text-text-secondary outline-none w-full placeholder:text-text-dim"
-                      placeholder="Search models..."
-                      value={modelQuery()}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onInput={(e) => setModelQuery(e.currentTarget.value)}
-                      ref={(el) => setTimeout(() => el.focus(), 0)}
-                    />
+                    </Show>
+                    <Show when={props.taskId && props.projectId}>
+                      <button
+                        type="button"
+                        aria-pressed={tab() === 'import'}
+                        onClick={() => setTab('import')}
+                        class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
+                        classList={{ 'bg-surface-3 text-text-primary': tab() === 'import', 'text-text-muted hover:text-text-secondary': tab() !== 'import' }}
+                      >
+                        <Hash size={11} />Import ID
+                      </button>
+                    </Show>
                   </div>
                 </div>
-              </Show>
-              <div class="overflow-y-auto">
-                <For each={filteredHoveredModels()}>
-                  {(model) => (
-                    <ModelRow
-                      model={model}
-                      locked={!meetsVersionReq(hoveredAgentInfo()?.cliVersion, model.minVersion)}
-                      onClick={() => handleModelClick(model)}
-                    />
-                  )}
-                </For>
-                <Show when={modelQuery() && filteredHoveredModels().length === 0}>
-                  <div class="px-3 py-2 text-[11px] text-text-dim">No matches</div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <kbd class="px-1.5 py-0.5 rounded bg-surface-1 ring-1 ring-outline/8 text-[10px] font-mono text-text-dim">Esc</kbd>
+                  <button
+                    type="button"
+                    aria-label="Close new session"
+                    class="p-1 rounded-md text-text-dim hover:text-text-primary hover:bg-surface-3 transition-colors"
+                    onClick={closeMenu}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </header>
+
+              <div class="flex-1 min-h-0 overflow-hidden bg-surface-1 flex flex-col">
+                <Show when={tab() === 'new'}>
+                  <Show
+                    when={installedAgents().length > 0}
+                    fallback={<div class="px-4 py-8 text-center text-xs text-text-dim">No agents installed</div>}
+                  >
+                    <div class="flex min-h-[260px] max-h-[56vh] overflow-hidden">
+                      <div
+                        data-new-session-menu
+                        class="w-60 shrink-0 overflow-y-auto py-1.5 px-1.5 border-r-1 border-r-solid border-r-outline/8 flex flex-col gap-0.5"
+                      >
+                        <For each={rows()}>
+                          {(row) => {
+                            const hasModels = () => row.agent.models.length > 0
+                            const isSelected = () => hoveredAgent() === row.key
+                            const icon = () => agentIcon(row.agent.id)
+
+                            return (
+                              <button
+                                type="button"
+                                title={row.choice ? row.name : undefined}
+                                class={clsx(
+                                  'w-full text-left px-2.5 py-2 rounded-md text-xs flex items-center gap-2 transition-colors',
+                                  isSelected()
+                                    ? 'text-text-primary bg-surface-3'
+                                    : 'text-text-secondary hover:text-text-primary hover:bg-surface-2'
+                                )}
+                                onMouseEnter={() => selectAgentRow(row.key)}
+                                onClick={() => {
+                                  if (!hasModels()) {
+                                    handleSelect(row.agent.id, undefined, row.choice?.selection)
+                                  } else {
+                                    selectAgentRow(row.key)
+                                  }
+                                }}
+                              >
+                                <SvgIcon svg={icon()} size={13} />
+                                <span class="flex-1 min-w-0">
+                                  <AgentRowName row={row} class="font-medium" />
+                                  <Show when={row.detail}>
+                                    <span class="block truncate text-[10px] text-text-dim">{row.detail}</span>
+                                  </Show>
+                                </span>
+                                <Show when={hasModels()}>
+                                  <ChevronRight size={11} class="text-text-dim shrink-0" />
+                                </Show>
+                              </button>
+                            )
+                          }}
+                        </For>
+                      </div>
+
+                      <div data-model-submenu class="flex-1 min-w-0 flex flex-col overflow-hidden py-1.5">
+                        <Show
+                          when={hoveredAgentInfo() && hoveredAgentInfo()!.models.length > 0}
+                          fallback={
+                            <div class="flex-1 flex flex-col items-center justify-center px-6 text-center gap-2">
+                              <Show when={hoveredRow()}>
+                                {(row) => (
+                                  <>
+                                    <p class="text-xs text-text-secondary">
+                                      <AgentRowName row={row()} class="font-medium text-text-primary" /> uses its default model.
+                                    </p>
+                                    <button
+                                      type="button"
+                                      class="btn-primary text-xs px-3 py-1.5"
+                                      onClick={() => handleSelect(row().agent.id, undefined, row().choice?.selection)}
+                                    >
+                                      Start session
+                                    </button>
+                                  </>
+                                )}
+                              </Show>
+                            </div>
+                          }
+                        >
+                          <Show when={hoveredRow()?.choice ? hoveredRow() : undefined}>
+                            {(row) => (
+                              <div
+                                data-submenu-header
+                                title={row().name}
+                                class="px-3 pb-1.5 mb-1 shrink-0 text-[11px] font-semibold text-text-primary border-b-1 border-b-solid border-b-outline/8"
+                              >
+                                <AgentRowName row={row()} />
+                              </div>
+                            )}
+                          </Show>
+                          <Show when={showModelSearch()}>
+                            <div class="px-2.5 pb-1.5 shrink-0">
+                              <div class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-surface-0 ring-1 ring-outline/8 focus-within:ring-accent/50">
+                                <Search size={11} class="text-text-dim shrink-0" />
+                                <input
+                                  type="text"
+                                  class="bg-transparent text-xs text-text-primary outline-none w-full placeholder:text-text-dim"
+                                  placeholder="Search models…"
+                                  value={modelQuery()}
+                                  onInput={(e) => setModelQuery(e.currentTarget.value)}
+                                />
+                              </div>
+                            </div>
+                          </Show>
+                          <div class="flex-1 overflow-y-auto px-1">
+                            <For each={filteredHoveredModels()}>
+                              {(model) => (
+                                <ModelRow
+                                  model={model}
+                                  locked={!meetsVersionReq(hoveredAgentInfo()?.cliVersion, model.minVersion)}
+                                  onClick={() => handleModelClick(model)}
+                                />
+                              )}
+                            </For>
+                            <Show when={modelQuery() && filteredHoveredModels().length === 0}>
+                              <div class="px-3 py-2 text-xs text-text-dim">No matches</div>
+                            </Show>
+                          </div>
+                        </Show>
+                      </div>
+                    </div>
+                  </Show>
+                </Show>
+
+                <Show when={tab() === 'recent'}>
+                  <div class="flex flex-col max-h-[56vh] overflow-hidden">
+                    <div class="p-3 pb-2 shrink-0">
+                      <div class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-surface-0 ring-1 ring-outline/8 focus-within:ring-accent/50">
+                        <Search size={12} class="text-text-dim shrink-0" />
+                        <input
+                          type="text"
+                          aria-label="Search recent sessions"
+                          class="bg-transparent text-xs text-text-primary outline-none w-full placeholder:text-text-dim"
+                          placeholder="Search sessions or ID…"
+                          value={recentQuery()}
+                          onInput={(e) => setRecentQuery(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape' && recentQuery()) {
+                              e.stopPropagation()
+                              setRecentQuery('')
+                            }
+                          }}
+                          ref={(el) => queueMicrotask(() => el.focus())}
+                        />
+                        <Show when={recentQuery()}>
+                          <button
+                            type="button"
+                            aria-label="Clear session search"
+                            class="text-text-dim hover:text-text-secondary shrink-0"
+                            onClick={() => setRecentQuery('')}
+                          >
+                            <X size={12} />
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+                    <div class="flex-1 overflow-y-auto px-2 pb-2">
+                      <For each={filteredRecentSessions()}>
+                        {(session) => (
+                          <button
+                            type="button"
+                            class="w-full text-left px-3 py-2 rounded-md text-xs flex items-center gap-2 transition-colors text-text-secondary hover:text-text-primary hover:bg-surface-2"
+                            onClick={() => handleReopen(session)}
+                            title="Reopen session"
+                          >
+                            <SvgIcon svg={agentIcon(session.agentType)} size={13} />
+                            <AccountDot accountId={session.accountId} />
+                            <span class="flex-1 truncate">{sessionLabel(session)}</span>
+                            <span class="text-[10px] font-mono text-text-dim hidden sm:inline shrink-0">{(session.resumeSessionId ?? session.id).slice(0, 8)}</span>
+                            <span class="text-[10px] text-text-dim shrink-0">{relativeTime(session)}</span>
+                          </button>
+                        )}
+                      </For>
+                      <Show when={filteredOutsideSessions().length > 0}>
+                        <div
+                          class="px-3 pt-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-text-dim"
+                          classList={{ 'mt-1.5 border-t-1 border-t-solid border-t-outline/8': filteredRecentSessions().length > 0 }}
+                        >
+                          Started outside Verun
+                        </div>
+                        <For each={filteredOutsideSessions()}>
+                          {(session) => (
+                            <button
+                              type="button"
+                              class="w-full text-left px-3 py-2 rounded-md text-xs flex items-center gap-2 transition-colors text-text-secondary hover:text-text-primary hover:bg-surface-2"
+                              onClick={() => handleAdopt(session)}
+                              title="Continue this session in Verun"
+                            >
+                              <SvgIcon svg={agentIcon(session.agentType)} size={13} />
+                              <AccountDot accountId={session.accountId} />
+                              <span class="flex-1 truncate">{session.title}</span>
+                              <span class="text-[10px] font-mono text-text-dim hidden sm:inline shrink-0">{session.resumeId.slice(0, 8)}</span>
+                              <span class="text-[10px] text-text-dim shrink-0">{formatDurationShort(Date.now() - session.updatedAt)}</span>
+                            </button>
+                          )}
+                        </For>
+                      </Show>
+                      <Show when={recentQuery().trim() && filteredRecentSessions().length === 0 && filteredOutsideSessions().length === 0}>
+                        <div class="px-3 py-6 text-center text-xs text-text-dim">No matches</div>
+                      </Show>
+                    </div>
+                  </div>
+                </Show>
+
+                <Show when={tab() === 'import' && props.taskId && props.projectId}>
+                  <ImportByIdPanel
+                    projectId={props.projectId!}
+                    targetTaskId={props.taskId}
+                    defaultAgent={props.defaultAgent}
+                    onDone={closeMenu}
+                  />
                 </Show>
               </div>
-            </div>
-          </Show>
+            </section>
+          </div>
         </Portal>
       </Show>
 

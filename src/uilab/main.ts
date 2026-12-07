@@ -26,8 +26,66 @@ const FIXED: Record<string, unknown> = {
 }
 const unknown = new Set<string>()
 mockWindows('main')
-mockIPC((cmd) => {
+mockIPC(async (cmd, args) => {
   if (!unknown.has(cmd)) { unknown.add(cmd); console.debug('[uilab] unmocked', cmd) }
+  if (cmd === 'lookup_session_by_id') {
+    const id = String((args as Record<string, unknown> | undefined)?.id ?? '').trim()
+    const { DEMO_TASKS, DEMO_SESSIONS } = await import('../lib/seedData')
+    const sess = DEMO_SESSIONS.find(s => s.id === id || s.resumeSessionId === id)
+    if (sess) {
+      const task = DEMO_TASKS.find(t => t.id === sess.taskId)
+      if (task) return { kind: 'verunSession', task, session: sess }
+    }
+    const task = DEMO_TASKS.find(t => t.id === id)
+    if (task) {
+      const firstSess = DEMO_SESSIONS.find(s => s.taskId === task.id)
+      return { kind: 'verunTask', task, sessionId: firstSess?.id ?? null }
+    }
+    return { kind: 'notFound' }
+  }
+  if (cmd === 'import_session_by_id') {
+    const input = ((args as Record<string, unknown> | undefined)?.input ?? {}) as Record<string, unknown>
+    const { DEMO_TASKS } = await import('../lib/seedData')
+    const now = Date.now()
+    const targetTask = input.targetTaskId
+      ? DEMO_TASKS.find(t => t.id === input.targetTaskId) ?? DEMO_TASKS[0]
+      : {
+          id: `demo-task-import-${now}`,
+          projectId: String(input.projectId ?? 'demo-proj-verun'),
+          name: String(input.title ?? input.resumeId ?? 'Imported task'),
+          worktreePath: '/Users/dev/verun/.worktrees/imported',
+          branch: 'imported-session',
+          createdAt: now,
+          mergeBaseSha: null,
+          portOffset: 0,
+          archived: false,
+          archivedAt: null,
+          lastCommitMessage: null,
+          parentTaskId: null,
+          agentType: String(input.agentType ?? 'claude'),
+        }
+    const session = {
+      id: `demo-sess-import-${now}`,
+      taskId: targetTask.id,
+      name: String(input.title ?? input.resumeId ?? 'Imported session'),
+      status: 'idle',
+      agentType: String(input.agentType ?? 'claude'),
+      model: input.model ? String(input.model) : null,
+      resumeSessionId: String(input.resumeId ?? ''),
+      startedAt: now,
+      endedAt: null,
+      closedAt: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      costUsd: 0,
+      sessionCwd: targetTask.worktreePath,
+      viewMode: 'chat',
+      accountId: null,
+    }
+    return { task: targetTask, session }
+  }
   if (cmd in FIXED) return FIXED[cmd]
   if (/^(list|get_all)_|_snapshot$|_in_progress$/.test(cmd)) return []
   return null

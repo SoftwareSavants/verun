@@ -1,6 +1,6 @@
 import { Show, createSignal, createEffect, on, onCleanup } from 'solid-js'
 import { open } from '@tauri-apps/plugin-dialog'
-import { ArrowUp, X, Loader2, Cloud, SquarePen, FolderOpen, GitBranch, TriangleAlert, MessageSquare, Terminal } from 'lucide-solid'
+import { ArrowUp, X, Loader2, Cloud, SquarePen, FolderOpen, GitBranch, TriangleAlert, MessageSquare, Terminal, Hash } from 'lucide-solid'
 import { projectById } from '../store/projects'
 import { isQuickProject } from '../store/quickTasks'
 import { claudeDefaultViewMode, type SessionViewMode } from '../store/sessionViewMode'
@@ -19,6 +19,7 @@ import type { AccountSelection, AgentType } from '../types'
 import { HarnessModelPicker } from './HarnessModelPicker'
 import { Select } from './Select'
 import { CloudSessionPicker } from './CloudSessionPicker'
+import { ImportByIdPanel } from './ImportByIdPanel'
 import { DictationControl } from './DictationControl'
 
 export function NewTaskView(props: {
@@ -267,14 +268,19 @@ export function NewTaskView(props: {
           <div class="flex-1 min-h-0 overflow-auto flex flex-col px-6 pt-4 sm:pt-8 pb-10">
             <div class="w-full max-w-160 mx-auto">
               <h1 class="sr-only">{quick() ? 'What should the agent look into?' : 'What should the agent do?'}</h1>
-              <Show when={cloud() && !quick()}>
+              <Show when={!quick()}>
                 <div role="group" aria-label="Task source" class="flex items-center gap-1 mb-4 border-b-1 border-b-solid border-b-outline/10 pb-2">
                   <button aria-pressed={source() === 'local'} disabled={sending()} onClick={() => { setSource('local'); queueMicrotask(() => textarea?.focus()) }}
                     class="flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-accent"
                     classList={{ 'bg-surface-2 text-text-primary': source() === 'local', 'text-text-muted hover:bg-surface-1': source() !== 'local' }}><SquarePen size={14} />Write a prompt</button>
-                  <button aria-pressed={source() === 'cloud'} disabled={sending()} onClick={() => setSource('cloud')}
+                  <button aria-pressed={source() === 'import'} disabled={sending()} onClick={() => setSource('import')}
                     class="flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-accent"
-                    classList={{ 'bg-surface-2 text-text-primary': source() === 'cloud', 'text-text-muted hover:bg-surface-1': source() !== 'cloud' }}><Cloud size={14} />Continue from cloud</button>
+                    classList={{ 'bg-surface-2 text-text-primary': source() === 'import', 'text-text-muted hover:bg-surface-1': source() !== 'import' }}><Hash size={14} />Import by ID</button>
+                  <Show when={cloud()}>
+                    <button aria-pressed={source() === 'cloud'} disabled={sending()} onClick={() => setSource('cloud')}
+                      class="flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-accent"
+                      classList={{ 'bg-surface-2 text-text-primary': source() === 'cloud', 'text-text-muted hover:bg-surface-1': source() !== 'cloud' }}><Cloud size={14} />Continue from cloud</button>
+                  </Show>
                 </div>
               </Show>
               <Show when={source() === 'local'}>
@@ -288,6 +294,18 @@ export function NewTaskView(props: {
                 <div class="mt-2.5">{footerHint()}</div>
                 <Show when={unavailable()}><p class="text-xs text-text-muted mt-2">{agents.find(a => a.id === agent())?.name} is not installed. Choose an installed agent.</p></Show>
                 <Show when={sending()}><p role="status" class="text-xs text-text-muted mt-2">{workspace() === 'worktree' ? 'Preparing worktree…' : 'Starting task…'}</p></Show>
+              </Show>
+              <Show when={source() === 'import'}>
+                <div class="rounded-xl bg-surface-1 ring-1 ring-outline/10">
+                  <ImportByIdPanel
+                    projectId={props.projectId}
+                    baseBranch={baseBranch()}
+                    directory={directory()}
+                    defaultAgent={agent()}
+                    onSuggestProject={(pid) => { if (props.projectOptions?.some(o => o.value === pid)) changeProject(pid) }}
+                    onDone={props.onClose}
+                  />
+                </div>
               </Show>
               <Show when={cloud()}><div style={{ display: source() === 'cloud' ? undefined : 'none' }}>
                 <Show when={props.projectId} keyed>{projectId => <CloudSessionPicker projectId={projectId} onStarted={props.onClose} />}</Show>
@@ -319,18 +337,25 @@ export function NewTaskView(props: {
                   <Select size="compact" label="Project" value={props.projectId} options={props.projectOptions!} disabled={sending()} onChange={changeProject} />
                 </div>
               </Show>
-              <Show when={cloud() && !quick()}>
+              <Show when={!quick()}>
                 <div role="group" aria-label="Task source" class="flex items-center rounded-md bg-surface-1 ring-1 ring-outline/8 p-0.5 ml-1">
                   <button type="button" aria-pressed={source() === 'local'} disabled={sending()} onClick={() => { setSource('local'); queueMicrotask(() => textarea?.focus()) }}
                     class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
                     classList={{ 'bg-surface-3 text-text-primary': source() === 'local', 'text-text-muted hover:text-text-secondary': source() !== 'local' }}>
                     <SquarePen size={11} />Prompt
                   </button>
-                  <button type="button" aria-pressed={source() === 'cloud'} disabled={sending()} onClick={() => setSource('cloud')}
+                  <button type="button" aria-pressed={source() === 'import'} disabled={sending()} onClick={() => setSource('import')}
                     class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
-                    classList={{ 'bg-surface-3 text-text-primary': source() === 'cloud', 'text-text-muted hover:text-text-secondary': source() !== 'cloud' }}>
-                    <Cloud size={11} />Cloud
+                    classList={{ 'bg-surface-3 text-text-primary': source() === 'import', 'text-text-muted hover:text-text-secondary': source() !== 'import' }}>
+                    <Hash size={11} />Import ID
                   </button>
+                  <Show when={cloud()}>
+                    <button type="button" aria-pressed={source() === 'cloud'} disabled={sending()} onClick={() => setSource('cloud')}
+                      class="h-5 px-2 flex items-center gap-1 rounded text-[11px] font-medium transition-colors"
+                      classList={{ 'bg-surface-3 text-text-primary': source() === 'cloud', 'text-text-muted hover:text-text-secondary': source() !== 'cloud' }}>
+                      <Cloud size={11} />Cloud
+                    </button>
+                  </Show>
                 </div>
               </Show>
             </div>
@@ -362,6 +387,16 @@ export function NewTaskView(props: {
               <Show when={sending()}>
                 <p role="status" class="px-4 pb-2.5 text-xs text-text-muted">{workspace() === 'worktree' ? 'Preparing worktree…' : 'Starting task…'}</p>
               </Show>
+            </Show>
+            <Show when={source() === 'import'}>
+              <ImportByIdPanel
+                projectId={props.projectId}
+                baseBranch={baseBranch()}
+                directory={directory()}
+                defaultAgent={agent()}
+                onSuggestProject={(pid) => { if (props.projectOptions?.some(o => o.value === pid)) changeProject(pid) }}
+                onDone={props.onClose}
+              />
             </Show>
             <Show when={cloud()}>
               <div class="p-3" style={{ display: source() === 'cloud' ? undefined : 'none' }}>

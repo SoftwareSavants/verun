@@ -1808,6 +1808,23 @@ pub async fn get_session(pool: &SqlitePool, id: &str) -> Result<Option<Session>,
         .map_err(|e| e.to_string())
 }
 
+/// Look up a session by either its Verun session id or its CLI resume id,
+/// preferring an open session over a closed one.
+pub async fn find_session_by_any_id(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<Session>, String> {
+    sqlx::query_as::<_, Session>(
+        "SELECT * FROM sessions WHERE id = ? OR resume_session_id = ? \
+         ORDER BY closed_at IS NOT NULL, started_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// When each task was last active: its most recently active session, falling
 /// back to when a session started for ones never touched since.
 pub async fn task_last_active(pool: &SqlitePool) -> Result<Vec<(String, i64)>, String> {
@@ -5028,5 +5045,40 @@ pub(crate) mod tests {
         .unwrap();
         let saved = get_session(&pool, "s-001").await.unwrap().unwrap();
         assert_eq!(saved.name.as_deref(), Some("Custom session"));
+    }
+
+    #[tokio::test]
+    async fn find_session_by_any_id_matches_verun_id_or_resume_id() {
+        let pool = test_pool().await;
+        process_write(&pool, DbWrite::InsertProject(make_project()))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertTask(make_task("p-001")))
+            .await
+            .unwrap();
+        let mut s = make_session("t-001");
+        s.id = "verun-sess-1".into();
+        s.resume_session_id = Some("cli-resume-abc".into());
+        process_write(&pool, DbWrite::CreateSession(s))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            find_session_by_any_id(&pool, "verun-sess-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "verun-sess-1"
+        );
+        assert_eq!(
+            find_session_by_any_id(&pool, "cli-resume-abc")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "verun-sess-1"
+        );
+        assert!(find_session_by_any_id(&pool, "missing").await.unwrap().is_none());
     }
 }

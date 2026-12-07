@@ -425,3 +425,17 @@ test('palette variant renders a centered dialog overlay, keeps draft on backdrop
   expect(close).toHaveBeenCalledOnce()
   expect(draft()).toBeNull()
 })
+
+test('palette variant switches to Import ID tab', () => {
+  render(() => (
+    <NewTaskView
+      variant="palette"
+      projectId="p"
+      projectOptions={projectOptions}
+      onProjectChange={() => {}}
+      onClose={() => {}}
+    />
+  ))
+  fireEvent.click(screen.getByRole('button', { name: /Import ID/i }))
+  expect(screen.getByRole('textbox', { name: 'Session or task ID' })).toBeTruthy()
+})

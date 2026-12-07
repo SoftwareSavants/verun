@@ -485,6 +485,8 @@ pub fn run() {
             ipc::list_outside_sessions,
             ipc::ensure_quick_project,
             ipc::adopt_outside_session,
+            ipc::lookup_session_by_id,
+            ipc::import_session_by_id,
             ipc::get_session,
             ipc::get_output_lines,
             ipc::fork_session_in_task,

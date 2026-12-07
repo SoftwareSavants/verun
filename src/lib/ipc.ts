@@ -217,6 +217,29 @@ export const listOutsideSessions = (taskId: string) =>
 export const adoptOutsideSession = (taskId: string, session: import('../types').OutsideSession) =>
   invoke<Session>('adopt_outside_session', { taskId, session })
 
+export type SessionLookupResult =
+  | { kind: 'verunTask'; task: Task; sessionId: string | null }
+  | { kind: 'verunSession'; task: Task; session: Session }
+  | { kind: 'outsideSession'; session: import('../types').OutsideSession; matchedProjectId: string | null }
+  | { kind: 'notFound' }
+
+export interface ImportSessionByIdInput {
+  resumeId: string
+  agentType: AgentType
+  title?: string | null
+  accountId?: string | null
+  targetTaskId?: string | null
+  projectId?: string | null
+  baseBranch?: string | null
+  directory?: string | null
+}
+
+export const lookupSessionById = (id: string) =>
+  invoke<SessionLookupResult>('lookup_session_by_id', { id })
+
+export const importSessionById = (input: ImportSessionByIdInput) =>
+  invoke<TaskWithSession>('import_session_by_id', { input })
+
 export const getOutputLines = (
   sessionId: string,
   limit?: number,

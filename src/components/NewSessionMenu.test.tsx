@@ -6,7 +6,14 @@ import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-lib
 // account (`Claude Code · Acme`, with its color), and the session starts on the
 // account of the row it was picked in. Recent lists the closed sessions of the
 // task, each with the account it ran on.
-vi.mock('../lib/ipc', () => ({ listClosedSessions: vi.fn(() => Promise.resolve([])), listOutsideSessions: vi.fn(() => Promise.resolve([])) }))
+vi.mock('../lib/ipc', () => ({
+  listClosedSessions: vi.fn(() => Promise.resolve([])),
+  listOutsideSessions: vi.fn(() => Promise.resolve([])),
+  lookupSessionById: vi.fn(() => Promise.resolve({ kind: 'notFound' })),
+  importSessionById: vi.fn(),
+  reopenSession: vi.fn(),
+  openTaskWindow: vi.fn(),
+}))
 // The harness icons are images titled with the harness; a row is named by its text.
 vi.mock('./SvgIcon', () => ({ default: () => <span data-testid="agent-icon" /> }))
 vi.mock('../store/agents', () => ({
@@ -84,14 +91,14 @@ describe('<NewSessionMenu />', () => {
     expect(onCreate).toHaveBeenCalledWith('cursor', undefined, undefined)
   })
 
-  test('without accounts the models are not headed by anything, and keep their width', () => {
+  test('without accounts the models are not headed by anything', () => {
     show()
 
     hover('Claude Code')
 
     expect(model(/Opus/)).toBeTruthy()
     expect(submenuHeader()).toBeNull()
-    expect(submenu().classList.contains('w-44')).toBe(true)
+    expect(submenu()).toBeTruthy()
   })
 
   test('the default agent comes first', () => {
@@ -196,18 +203,21 @@ describe('<NewSessionMenu />', () => {
       expect(submenuHeader()!.getAttribute('title')).toBe('Claude Code · Acme')
     })
 
-    // The name is the point of the header: two labels that start alike must not be
-    // cut to the same words, so the models grow to fit it, as the menu does.
-    test('the models of an account grow to fit its name, those of a harness without accounts do not', () => {
+    test('renders as a centered palette dialog with backdrop and Escape dismissal, plus an Import ID tab', () => {
       show()
 
-      hover('Claude Code · Acme')
-      expect(submenu().classList.contains('w-44')).toBe(false)
-      expect(submenu().classList.contains('w-max')).toBe(true)
-      hover('Codex')
+      expect(screen.getByRole('dialog', { name: 'New session' })).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: /Import ID/i }))
+      expect(screen.getByRole('textbox', { name: 'Session or task ID' })).toBeTruthy()
 
-      expect(submenu().classList.contains('w-44')).toBe(true)
-      expect(submenu().classList.contains('w-max')).toBe(false)
+      fireEvent.keyDown(window, { key: 'Escape' })
+      expect(screen.queryByRole('dialog', { name: 'New session' })).toBeNull()
+
+      // Re-open and dismiss by clicking the backdrop
+      fireEvent.click(screen.getByTitle('New Session'))
+      const backdrop = document.querySelector('[data-new-session-palette]') as HTMLElement
+      fireEvent.mouseDown(backdrop)
+      expect(screen.queryByRole('dialog', { name: 'New session' })).toBeNull()
     })
 
     test('a harness without accounts has models and no header, also right after a row that has one', () => {
@@ -280,7 +290,7 @@ describe('<NewSessionMenu />', () => {
     async function showRecent(sessions: Session[]) {
       vi.mocked(ipc.listClosedSessions).mockResolvedValueOnce(sessions)
       show({ onReopen: vi.fn() })
-      fireEvent.mouseEnter(await screen.findByRole('button', { name: /Recent/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /Recent/ }))
       return screen.getAllByTitle('Reopen session')
     }
 
@@ -355,7 +365,7 @@ describe('<NewSessionMenu />', () => {
       const onAdopt = vi.fn().mockResolvedValue(undefined)
       render(() => <NewSessionMenu taskId="t1" projectId="p1" onCreate={onCreate} onReopen={vi.fn()} onAdopt={onAdopt} />)
       fireEvent.click(screen.getByTitle('New Session'))
-      fireEvent.mouseEnter(await screen.findByRole('button', { name: /Recent/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /Recent/ }))
 
       expect(screen.getByText('Started outside Verun')).toBeTruthy()
       fireEvent.click(screen.getByTitle('Continue this session in Verun'))
@@ -369,7 +379,7 @@ describe('<NewSessionMenu />', () => {
       ] as never)
       render(() => <NewSessionMenu taskId="t1" projectId="p1" onCreate={onCreate} onReopen={vi.fn()} onAdopt={vi.fn()} />)
       fireEvent.click(screen.getByTitle('New Session'))
-      fireEvent.mouseEnter(await screen.findByRole('button', { name: /Recent/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /Recent/ }))
 
       const input = screen.getByPlaceholderText(/Search sessions/i) as HTMLInputElement
       fireEvent.input(input, { target: { value: 'ext-uuid-777' } })
