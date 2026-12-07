@@ -1,17 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 - 2026-12-07
 
-- Sidebar attention tasks (waiting on input, failing CI, merge conflicts, or errors) now rank at the top of their project and the Recent view with distinct tinted styling and inline reason badges instead of moving to a separate `Needs you` section
-
-- Import by ID in both the New task palette (`Import ID` tab) and the task `+` palette's always-visible `Recent` tab (searching by ID automatically triggers lookup to open existing Verun tasks/sessions, detect local Claude/Codex transcripts across accounts, or resume by ID with any installed agent)
-- Task `+` (New session) button now opens the same centered command-palette modal as New task, with `New` and `Recent` tabs
-- Demo / UI lab harness (`uilab.html`) now seeds installed agents, closed sessions, outside sessions, and interactive create/reopen/adopt/import mocks- Recent sessions popover now always includes a search bar matching session names and session/resume IDs (including sessions started outside Verun), with fixed input focus and viewport clamping
-- Session tabs support inline renaming (right-click -> Rename or double-click) and moving a session into a new task (preserving history, steps, and Claude resume transcript in a fresh worktree)
-- Sidebar improvements: collapsible projects with persisted state and collapsed counts/attention dots, unified task + project search, compact aligned group toolbar, project labels + context menu on Needs you items, fixed inline task rename styling and Escape cancellation, and preserving active task when toggling Archived
-- Fixed `Cmd+Shift+P` global command palette shortcut, `Select` viewport clamping, `RightPanel` tab reactivity, and UnoCSS border/color classes across the sidebar, task panel, and archived page
-- New task composer now opens as a centered command-palette modal floating over the active task (matching Quick Open), with Esc/backdrop dismiss keeping your draft intact
-- Local macOS release script (`scripts/release.sh` / `make release`) supporting signed and notarized Apple Silicon + Intel builds
+- Centered command-palette modals for both **New task** (`⌘N`) and the task **`+` (New session)** button, with Esc/backdrop dismiss keeping drafts intact
+- **Import by ID**: paste any Verun task/session ID or external agent session ID in New task's `Import ID` tab or the task `+` palette's always-visible `Recent` tab to open existing Verun tasks/sessions directly (reopening if closed), auto-detect local Claude/Codex transcripts across accounts, or resume by ID with any installed agent
+- Session tab rename (right-click → Rename or double-click) and **Move to new task** (preserving history, steps, and Claude resume transcript in a fresh worktree), plus searchable Recent sessions by name and session/resume ID
+- Sidebar UX overhaul: attention-needed tasks (waiting on input, CI failing, merge conflicts, errors) rank at the top of their project and the Recent view with distinct tinted styling and inline reason badges instead of moving into a separate section; collapsible projects with persisted state and collapsed counts/attention dots; unified task + project search; fixed inline rename, `Cmd+Shift+P`, `Select` viewport clamping, `RightPanel` reactivity, and preserving active task when toggling Archived
+- Local macOS signed and notarized release script (`scripts/release.sh` / `make release`) and interactive UI lab demo seed data
 
 ## 0.18.0 - 2026-11-28
 
