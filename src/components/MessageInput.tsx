@@ -1,4 +1,4 @@
-import { Component, createSignal, createEffect, on, Show, For, onMount, onCleanup } from 'solid-js'
+import { Component, createMemo, createSignal, createEffect, on, Show, For, onMount, onCleanup } from 'solid-js'
 import { sendMessage, abortMessage, steerSession, clearOutputItems, pendingApprovals, approveToolUse, denyToolUse, answerQuestion, respondToElicitation, sessionCosts, sessionTokens, outputItems, tryDrainSteps, sessionById, updateSessionModel, rateLimitFor, sendStep } from '../store/sessions'
 import { planModeForSession, setPlanModeForSession, thinkingModeForSession, setThinkingModeForSession, fastModeForSession, setFastModeForSession, planFilePathForSession, setPlanFilePathForSession, codexLivePlanForSession } from '../store/sessionContext'
 import { selectedTaskId, chatPrefillRequest, setChatPrefillRequest, showTaskBoard } from '../store/ui'
@@ -147,17 +147,27 @@ function UsageChip(chipProps: { sessionId: string | null }) {
     return 'Usage'
   }
 
+  let usageBtnRef: HTMLButtonElement | undefined
+  const [usagePos, setUsagePos] = createSignal<{ x: number; y: number } | undefined>()
+
   return (
     <Show when={hasAnything()}>
       <div class="relative">
         <button
+          ref={usageBtnRef}
           class={clsx(
             'flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] transition-colors',
             rl()?.isUsingOverage
               ? 'text-status-error/80 hover:text-status-error hover:bg-status-error/10'
               : 'text-text-muted hover:text-text-secondary hover:bg-surface-2'
           )}
-          onClick={() => setShowUsagePopover(!showUsagePopover())}
+          onClick={() => {
+            if (!showUsagePopover() && usageBtnRef) {
+              const r = usageBtnRef.getBoundingClientRect()
+              setUsagePos({ x: r.left, y: r.top - 6 })
+            }
+            setShowUsagePopover(!showUsagePopover())
+          }}
           title="Usage info"
         >
           <Activity size={13} />
@@ -166,7 +176,9 @@ function UsageChip(chipProps: { sessionId: string | null }) {
         <Popover
           open={showUsagePopover()}
           onClose={() => setShowUsagePopover(false)}
-          class="w-72 absolute bottom-full left-0 mb-1.5 overflow-hidden"
+          pos={usagePos()}
+          placement="above"
+          class="w-72 max-w-[calc(100vw-2rem)] overflow-hidden"
         >
           {/* Prominent cost header */}
           <Show when={cost() > 0}>
@@ -196,7 +208,7 @@ function UsageChip(chipProps: { sessionId: string | null }) {
                   <Show when={r.overageResetsAt > 0}>
                     <div class={clsx(
                       'rounded-md px-2.5 py-2',
-                      r.isUsingOverage ? 'bg-status-error/8 ring-1 ring-status-error/20' : 'bg-surface-3/50 ring-1 ring-white/4'
+                      r.isUsingOverage ? 'bg-status-error/8 ring-1 ring-status-error/20' : 'bg-surface-3/50 ring-1 ring-outline/6'
                     )}>
                       <div class="flex items-baseline justify-between gap-3">
                         <div class="flex items-center gap-1.5 min-w-0">
@@ -298,7 +310,7 @@ export const MessageInput: Component<Props> = (props) => {
     const span = document.createElement('span')
     span.dataset.mention = filePath
     span.contentEditable = 'false'
-    span.className = 'inline-flex items-center gap-1 rounded-md font-mono border px-1.5 py-0.5 text-xs bg-accent/10 border-accent/15 hover:bg-accent/20 transition-colors cursor-pointer align-baseline mx-0.5 select-all'
+    span.className = 'inline-flex items-center gap-1 rounded-md font-mono ring-1 px-1.5 py-0.5 text-xs bg-accent/10 ring-accent/15 hover:bg-accent/20 transition-colors cursor-pointer align-baseline mx-0.5 select-all'
     span.title = filePath
     const name = filePath.split('/').pop() ?? filePath
     span.textContent = name
@@ -1908,10 +1920,22 @@ export const MessageInput: Component<Props> = (props) => {
     return JSON.stringify(input, null, 2)
   }
 
+  let trustBtnRef: HTMLButtonElement | undefined
+  const [trustPos, setTrustPos] = createSignal<{ x: number; y: number } | undefined>()
+
+  const planHtml = createMemo(() => {
+    const p = planContent()
+    if (!p) return ''
+    return renderMarkdown(p.plan, {
+      worktreePath: getWorktreePath(selectedTaskId() ?? undefined),
+      cache: !p.streaming,
+    })
+  })
+
   return (
     <div
       ref={composerRoot}
-      class="px-4 pb-3 min-w-0"
+      class="shrink-0 px-4 pb-3 min-w-0"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -1933,7 +1957,7 @@ export const MessageInput: Component<Props> = (props) => {
           const q = () => currentQuestion()
           const qs = () => questions()
           return (
-            <div class="bg-surface-1 border border-accent/30 rounded-xl p-3 mb-0 min-w-0 overflow-hidden">
+            <div class="bg-surface-1 ring-1 ring-accent/30 rounded-xl p-3 mb-0 min-w-0 overflow-hidden">
               <div class="flex items-center justify-between mb-2">
                 <div class="flex items-center gap-2">
                   <HelpCircle size={14} class="text-accent" />
@@ -2005,8 +2029,8 @@ export const MessageInput: Component<Props> = (props) => {
                           class={clsx(
                             'flex items-start gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors min-w-0 cursor-text mb-2',
                             customActive()
-                              ? 'bg-accent/15 border border-accent/30 text-accent'
-                              : 'bg-surface-2 border border-border text-text-secondary hover:border-border-active'
+                              ? 'bg-accent/15 ring-1 ring-accent/30 text-accent'
+                              : 'bg-surface-2 ring-1 ring-border text-text-secondary hover:ring-border-active'
                           )}
                           onClick={() => selectCustomOption()}
                         >
@@ -2111,8 +2135,8 @@ export const MessageInput: Component<Props> = (props) => {
             }}
           >
             {/* Header */}
-            <div class="flex items-center justify-between px-4 py-3 border-b border-border shrink-0">
-              <div class="flex items-center gap-2">
+            <div class="flex items-center justify-between gap-2 px-4 py-3 border-b-1 border-b-solid border-b-border shrink-0">
+              <div class="flex items-center gap-2 min-w-0">
                 <span class="text-sm font-medium text-text-primary">Plan Review</span>
                 <Show when={plan().filePath}>
                   {(fp) => {
@@ -2153,35 +2177,18 @@ export const MessageInput: Component<Props> = (props) => {
             </div>
 
             {/* Plan content */}
-            <div class="flex-1 overflow-auto px-6 py-4 select-text cursor-text">
+            <div class="flex-1 overflow-auto px-6 py-4 select-text cursor-text min-w-0">
               <div
-                class="prose prose-invert prose-sm max-w-none
-                  [&_h1]:text-lg [&_h1]:font-bold [&_h1]:text-text-primary [&_h1]:mb-3 [&_h1]:mt-6 [&_h1]:first:mt-0
-                  [&_h2]:text-base [&_h2]:font-semibold [&_h2]:text-text-primary [&_h2]:mb-2 [&_h2]:mt-5
-                  [&_h3]:text-sm [&_h3]:font-semibold [&_h3]:text-text-primary [&_h3]:mb-1.5 [&_h3]:mt-4
-                  [&_p]:text-sm [&_p]:text-text-secondary [&_p]:mb-3 [&_p]:leading-relaxed
-                  [&_ul]:text-sm [&_ul]:text-text-secondary [&_ul]:mb-3 [&_ul]:pl-5 [&_ul]:list-disc
-                  [&_ol]:text-sm [&_ol]:text-text-secondary [&_ol]:mb-3 [&_ol]:pl-5 [&_ol]:list-decimal
-                  [&_li]:mb-1
-                  [&_code]:text-xs [&_code]:bg-surface-2 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-accent-hover
-                  [&_pre]:bg-surface-1 [&_pre]:border [&_pre]:border-border [&_pre]:rounded-lg [&_pre]:p-3 [&_pre]:mb-3 [&_pre]:overflow-x-auto
-                  [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-text-secondary
-                  [&_table]:text-sm [&_table]:w-full [&_table]:mb-3
-                  [&_th]:text-left [&_th]:text-text-muted [&_th]:font-medium [&_th]:px-2 [&_th]:py-1.5 [&_th]:border-b [&_th]:border-border
-                  [&_td]:text-text-secondary [&_td]:px-2 [&_td]:py-1.5 [&_td]:border-b [&_td]:border-border/50
-                  [&_strong]:text-text-primary [&_strong]:font-semibold
-                  [&_a]:text-accent [&_a]:no-underline [&_a]:cursor-pointer hover:[&_a]:underline
-                  [&_img]:max-w-full [&_img]:h-auto [&_img]:rounded-lg [&_img]:my-2
-                  [&_blockquote]:border-l-2 [&_blockquote]:border-accent/40 [&_blockquote]:pl-4 [&_blockquote]:text-text-muted [&_blockquote]:italic"
+                class="prose-verun text-sm text-text-secondary leading-relaxed break-words [overflow-wrap:anywhere] min-w-0 max-w-full"
                 onClick={(e) => handleMarkdownLinkClick(e, selectedTaskId() ?? undefined)}
-                innerHTML={renderMarkdown(plan().plan, getWorktreePath(selectedTaskId() ?? undefined))}
+                innerHTML={planHtml()}
               />
             </div>
 
             {/* Footer actions */}
-            <div class="flex items-center gap-3 px-4 py-3 border-t border-border shrink-0">
+            <div class="flex items-center gap-3 px-4 py-3 border-t-1 border-t-solid border-t-border shrink-0 min-w-0">
               <input
-                class="flex-1 bg-surface-1 border border-border rounded-lg px-3 py-2 text-sm text-text-primary outline-none placeholder-text-dim focus:border-border-active transition-colors disabled:opacity-60"
+                class="flex-1 min-w-0 bg-surface-1 border border-border rounded-lg px-3 py-2 text-sm text-text-primary outline-none placeholder-text-dim focus:border-border-active transition-colors disabled:opacity-60"
                 style={{ outline: 'none' }}
                 placeholder={plan().streaming ? 'Plan is still streaming...' : 'Request changes...'}
                 value={planChanges()}
@@ -2215,7 +2222,7 @@ export const MessageInput: Component<Props> = (props) => {
       {/* Tool approval overlay */}
       <Show when={!isQuestion() && !isExitPlanMode() && !isElicitation() && currentApproval()}>
         {(approval) => (
-          <div class="bg-surface-1 border border-amber-500/30 rounded-xl p-3 mb-0">
+          <div class="bg-surface-1 ring-1 ring-amber-500/30 rounded-xl p-3 mb-0 min-w-0 overflow-hidden">
             <div class="flex items-center justify-between mb-2">
               <div class="flex items-center gap-2">
                 <ShieldAlert size={14} class="text-amber-500" />
@@ -2261,7 +2268,7 @@ export const MessageInput: Component<Props> = (props) => {
 
       {/* Plan response panel */}
       <Show when={showPlanResponse() && !currentApproval()}>
-        <div class="bg-surface-1 border border-accent/30 rounded-xl p-3 mb-0">
+        <div class="bg-surface-1 ring-1 ring-accent/30 rounded-xl p-3 mb-0 min-w-0 overflow-hidden">
           <div class="flex items-center justify-between mb-3">
             <div class="flex items-center gap-2">
               <ListChecks size={14} class="text-accent" />
@@ -2289,9 +2296,9 @@ export const MessageInput: Component<Props> = (props) => {
               </button>
             </div>
           </div>
-          <div class="flex gap-2">
+          <div class="flex gap-2 min-w-0">
             <input
-              class="flex-1 bg-surface-2 border border-border rounded-lg px-3 py-1.5 text-xs text-text-primary outline-none placeholder-text-dim focus:border-border-active transition-colors"
+              class="flex-1 min-w-0 bg-surface-2 border border-border rounded-lg px-3 py-1.5 text-xs text-text-primary outline-none placeholder-text-dim focus:border-border-active transition-colors"
               placeholder="Ask for changes..."
               value={planFeedback()}
               onInput={(e) => setPlanFeedback(e.currentTarget.value)}
@@ -2315,9 +2322,9 @@ export const MessageInput: Component<Props> = (props) => {
 
       {/* Queued message indicator (setup hook still running) */}
       <Show when={selectedTaskId() && queuedMessages[selectedTaskId()!]}>
-        <div class="flex items-center gap-2 px-3 py-1.5 mb-1 text-xs text-text-dim bg-surface-1 rounded-lg border border-accent/10">
+        <div class="flex items-center gap-2 min-w-0 px-3 py-1.5 mb-1 text-xs text-text-dim bg-surface-1 rounded-lg ring-1 ring-accent/10">
           <Show when={isSetupRunning(selectedTaskId()!)}><Loader2 size={10} class="animate-spin text-accent shrink-0" /></Show>
-          <span class="truncate">{queuedNote(selectedTaskId()!)}</span>
+          <span class="min-w-0 flex-1 truncate">{queuedNote(selectedTaskId()!)}</span>
           <button
             class="ml-auto shrink-0 text-text-dim hover:text-text-muted transition-colors"
             onClick={() => {
@@ -2361,11 +2368,11 @@ export const MessageInput: Component<Props> = (props) => {
         'relative bg-surface-1 rounded-xl transition-all outline-none',
         currentApproval() || (showPlanViewer() && planContent()) ? 'hidden' : '',
         (editingMessageIdx() !== null || editingStepId() !== null)
-          ? 'border border-amber-500/40 shadow-[0_0_0_2px_rgba(245,158,11,0.12)]'
+          ? 'ring-1 ring-amber-500/40 shadow-[0_0_0_2px_rgba(245,158,11,0.12)]'
           : planMode()
-            ? 'border border-accent/40 shadow-[0_0_0_2px_rgba(59,130,246,0.15)]'
+            ? 'ring-1 ring-accent/40 shadow-[0_0_0_2px_rgba(59,130,246,0.15)]'
             : showDropTarget()
-              ? 'border border-accent/50 bg-accent/5'
+              ? 'ring-1 ring-accent/50 bg-accent/5'
               : ''
       )}>
         {/* Command palette — onMouseDown preventDefault keeps focus in the input */}
@@ -2552,6 +2559,7 @@ export const MessageInput: Component<Props> = (props) => {
             {/* Trust level selector */}
             <div class="relative">
               <button
+                ref={trustBtnRef}
                 class={clsx(
                   'flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors',
                   trustLevel() === 'full_auto'
@@ -2561,7 +2569,13 @@ export const MessageInput: Component<Props> = (props) => {
                       : 'text-text-muted hover:text-text-secondary hover:bg-surface-2',
                   'disabled:opacity-30'
                 )}
-                onClick={() => setShowTrustMenu(!showTrustMenu())}
+                onClick={() => {
+                  if (!showTrustMenu() && trustBtnRef) {
+                    const r = trustBtnRef.getBoundingClientRect()
+                    setTrustPos({ x: r.left, y: r.top - 6 })
+                  }
+                  setShowTrustMenu(!showTrustMenu())
+                }}
                 disabled={!props.sessionId}
                 title={`Tool policy: ${trustMenu().find(o => o.value === trustLevel())?.title ?? trustLevel()}`}
               >
@@ -2574,7 +2588,7 @@ export const MessageInput: Component<Props> = (props) => {
                    'Auto'}
                 </span>
               </button>
-              <Popover open={showTrustMenu()} onClose={() => setShowTrustMenu(false)} class="py-2 w-64 absolute bottom-full left-0 mb-1">
+              <Popover open={showTrustMenu()} onClose={() => setShowTrustMenu(false)} pos={trustPos()} placement="above" class="py-2 w-64 max-w-[calc(100vw-2rem)]">
                 <div class="px-3 pb-2 text-[10px] uppercase tracking-wider text-text-muted font-medium">Tool policy</div>
                 <For each={trustMenu()}>
                   {(opt) => {
@@ -2612,7 +2626,7 @@ export const MessageInput: Component<Props> = (props) => {
             </Show>
           </div>
 
-          <div class="flex items-center gap-1">
+          <div class="flex items-center gap-1 shrink-0">
             <DictationControl available={dictationTarget()} />
             {/* Attach button */}
             <button

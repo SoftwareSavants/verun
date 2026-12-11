@@ -1,18 +1,19 @@
-import { TaskBoardPage } from './TaskBoardPage'
+import { Component, Show, Suspense, lazy, onMount, onCleanup, createSignal, createEffect } from 'solid-js'
 import { showTaskBoard, setShowTaskBoard } from '../store/ui'
-import { Component, Show, onMount, onCleanup, createSignal, createEffect } from 'solid-js'
 import { listen } from '@tauri-apps/api/event'
 import { Sidebar } from './Sidebar'
 import { openQuickTask } from '../store/quickTasks'
 import { draftProjectOptions, openNewTask } from '../store/newTask'
 import { TaskPanel } from './TaskPanel'
 import { SettingsPage, selectSettingsSection, settingsSectionForShortcut, setSettingsSaveRequested } from './SettingsPage'
-import { ArchivedPage } from './ArchivedPage'
 import { NewTaskView } from './NewTaskView'
 import { AddProjectDialog } from './AddProjectDialog'
-import { CloneRepoDialog } from './CloneRepoDialog'
-import { BtsBuilderDialog } from './BtsBuilderDialog'
-import { sidebarWidth, setSidebarWidth, showSettings, setShowSettings, showArchived, setShowArchived, newTaskProjectId, setNewTaskProjectId, requestNewTaskForProject, focusOrSelectTask, pickAndAddProject, addProjectPath, setAddProjectPath, showBtsBuilder, setShowBtsBuilder, showCloneRepo, setShowCloneRepo, setSelectedProjectId, siblingTaskInList, setupProject, setSetupProject } from '../store/ui'
+
+const TaskBoardPage = lazy(() => import('./TaskBoardPage').then(m => ({ default: m.TaskBoardPage })))
+const ArchivedPage = lazy(() => import('./ArchivedPage').then(m => ({ default: m.ArchivedPage })))
+const CloneRepoDialog = lazy(() => import('./CloneRepoDialog').then(m => ({ default: m.CloneRepoDialog })))
+const BtsBuilderDialog = lazy(() => import('./BtsBuilderDialog').then(m => ({ default: m.BtsBuilderDialog })))
+import { sidebarWidth, setSidebarWidth, showSettings, setShowSettings, showArchived, setShowArchived, newTaskProjectId, setNewTaskProjectId, requestNewTaskForProject, focusOrSelectTask, pickAndAddProject, showAddProject, setShowAddProject, addProjectPath, setAddProjectPath, showBtsBuilder, setShowBtsBuilder, showCloneRepo, setShowCloneRepo, setSelectedProjectId, siblingTaskInList, setupProject, setSetupProject } from '../store/ui'
 import * as ipc from '../lib/ipc'
 import { hydrateTerminalsForTask } from '../store/terminals'
 import { numberedTasks, navigationTasks } from '../store/sidebarOrder'
@@ -58,7 +59,8 @@ export const Layout: Component = () => {
     setDragging(true)
 
     const onMove = (e: MouseEvent) => {
-      const width = Math.max(200, Math.min(400, e.clientX))
+      const maxSidebar = Math.max(200, Math.min(400, window.innerWidth - 360))
+      const width = Math.max(200, Math.min(maxSidebar, e.clientX))
       setSidebarWidth(width)
     }
 
@@ -162,8 +164,11 @@ export const Layout: Component = () => {
 
   return (
     <div class="flex h-screen w-screen bg-surface-0 text-text-primary select-none overflow-hidden">
-      <Show when={!showSettings() && projects.length > 0}>
-        <div style={{ width: `${sidebarWidth()}px` }} class="shrink-0 h-full overflow-hidden">
+      <Show when={projects.length > 0}>
+        <div
+          style={{ width: `${sidebarWidth()}px`, display: showSettings() ? 'none' : undefined }}
+          class="shrink-0 h-full overflow-hidden"
+        >
           <Sidebar />
         </div>
 
@@ -172,23 +177,32 @@ export const Layout: Component = () => {
           class="w-px cursor-col-resize shrink-0 bg-border-subtle hover:bg-accent/20 transition-colors relative z-10"
           classList={{ '!bg-accent/40': dragging() }}
           onMouseDown={startResize}
-          style={{ "margin-left": "-3px", "margin-right": "-3px", padding: "0 3px", "background-clip": "content-box" }}
+          style={{
+            display: showSettings() ? 'none' : undefined,
+            "margin-left": "-3px",
+            "margin-right": "-3px",
+            padding: "0 3px",
+            "background-clip": "content-box",
+          }}
         />
       </Show>
 
-      <div class="flex flex-col flex-1 min-w-0 overflow-hidden">
+      <div class="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
         <Show when={showSettings()}>
           <SettingsPage />
         </Show>
         <Show when={showArchived() && !showSettings()}>
-          <ArchivedPage />
+          <Suspense><ArchivedPage /></Suspense>
         </Show>
-        <Show when={showTaskBoard() && !showSettings() && !showArchived()}><TaskBoardPage /></Show>
-        <Show when={!showSettings() && !showArchived()}>
-          <div class="flex-1 min-h-0 flex flex-col" style={{ display: showTaskBoard() ? 'none' : undefined }}>
-            <div class="flex-1 min-h-0 flex"><TaskPanel /></div>
-          </div>
+        <Show when={showTaskBoard() && !showSettings() && !showArchived()}>
+          <Suspense><TaskBoardPage /></Suspense>
         </Show>
+        <div
+          class="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden"
+          style={{ display: showSettings() || showArchived() || showTaskBoard() ? 'none' : undefined }}
+        >
+          <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden"><TaskPanel /></div>
+        </div>
       </div>
 
       <Show when={newTaskProjectId() && !showSettings() && !showArchived() && !showTaskBoard() ? newTaskProjectId() : null}>{projectId =>
@@ -203,30 +217,36 @@ export const Layout: Component = () => {
       }</Show>
 
       <AddProjectDialog
-        open={!!addProjectPath()}
-        repoPath={addProjectPath()}
-        onClose={() => setAddProjectPath(null)}
-        onAdded={(id) => { setSelectedProjectId(id); requestNewTaskForProject(id) }}
-      />
-      <AddProjectDialog
-        open={!!setupProject()}
-        repoPath={setupProject()?.repoPath ?? null}
+        open={showAddProject() || !!addProjectPath() || !!setupProject()}
+        repoPath={setupProject()?.repoPath ?? addProjectPath()}
         existingProject={setupProject()}
-        onClose={() => setSetupProject(null)}
+        onClose={() => {
+          setShowAddProject(false)
+          setAddProjectPath(null)
+          setSetupProject(null)
+        }}
         onAdded={(id) => { setSelectedProjectId(id); requestNewTaskForProject(id) }}
       />
-      <BtsBuilderDialog
-        open={showBtsBuilder()}
-        onClose={() => setShowBtsBuilder(false)}
-        onScaffoldComplete={(path) => {
-          setShowBtsBuilder(false)
-          setAddProjectPath(path)
-        }}
-      />
-      <CloneRepoDialog
-        open={showCloneRepo()}
-        onClose={() => setShowCloneRepo(false)}
-      />
+      <Show when={showBtsBuilder()}>
+        <Suspense>
+          <BtsBuilderDialog
+            open={showBtsBuilder()}
+            onClose={() => setShowBtsBuilder(false)}
+            onScaffoldComplete={(path) => {
+              setShowBtsBuilder(false)
+              setAddProjectPath(path)
+            }}
+          />
+        </Suspense>
+      </Show>
+      <Show when={showCloneRepo()}>
+        <Suspense>
+          <CloneRepoDialog
+            open={showCloneRepo()}
+            onClose={() => setShowCloneRepo(false)}
+          />
+        </Suspense>
+      </Show>
       <GlobalCommandPalette />
       <TaskModelPickerHost />
     </div>

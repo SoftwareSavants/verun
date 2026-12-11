@@ -105,7 +105,7 @@ pub async fn scaffold_better_t_stack(
     verun_config: serde_json::Value,
     scaffold_id: String,
 ) -> Result<String, String> {
-    let parent = PathBuf::from(&parent_dir);
+    let parent = expand_tilde(&parent_dir)?;
     if !parent.is_dir() {
         return Err(format!("Parent directory does not exist: {parent_dir}"));
     }

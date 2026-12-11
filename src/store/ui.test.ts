@@ -23,8 +23,9 @@ import {
   setSelectedTaskId,
   selectedProjectId,
   setSelectedProjectId,
-  addProjectPath,
   setAddProjectPath,
+  showAddProject,
+  setShowAddProject,
   pickAndAddProject,
   setSelectedSessionIdForTask,
   siblingTaskInList,
@@ -254,19 +255,13 @@ describe('pickAndAddProject', () => {
   beforeEach(() => {
     openDialogMock.mockReset()
     setAddProjectPath(null)
+    setShowAddProject(false)
   })
 
-  test('sets addProjectPath with the picked directory so AddProjectDialog opens', async () => {
-    openDialogMock.mockResolvedValueOnce('/tmp/my-repo')
-    await pickAndAddProject()
-    expect(openDialogMock).toHaveBeenCalledWith({ directory: true, multiple: false })
-    expect(addProjectPath()).toBe('/tmp/my-repo')
-  })
-
-  test('does nothing when the user cancels the native picker', async () => {
-    openDialogMock.mockResolvedValueOnce(null)
-    await pickAndAddProject()
-    expect(addProjectPath()).toBeNull()
+  test('opens AddProjectDialog directly without blocking on the native Finder dialog', () => {
+    pickAndAddProject()
+    expect(openDialogMock).not.toHaveBeenCalled()
+    expect(showAddProject()).toBe(true)
   })
 })
 

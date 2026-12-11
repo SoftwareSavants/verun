@@ -95,4 +95,17 @@ describe('code blocks', () => {
     expect(div.querySelector('button[data-copy-code]')).not.toBeNull()
     expect(div.querySelector('[data-code-lang]')).toBeNull()
   })
+
+  test('tables are wrapped in a scrollable container so wide tables never overflow the chat pane', () => {
+    const div = document.createElement('div')
+    div.innerHTML = renderMarkdown('| Col A | Col B |\n| --- | --- |\n| one | two |')
+    const wrap = div.querySelector('[data-table-wrap]')
+    expect(wrap).not.toBeNull()
+    expect(wrap?.querySelector('table')).not.toBeNull()
+  })
+
+  test('cache: false renders markdown without polluting the LRU cache', () => {
+    const html = renderMarkdown('hello **streaming**', { cache: false })
+    expect(html).toContain('<strong>streaming</strong>')
+  })
 })

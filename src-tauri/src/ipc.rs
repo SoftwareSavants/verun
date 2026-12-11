@@ -3282,52 +3282,62 @@ where
     agents
 }
 
-/// Blocking detection of all agents — run via spawn_blocking at startup.
+/// Blocking detection of all agents — probes every harness in parallel via scoped threads.
 pub fn detect_all_agents() -> Vec<AgentInfo> {
-    crate::agent::AgentKind::all()
-        .iter()
-        .map(|&kind| {
-            let agent = kind.implementation();
-            let cli_version = check_agent_impl(&*agent).ok();
-            let installed = cli_version.is_some();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = crate::agent::AgentKind::all()
+            .iter()
+            .map(|&kind| {
+                scope.spawn(move || {
+                    let agent = kind.implementation();
+                    let cli_version = check_agent_impl(&*agent).ok();
+                    let installed = cli_version.is_some();
 
-            let models = if installed {
-                agent
-                    .model_list_args()
-                    .and_then(|args| {
-                        std::process::Command::new(agent.cli_binary())
-                            .args(&args)
-                            .output()
-                            .ok()
-                    })
-                    .map(|out| agent.parse_model_list(&String::from_utf8_lossy(&out.stdout)))
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| agent.available_models())
-            } else {
-                agent.available_models()
-            };
+                    let models = if installed {
+                        agent
+                            .model_list_args()
+                            .and_then(|args| {
+                                std::process::Command::new(agent.cli_binary())
+                                    .args(&args)
+                                    .output()
+                                    .ok()
+                            })
+                            .map(|out| {
+                                agent.parse_model_list(&String::from_utf8_lossy(&out.stdout))
+                            })
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| agent.available_models())
+                    } else {
+                        agent.available_models()
+                    };
 
-            AgentInfo {
-                id: kind.as_str().to_string(),
-                name: agent.display_name().to_string(),
-                install_hint: agent.install_hint().to_string(),
-                update_hint: agent.update_hint().to_string(),
-                docs_url: agent.docs_url().to_string(),
-                models,
-                installed,
-                cli_version,
-                supports_streaming: agent.supports_streaming(),
-                supports_resume: agent.supports_resume(),
-                supports_plan_mode: agent.supports_plan_mode(),
-                supports_model_selection: agent.supports_model_selection(),
-                supports_effort: agent.supports_effort(),
-                supports_skills: agent.supports_skills(),
-                supports_attachments: agent.supports_attachments(),
-                supports_fork: agent.supports_fork(),
-                account_support: account_support_info(&*agent),
-            }
-        })
-        .collect()
+                    AgentInfo {
+                        id: kind.as_str().to_string(),
+                        name: agent.display_name().to_string(),
+                        install_hint: agent.install_hint().to_string(),
+                        update_hint: agent.update_hint().to_string(),
+                        docs_url: agent.docs_url().to_string(),
+                        models,
+                        installed,
+                        cli_version,
+                        supports_streaming: agent.supports_streaming(),
+                        supports_resume: agent.supports_resume(),
+                        supports_plan_mode: agent.supports_plan_mode(),
+                        supports_model_selection: agent.supports_model_selection(),
+                        supports_effort: agent.supports_effort(),
+                        supports_skills: agent.supports_skills(),
+                        supports_attachments: agent.supports_attachments(),
+                        supports_fork: agent.supports_fork(),
+                        account_support: account_support_info(&*agent),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    })
 }
 
 #[tauri::command]
@@ -3503,7 +3513,8 @@ pub async fn check_gitignored(
 
 #[tauri::command]
 pub async fn read_text_file(path: String) -> Result<String, String> {
-    tokio::fs::read_to_string(&path)
+    let expanded = crate::bts_scaffold::expand_tilde(&path)?;
+    tokio::fs::read_to_string(&expanded)
         .await
         .map_err(|e| format!("Failed to read {path}: {e}"))
 }
@@ -3629,10 +3640,12 @@ pub async fn list_directory(
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             });
 
-            let paths: Vec<String> = entries.iter().map(|e| e.relative_path.clone()).collect();
-            if let Ok(ignored) = git_check_ignore_matching(&t.worktree_path, &paths) {
-                for e in &mut entries {
-                    e.is_gitignored = ignored.contains(&e.relative_path);
+            if t.is_git {
+                let paths: Vec<String> = entries.iter().map(|e| e.relative_path.clone()).collect();
+                if let Ok(ignored) = git_check_ignore_matching(&t.worktree_path, &paths) {
+                    for e in &mut entries {
+                        e.is_gitignored = ignored.contains(&e.relative_path);
+                    }
                 }
             }
 
@@ -3655,23 +3668,36 @@ pub async fn read_worktree_file(
 
     let full_path = std::path::Path::new(&t.worktree_path).join(&relative_path);
 
-    // Safety: ensure the resolved path is within the worktree
-    let canonical_base = std::fs::canonicalize(&t.worktree_path)
+    // Safety: ensure the resolved path is within the worktree (async to avoid blocking tokio workers).
+    let canonical_base = tokio::fs::canonicalize(&t.worktree_path)
+        .await
         .map_err(|e| format!("Cannot resolve worktree: {e}"))?;
-    if let Ok(canonical_file) = std::fs::canonicalize(&full_path) {
+    if let Ok(canonical_file) = tokio::fs::canonicalize(&full_path).await {
         if !canonical_file.starts_with(&canonical_base) {
             return Err("Path escapes worktree boundary".into());
         }
     }
 
     let limit = max_bytes.unwrap_or(50_000) as usize;
-    let bytes = tokio::fs::read(&full_path)
+    let file = tokio::fs::File::open(&full_path)
         .await
         .map_err(|e| format!("Failed to read {relative_path}: {e}"))?;
+    let mut bytes = Vec::with_capacity(limit.min(65_536) + 1);
+    tokio::io::AsyncReadExt::read_to_end(
+        &mut tokio::io::AsyncReadExt::take(file, (limit + 1) as u64),
+        &mut bytes,
+    )
+    .await
+    .map_err(|e| format!("Failed to read {relative_path}: {e}"))?;
 
     let truncated = bytes.len() > limit;
     let slice = if truncated {
-        &bytes[..limit]
+        // Walk back up to 3 bytes if slicing landed mid UTF-8 codepoint.
+        let mut end = limit;
+        while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+            end -= 1;
+        }
+        &bytes[..end]
     } else {
         &bytes[..]
     };
@@ -3748,7 +3774,14 @@ pub async fn watch_worktree(
         .await?
         .ok_or_else(|| format!("Task {task_id} not found"))?;
 
-    crate::watcher::start_watching(&watchers, app, task_id, t.worktree_path)
+    let watchers_arc = watchers.inner().clone();
+    let worktree_path = t.worktree_path;
+    flatten_join(
+        tokio::task::spawn_blocking(move || {
+            crate::watcher::start_watching(&watchers_arc, app, task_id, worktree_path)
+        })
+        .await,
+    )
 }
 
 #[tauri::command]

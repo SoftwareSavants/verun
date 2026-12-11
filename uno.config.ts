@@ -254,6 +254,7 @@ export default defineConfig({
         .no-drag { -webkit-app-region: no-drag; }
 
         /* Markdown prose styling */
+        .prose-verun { overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
         .prose-verun p { margin: 0.4em 0; }
         .prose-verun p:first-child { margin-top: 0; }
         .prose-verun p:last-child { margin-bottom: 0; }
@@ -275,6 +276,7 @@ export default defineConfig({
           border: 1px solid var(--border-default);
           border-radius: 4px;
           padding: 0.15em 0.35em;
+          overflow-wrap: anywhere;
         }
         .prose-verun pre {
           background: var(--surface-1);
@@ -317,11 +319,18 @@ export default defineConfig({
           padding: 0;
           font-size: var(--font-code-size);
           line-height: 1.6;
+          overflow-wrap: normal;
         }
         .prose-verun ul, .prose-verun ol { padding-left: 1.5em; margin: 0.4em 0; }
-        .prose-verun li { margin: 0.15em 0; }
+        .prose-verun li { margin: 0.15em 0; overflow-wrap: anywhere; }
         .prose-verun ul { list-style-type: disc; }
         .prose-verun ol { list-style-type: decimal; }
+        .prose-verun [data-table-wrap] {
+          overflow-x: auto;
+          max-width: 100%;
+          margin: 0.5em 0;
+        }
+        .prose-verun [data-table-wrap] table { margin: 0; }
         .prose-verun table {
           width: 100%;
           border-collapse: collapse;

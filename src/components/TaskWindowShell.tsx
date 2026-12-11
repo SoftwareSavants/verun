@@ -138,7 +138,7 @@ export const TaskWindowShell: Component = () => {
 
   return (
     <>
-      <div class="flex flex-col h-screen w-screen bg-surface-0 text-text-primary select-none overflow-hidden">
+      <div class="flex flex-col h-screen w-screen min-w-0 min-h-0 bg-surface-0 text-text-primary select-none overflow-hidden">
         <Show when={showNewTask() && ctx.projectId} fallback={<TaskPanel />}>
           <NewTaskView projectId={ctx.projectId!} onClose={handleNewTaskClose} />
         </Show>

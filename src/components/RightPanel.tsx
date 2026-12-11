@@ -8,7 +8,7 @@ import { ProblemsPanel } from './ProblemsPanel'
 import { ActionsPanel } from './ActionsPanel'
 import { rightPanelTab, setRightPanelTab, type RightPanelTab } from '../store/ui'
 import { problemCountForTask, isProblemsLoading } from '../store/problems'
-import { problemsHeight, setProblemsHeightAndPersist } from '../store/ui'
+import { problemsHeight, setProblemsHeight, setProblemsHeightAndPersist } from '../store/ui'
 import { taskById } from '../store/tasks'
 import { taskGit } from '../store/git'
 
@@ -30,7 +30,7 @@ const BASE_TABS: TabDef[] = [
 
 export const RightPanel: Component<Props> = (props) => {
   const [problemsOpen, setProblemsOpen] = createSignal(
-    localStorage.getItem('verun:problemsOpen') !== 'false'
+    localStorage.getItem('verun:problemsOpen') === 'true'
   )
   const toggleProblems = () => {
     const next = !problemsOpen()
@@ -73,7 +73,7 @@ export const RightPanel: Component<Props> = (props) => {
       </div>
 
       {/* Content */}
-      <div class="flex-1 overflow-hidden">
+      <div class="flex-1 min-h-0 overflow-hidden">
         <Show when={activeTab() === 'changes'}>
           <CodeChanges taskId={props.taskId} />
         </Show>
@@ -97,11 +97,12 @@ export const RightPanel: Component<Props> = (props) => {
           const startH = problemsHeight()
           const onMove = (ev: MouseEvent) => {
             const delta = startY - ev.clientY
-            setProblemsHeightAndPersist(Math.max(60, Math.min(400, startH + delta)))
+            setProblemsHeight(Math.max(60, Math.min(400, startH + delta)))
           }
           const onUp = () => {
             document.removeEventListener('mousemove', onMove)
             document.removeEventListener('mouseup', onUp)
+            setProblemsHeightAndPersist(problemsHeight())
           }
           document.addEventListener('mousemove', onMove)
           document.addEventListener('mouseup', onUp)

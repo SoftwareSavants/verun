@@ -45,6 +45,7 @@ vi.mock('../lib/ipc', () => ({
 }))
 
 import { clearTaskGitState, initGitListeners, initWindowFocusRefresh, refreshTaskGit, taskGit } from './git'
+import { setTasks } from './tasks'
 import * as ipc from '../lib/ipc'
 
 describe('refreshTaskGit', () => {
@@ -250,5 +251,41 @@ describe('refreshTaskGit', () => {
 
     expect(ipc.getGithubOverview).toHaveBeenCalledTimes(1)
     expect(ipc.getGithubOverview).toHaveBeenCalledWith('t-vis-b', 'network-only')
+  })
+
+  test('skips archived tasks so startup does not spawn git processes for old archived work', async () => {
+    setTasks([{
+      id: 't-archived',
+      projectId: 'p1',
+      name: 'old',
+      worktreePath: '/tmp/old',
+      branch: 'old',
+      mergeBaseSha: null,
+      portOffset: 0,
+      createdAt: 1,
+      archived: true,
+      archivedAt: 2,
+      lastCommitMessage: null,
+      parentTaskId: null,
+      agentType: 'claude',
+      isGit: true,
+    }])
+    await refreshTaskGit('t-archived', { force: true })
+    expect(ipc.getGitStatus).not.toHaveBeenCalled()
+    expect(ipc.getBranchStatus).not.toHaveBeenCalled()
+    setTasks([])
+  })
+
+  test('caches checkGithub across subsequent local refreshes instead of spawning git remote every edit', async () => {
+    clearTaskGitState('t-gh-cache')
+    vi.mocked(ipc.checkGithub).mockResolvedValue({ owner: 'acme', repo: 'app' } as never)
+
+    await refreshTaskGit('t-gh-cache', { force: true })
+    expect(ipc.checkGithub).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1500)
+    await refreshTaskGit('t-gh-cache', { force: true })
+    expect(ipc.getGitStatus).toHaveBeenCalledTimes(2)
+    expect(ipc.checkGithub).toHaveBeenCalledTimes(1)
   })
 })

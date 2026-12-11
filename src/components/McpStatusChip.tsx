@@ -18,6 +18,8 @@ export const McpStatusChip: Component<{ sessionId: string }> = (props) => {
   const [error, setError] = createSignal<string | null>(null)
   // Folded behind the failures; the whole point when nothing failed.
   const [expandSignIn, setShowSignIn] = createSignal(false)
+  const [popoverPos, setPopoverPos] = createSignal<{ x: number; y: number } | undefined>()
+  let triggerRef: HTMLButtonElement | undefined
   const showSignIn = () => expandSignIn() || groups().failed.length === 0
   const groups = () => mcpProblemGroups(mcpServers[props.sessionId], hiddenMcpServers())
   const anything = () => { const g = groups(); return g.failed.length + g.signIn.length + g.hidden > 0 }
@@ -93,6 +95,7 @@ export const McpStatusChip: Component<{ sessionId: string }> = (props) => {
     <Show when={anything()}>
       <div class="relative">
         <button
+          ref={triggerRef}
           class={clsx(
             'flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] transition-colors hover:bg-surface-2',
             groups().failed.length ? 'text-text-secondary hover:text-text-primary' : 'text-text-dim hover:text-text-secondary',
@@ -101,7 +104,13 @@ export const McpStatusChip: Component<{ sessionId: string }> = (props) => {
           aria-haspopup="dialog"
           aria-expanded={open()}
           title="MCP servers"
-          onClick={() => setOpen(o => !o)}
+          onClick={() => {
+            if (!open() && triggerRef) {
+              const r = triggerRef.getBoundingClientRect()
+              setPopoverPos({ x: r.left, y: r.top - 6 })
+            }
+            setOpen(o => !o)
+          }}
         >
           <span class="relative flex">
             <Plug size={13} />
@@ -111,7 +120,7 @@ export const McpStatusChip: Component<{ sessionId: string }> = (props) => {
           </span>
           <Show when={label()}><span>{label()}</span></Show>
         </button>
-        <Popover open={open()} onClose={() => setOpen(false)} class="w-80 absolute bottom-full left-0 mb-1.5 max-h-[60vh] overflow-y-auto pb-1">
+        <Popover open={open()} onClose={() => setOpen(false)} pos={popoverPos()} placement="above" class="w-80 max-w-[calc(100vw-2rem)] max-h-[60vh] overflow-y-auto pb-1">
           <Show when={groups().failed.length}>
             {heading('Failed')}
             <For each={groups().failed}>{row}</For>

@@ -6,7 +6,7 @@ import { createSignal } from 'solid-js'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { loadProjects, initProjectListeners } from '../store/projects'
-import { loadAgents, initAgentListeners } from '../store/agents'
+import { agents, loadAgents, initAgentListeners } from '../store/agents'
 import { loadAccounts, initAccountListeners } from '../store/accounts'
 import { initSessionListeners, initSessionWindowFocusRefresh, syncSessionStatuses } from '../store/sessions'
 import { initTerminalListeners } from '../store/terminals'
@@ -155,11 +155,11 @@ export function dismissSplash() {
   }
 }
 
-/** Check that at least one agent CLI is installed */
+/** Check that at least one agent CLI is installed (reuses agents loaded by loadInitialData). */
 export async function checkCli() {
   try {
-    const agents = await ipc.listAvailableAgents()
-    if (agents.length > 0 && !agents.some(a => a.installed)) {
+    const list = agents.length > 0 ? agents : await ipc.listAvailableAgents()
+    if (list.length > 0 && !list.some(a => a.installed)) {
       addToast('No coding agent CLIs found. Install at least one (e.g. npm i -g @anthropic-ai/claude-code)', 'error')
     }
   } catch {

@@ -12,11 +12,20 @@ fn git(repo_path: &str) -> Command {
     cmd
 }
 
+/// Create a read-only git Command isolated from ambient git env vars and without taking optional locks.
+fn git_ro(repo_path: &str) -> Command {
+    let mut cmd = git(repo_path);
+    cmd.arg("--no-optional-locks");
+    cmd
+}
+
 /// Resolve the root of a git repository from any path inside it.
 pub fn get_repo_root(path: &str) -> Result<String, String> {
     validate_git_installed()?;
+    let expanded = crate::bts_scaffold::expand_tilde(path)?;
+    let expanded_str = expanded.to_string_lossy();
 
-    let output = git(path)
+    let output = git_ro(&expanded_str)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .map_err(|e| format!("Failed to find repo root: {e}"))?;
@@ -337,10 +346,9 @@ pub fn get_branch_status(
     let (behind, ahead) = rev_list_left_right(worktree_path, &base_ref, &current);
 
     let tracking = format!("origin/{current}");
-    let (unpushed, tracking_sha) = if ref_exists(worktree_path, &tracking) {
+    let (unpushed, tracking_sha) = if let Some(sha) = resolve_ref(worktree_path, &tracking) {
         let (_, u) = rev_list_left_right(worktree_path, &tracking, &current);
-        let sha = resolve_ref(worktree_path, &tracking);
-        (u, sha)
+        (u, Some(sha))
     } else if let Some(sha) = last_pushed_sha {
         let (_, u) = rev_list_left_right(worktree_path, sha, &current);
         (u, None)
@@ -357,8 +365,8 @@ pub fn get_branch_status(
 }
 
 fn resolve_ref(worktree_path: &str, refname: &str) -> Option<String> {
-    git(worktree_path)
-        .args(["rev-parse", refname])
+    git_ro(worktree_path)
+        .args(["rev-parse", "--verify", "--quiet", refname])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -366,7 +374,7 @@ fn resolve_ref(worktree_path: &str, refname: &str) -> Option<String> {
 }
 
 pub fn get_head_sha(worktree_path: &str) -> Result<String, String> {
-    let output = git(worktree_path)
+    let output = git_ro(worktree_path)
         .args(["rev-parse", "HEAD"])
         .output()
         .map_err(|e| format!("Failed to get HEAD: {e}"))?;
@@ -377,7 +385,7 @@ pub fn get_head_sha(worktree_path: &str) -> Result<String, String> {
 }
 
 fn get_current_branch(worktree_path: &str) -> Result<String, String> {
-    let output = git(worktree_path)
+    let output = git_ro(worktree_path)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .map_err(|e| format!("Failed to get current branch: {e}"))?;
@@ -390,7 +398,7 @@ fn get_current_branch(worktree_path: &str) -> Result<String, String> {
 }
 
 fn ref_exists(worktree_path: &str, refname: &str) -> bool {
-    git(worktree_path)
+    git_ro(worktree_path)
         .args(["rev-parse", "--verify", "--quiet", refname])
         .output()
         .map(|o| o.status.success())
@@ -399,7 +407,7 @@ fn ref_exists(worktree_path: &str, refname: &str) -> bool {
 
 /// Returns (left_count, right_count) from `git rev-list --left-right --count left...right`
 fn rev_list_left_right(worktree_path: &str, left: &str, right: &str) -> (u32, u32) {
-    let output = git(worktree_path)
+    let output = git_ro(worktree_path)
         .args([
             "rev-list",
             "--left-right",
@@ -886,5 +894,18 @@ mod tests {
         assert!(sets("CLAUDE_CONFIG_DIR", "/acc/client"));
         // The dir is set, so only the inherited key is left to remove.
         assert_eq!(env.remove, vec!["ANTHROPIC_API_KEY".to_string()]);
+    }
+
+    #[test]
+    fn get_repo_root_expands_leading_tilde() {
+        let home = std::env::var("HOME").expect("HOME set");
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Ok(rel) = manifest_dir.strip_prefix(&home) else {
+            return;
+        };
+        let tilde_path = format!("~/{}", rel.display());
+        let resolved = get_repo_root(&tilde_path).expect("tilde path should resolve");
+        let expected = get_repo_root(manifest_dir.to_str().unwrap()).unwrap();
+        assert_eq!(resolved, expected);
     }
 }

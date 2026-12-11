@@ -1,3 +1,4 @@
+import { createMemo, createRoot } from 'solid-js'
 import { createStore, produce } from 'solid-js/store'
 import { listen } from '@tauri-apps/api/event'
 import type { Project } from '../types'
@@ -59,8 +60,13 @@ export function updateStoreHooks(id: string, setupHook: string, destroyHook: str
   }))
 }
 
-export const projectById = (id: string) =>
-  projects.find(p => p.id === id)
+const projectIndex = createRoot(() => createMemo(() => {
+  const map = new Map<string, Project>()
+  for (const p of projects) if (!map.has(p.id)) map.set(p.id, p)
+  return map
+}))
+
+export const projectById = (id: string) => projectIndex().get(id)
 
 export function updateProjectDefaultAgentInStore(id: string, defaultAgentType: import('../types').AgentType) {
   setProjects(p => p.id === id, 'defaultAgentType', defaultAgentType)

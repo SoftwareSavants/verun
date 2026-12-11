@@ -31,7 +31,7 @@ const AgentStripRows: Component<{ items: readonly OutputItem[] }> = (props) => {
       role="status"
       aria-label="Running in background"
       title="Running in background. Claude picks up their results when they finish; you can keep chatting."
-      class="mx-4 mb-2 rounded-md bg-surface-1 ring-1 ring-outline/8 text-xs overflow-hidden"
+      class="shrink-0 min-w-0 mx-4 mb-2 rounded-md bg-surface-1 ring-1 ring-outline/8 text-xs overflow-hidden"
     >
       <Show
         when={ids().length > 0}

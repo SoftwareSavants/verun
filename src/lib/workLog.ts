@@ -67,14 +67,22 @@ const STEP = new Set(['tool', 'thinking'])
 const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 const SHOWN: Directive = { hidden: false }
 
+const PARSE_CACHE_MAX = 1000
+const parseCache = new Map<string, Record<string, unknown> | undefined>()
+
 function parse(input: string | undefined): Record<string, unknown> | undefined {
   if (!input) return undefined
+  if (parseCache.has(input)) return parseCache.get(input)
+  let parsed: Record<string, unknown> | undefined
   try {
     const v = JSON.parse(input)
-    return v && typeof v === 'object' ? v : undefined
+    parsed = v && typeof v === 'object' ? v : undefined
   } catch {
-    return undefined
+    parsed = undefined
   }
+  if (parseCache.size >= PARSE_CACHE_MAX) parseCache.clear()
+  parseCache.set(input, parsed)
+  return parsed
 }
 
 /** What a step acted on, so a later attempt at the same thing can be told apart from new work. */
@@ -101,12 +109,18 @@ function stepName(b: FoldBlock): string {
 /** Failed tool calls in `work` that a later call of the same tool on the same thing got past. */
 function retriedFailures(blocks: readonly FoldBlock[], work: readonly number[]): Set<number> {
   const out = new Set<number>()
-  work.forEach((i, n) => {
+  const succeededLater = new Set<string>()
+  for (let n = work.length - 1; n >= 0; n--) {
+    const i = work[n]
     const b = blocks[i]
-    if (b.type !== 'tool' || !b.result?.isError) return
-    const key = subject(b)
-    if (work.slice(n + 1).some(j => blocks[j].type === 'tool' && blocks[j].tool === b.tool && blocks[j].result?.isError === false && subject(blocks[j]) === key)) out.add(i)
-  })
+    if (b.type !== 'tool' || !b.result) continue
+    const key = `${b.tool ?? ''}\0${subject(b)}`
+    if (b.result.isError) {
+      if (succeededLater.has(key)) out.add(i)
+    } else {
+      succeededLater.add(key)
+    }
+  }
   return out
 }
 

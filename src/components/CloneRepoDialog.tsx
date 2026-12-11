@@ -98,6 +98,7 @@ import { Dialog } from "./Dialog";
 import {
   addToast,
   dismissToast,
+  requestNewTaskForProject,
   setSelectedProjectId,
   setSetupProject,
 } from "../store/ui";
@@ -451,11 +452,17 @@ export const CloneRepoDialog: Component<Props> = (props) => {
         const project = await ipc.cloneGithubRepoAndAdd(args);
         setProjects(produce((p) => p.push(project)));
         setSelectedProjectId(project.id);
-        addToast(`Cloned ${project.name}`, "success", { id: toastId });
-        // Mirror the "added a project from disk" flow — open the setup
-        // dialog so the user can configure hooks / auto-detect before
-        // running their first task.
-        setSetupProject(project);
+        const hasScripts = !!(project.setupHook || project.destroyHook || project.startCommand);
+        addToast(
+          hasScripts ? `Cloned ${project.name} (configured from .verun.json)` : `Cloned ${project.name}`,
+          "success",
+          { id: toastId },
+        );
+        if (hasScripts) {
+          requestNewTaskForProject(project.id);
+        } else {
+          setSetupProject(project);
+        }
       } catch (e) {
         addToast(`Clone failed: ${e}`, "error", { id: toastId });
       }

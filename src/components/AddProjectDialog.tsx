@@ -1,17 +1,46 @@
-import { Component, createSignal, createEffect, on, Show } from 'solid-js'
+import { Component, createSignal, createEffect, on, onCleanup, Show } from 'solid-js'
 import { Dialog } from './Dialog'
 import { CodeTextarea } from './CodeTextarea'
+import { PathAutocomplete } from './PathAutocomplete'
+import { Select } from './Select'
 import { Toggle } from './Toggle'
-import { Loader2, Sparkles } from 'lucide-solid'
+import { ChevronDown, ChevronRight, Loader2, Sparkles } from 'lucide-solid'
 import { addProject, updateHooks } from '../store/projects'
 import { createTask } from '../store/tasks'
 import { sendMessage, setSessions, setOutputItems } from '../store/sessions'
 import { addToast, setSelectedProjectId, setSelectedTaskId, setSelectedSessionIdForTask, setShowSettings } from '../store/ui'
+import { groupState, moveProject } from '../store/projectGroups'
 import { AUTODETECT_PROMPT } from '../lib/autodetect-prompt'
 import { toastError } from '../lib/accountErrors'
 import { produce } from 'solid-js/store'
 import * as ipc from '../lib/ipc'
 import type { Project } from '../types'
+
+const LAST_DIR_KEY = 'verun:lastProjectDir'
+
+function loadInitialFolder(): string {
+  try {
+    const saved = localStorage.getItem(LAST_DIR_KEY)
+    if (saved) return saved.endsWith('/') ? saved : `${saved}/`
+  } catch { /* ignore */ }
+  return '~/'
+}
+
+function saveParentDir(repoPath: string) {
+  try {
+    const clean = repoPath.replace(/\/+$/, '')
+    const idx = clean.lastIndexOf('/')
+    if (idx > 0) {
+      localStorage.setItem(LAST_DIR_KEY, `${clean.slice(0, idx)}/`)
+    }
+  } catch { /* ignore */ }
+}
+
+function normalizeRepoPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '/' || trimmed === '~' || trimmed === '~/') return trimmed
+  return trimmed.replace(/\/+$/, '')
+}
 
 interface Props {
   open: boolean
@@ -22,36 +51,83 @@ interface Props {
 }
 
 export const AddProjectDialog: Component<Props> = (props) => {
+  const [folderPath, setFolderPath] = createSignal('')
   const [setupHook, setSetupHook] = createSignal('')
   const [destroyHook, setDestroyHook] = createSignal('')
   const [startCommand, setStartCommand] = createSignal('')
   const [autoStart, setAutoStart] = createSignal(false)
+  const [selectedGroup, setSelectedGroup] = createSignal('ungrouped')
+  const [showDestroy, setShowDestroy] = createSignal(false)
   const [adding, setAdding] = createSignal(false)
   const [autoDetecting, setAutoDetecting] = createSignal(false)
   const [hasConfig, setHasConfig] = createSignal(false)
 
-  const effectivePath = () => props.existingProject?.repoPath ?? props.repoPath
+  // Seed inputs whenever the dialog opens or its target path/project changes.
+  createEffect(on(() => [props.open, props.repoPath, props.existingProject] as const, ([open, repoPath, existing]) => {
+    if (!open) return
+    if (existing) {
+      setFolderPath(existing.repoPath)
+      setSetupHook(existing.setupHook || '')
+      setDestroyHook(existing.destroyHook || '')
+      setStartCommand(existing.startCommand || '')
+      setAutoStart(!!existing.autoStart)
+      setShowDestroy(!!existing.destroyHook)
+      setHasConfig(!!(existing.setupHook || existing.destroyHook || existing.startCommand))
+    } else {
+      setFolderPath(repoPath ?? loadInitialFolder())
+      setSetupHook('')
+      setDestroyHook('')
+      setStartCommand('')
+      setAutoStart(false)
+      setSelectedGroup('ungrouped')
+      setShowDestroy(false)
+      setHasConfig(false)
+    }
+  }))
 
-  // Pre-populate hooks from .verun.json if it exists
+  const effectivePath = () => {
+    if (props.existingProject) return props.existingProject.repoPath
+    const p = normalizeRepoPath(folderPath())
+    if (!p || p === '~' || p === '~/') return null
+    return p
+  }
+
+  // Pre-populate scripts from .verun.json when pointing at a folder (debounced while typing).
   createEffect(on(effectivePath, (path) => {
-    if (!path) return
-    setHasConfig(false)
-    ipc.readTextFile(`${path}/.verun.json`).then((content) => {
-      try {
-        const config = JSON.parse(content)
-        if (config.hooks?.setup) setSetupHook(config.hooks.setup)
-        if (config.hooks?.destroy) setDestroyHook(config.hooks.destroy)
-        if (config.startCommand) setStartCommand(config.startCommand)
-        if (config.hooks?.setup || config.hooks?.destroy || config.startCommand) {
-          setHasConfig(true)
+    if (!props.open || !path) {
+      setHasConfig(false)
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      ipc.readTextFile(`${path}/.verun.json`).then((content) => {
+        if (cancelled) return
+        try {
+          const config = JSON.parse(content)
+          const hasAny = !!(config.hooks?.setup || config.hooks?.destroy || config.startCommand)
+          if (config.hooks?.setup) setSetupHook(config.hooks.setup)
+          if (config.hooks?.destroy) {
+            setDestroyHook(config.hooks.destroy)
+            setShowDestroy(true)
+          }
+          if (config.startCommand) setStartCommand(config.startCommand)
+          setHasConfig(hasAny)
+        } catch {
+          setHasConfig(false)
         }
-      } catch { /* ignore invalid JSON */ }
-    }).catch(() => { /* no config file, leave fields empty */ })
+      }).catch(() => {
+        if (!cancelled && !props.existingProject) setHasConfig(false)
+      })
+    }, props.existingProject ? 0 : 120)
+    onCleanup(() => {
+      cancelled = true
+      clearTimeout(timer)
+    })
   }))
 
   const projectName = () => {
     if (props.existingProject) return props.existingProject.name
-    const p = props.repoPath
+    const p = effectivePath()
     if (!p) return ''
     const parts = p.split('/')
     return parts[parts.length - 1] || ''
@@ -62,36 +138,33 @@ export const AddProjectDialog: Component<Props> = (props) => {
     if (!path) return
     setAutoDetecting(true)
     try {
-      // Reuse the just-cloned project when one was passed in, otherwise
-      // register a brand-new one from the picked path.
       const project = props.existingProject ?? await addProject(path)
+      if (!props.existingProject) {
+        saveParentDir(project.repoPath)
+        if (selectedGroup() !== 'ungrouped') {
+          try { moveProject(project.id, selectedGroup()) } catch { /* ignore */ }
+        }
+      }
       setSelectedProjectId(project.id)
 
-      // Create a task for auto-detection
       const { task, session } = await createTask(project.id)
       setSessions(produce((s: any[]) => s.push(session)))
       setOutputItems(session.id, [])
 
-      // Navigate to the task and close dialog immediately
       setSelectedTaskId(task.id)
       setSelectedSessionIdForTask(task.id, session.id)
       setShowSettings(false)
       handleClose()
 
-      // Send the auto-detect prompt (runs in background after dialog closes)
       const prompt = AUTODETECT_PROMPT
-        .replace('{REPO_PATH}', path)
+        .replace('{REPO_PATH}', project.repoPath)
         .replace('{PROJECT_NAME}', project.name)
-      // false: the task's account stopped the send and sendMessage has shown
-      // why, so there is no analysis to wait for.
       if (await sendMessage(session.id, prompt)) {
         addToast('Hooks will be saved automatically when analysis completes', 'success')
       }
     } catch (e) {
       toastError(e)
     } finally {
-      // The dialog stays mounted and is shown again for the next project, so
-      // Detect is usable again once the send is over, whichever way it went.
       setAutoDetecting(false)
     }
   }
@@ -102,9 +175,15 @@ export const AddProjectDialog: Component<Props> = (props) => {
     setAdding(true)
     try {
       const project = props.existingProject ?? await addProject(path)
+      if (!props.existingProject) {
+        saveParentDir(project.repoPath)
+        if (selectedGroup() !== 'ungrouped') {
+          try { moveProject(project.id, selectedGroup()) } catch { /* ignore */ }
+        }
+      }
       await updateHooks(project.id, setupHook(), destroyHook(), startCommand(), autoStart())
       addToast(
-        props.existingProject ? `Saved hooks for ${project.name}` : `Added ${project.name}`,
+        props.existingProject ? `Saved scripts for ${project.name}` : `Added ${project.name}`,
         'success',
       )
       props.onAdded(project.id)
@@ -117,71 +196,96 @@ export const AddProjectDialog: Component<Props> = (props) => {
   }
 
   const handleClose = () => {
+    setFolderPath('')
     setSetupHook('')
     setDestroyHook('')
     setStartCommand('')
     setAutoStart(false)
+    setSelectedGroup('ungrouped')
+    setShowDestroy(false)
     setHasConfig(false)
     props.onClose()
   }
 
   return (
-    <Dialog open={props.open} onClose={handleClose} width="28rem">
-      <h2 class="text-base font-semibold text-text-primary mb-1">
-        {props.existingProject ? 'Set up project' : 'Add Project'}
-      </h2>
-      <p class="text-xs text-text-dim mb-4 truncate" title={effectivePath() ?? ''}>{projectName()}</p>
+    <Dialog open={props.open} onClose={handleClose} width="30rem">
+      <div class="mb-4">
+        <h2 class="text-base font-semibold text-text-primary">
+          {props.existingProject ? `Set up ${props.existingProject.name}` : 'Add Project'}
+        </h2>
+        <Show
+          when={props.existingProject}
+          fallback={
+            <p class="text-[11px] text-text-dim mt-0.5">
+              Pick a git folder and optionally configure startup scripts in one step.
+            </p>
+          }
+        >
+          <p class="text-xs text-text-dim mt-0.5 truncate font-mono" title={effectivePath() ?? ''}>
+            {effectivePath()}
+          </p>
+        </Show>
+      </div>
 
-      {/* Auto-detect option - hidden when .verun.json already provides config */}
-      <Show when={!hasConfig()}>
-        <div class="mb-5 p-3 rounded-lg bg-surface-2 border border-border">
-          <div class="flex items-center justify-between">
-            <div>
-              <div class="text-xs font-medium text-text-secondary">Auto-detect with Claude</div>
-              <div class="text-[11px] text-text-dim mt-0.5">Creates a task that analyzes your project, detects env files, ports, and generates hooks</div>
-            </div>
-            <button
-              class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs btn-primary disabled:opacity-40 shrink-0 ml-3"
-              onClick={handleAutoDetect}
-              disabled={autoDetecting()}
-            >
-              <Show when={autoDetecting()} fallback={<Sparkles size={12} />}>
-                <Loader2 size={12} class="animate-spin" />
-              </Show>
-              Detect
-            </button>
+      {/* Fast keyboard folder picker (replaces slow Finder first-step) */}
+      <Show when={!props.existingProject}>
+        <div class="mb-4">
+          <div class="flex items-center justify-between mb-1">
+            <label class="block text-xs text-text-muted">Folder</label>
+            <Show when={projectName()}>
+              <span class="text-[11px] text-text-dim font-mono truncate max-w-52">{projectName()}</span>
+            </Show>
           </div>
+          <PathAutocomplete
+            value={folderPath()}
+            onChange={setFolderPath}
+            placeholder="~/path/to/repo"
+            allowCreate={false}
+            autoFocus
+          />
         </div>
       </Show>
 
-      {/* Manual hooks */}
-      <div class="space-y-4">
-        <Show when={!hasConfig()}>
-          <div class="text-xs font-medium text-text-muted">Or configure manually</div>
-        </Show>
-
-        <div>
-          <label class="block text-xs text-text-muted mb-1">Setup hook</label>
-          <CodeTextarea
-            value={setupHook()}
-            onInput={setSetupHook}
-            onSave={handleAdd}
-            placeholder='cp "$VERUN_REPO_PATH/.env" .env && pnpm install'
-            minRows={2}
-            maxRows={6}
+      {/* Optional group assignment when the user has project groups */}
+      <Show when={!props.existingProject && groupState().groups.length > 0}>
+        <div class="mb-4">
+          <Select
+            label="Group"
+            value={selectedGroup()}
+            onChange={setSelectedGroup}
+            options={[
+              { value: 'ungrouped', label: 'Ungrouped' },
+              ...groupState().groups.map((g) => ({ value: g.id, label: g.name })),
+            ]}
           />
         </div>
+      </Show>
 
-        <div>
-          <label class="block text-xs text-text-muted mb-1">Destroy hook</label>
-          <CodeTextarea
-            value={destroyHook()}
-            onInput={setDestroyHook}
-            onSave={handleAdd}
-            placeholder="cleanup commands"
-            minRows={1}
-            maxRows={4}
-          />
+      {/* Scripts & startup — compact single-step section */}
+      <div class="space-y-3 pt-3 border-t-1 border-t-solid border-t-outline/8">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-xs font-medium text-text-secondary">Scripts</span>
+            <Show when={hasConfig()}>
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent font-medium">
+                .verun.json
+              </span>
+            </Show>
+          </div>
+          <Show when={!hasConfig()}>
+            <button
+              type="button"
+              class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-accent bg-accent/10 hover:bg-accent/20 transition-colors disabled:opacity-40 shrink-0"
+              onClick={handleAutoDetect}
+              disabled={autoDetecting() || !effectivePath()}
+              title="Creates a task that analyzes your repo and generates scripts automatically"
+            >
+              <Show when={autoDetecting()} fallback={<Sparkles size={11} />}>
+                <Loader2 size={11} class="animate-spin" />
+              </Show>
+              Detect
+            </button>
+          </Show>
         </div>
 
         <div>
@@ -192,16 +296,49 @@ export const AddProjectDialog: Component<Props> = (props) => {
             onSave={handleAdd}
             placeholder="pnpm dev"
             minRows={1}
-            maxRows={4}
+            maxRows={3}
+          />
+          <div class="flex items-center justify-between mt-1.5">
+            <span class="text-[11px] text-text-dim">Auto-start on new tasks</span>
+            <Toggle checked={autoStart()} onChange={setAutoStart} />
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs text-text-muted mb-1">Setup script</label>
+          <CodeTextarea
+            value={setupHook()}
+            onInput={setSetupHook}
+            onSave={handleAdd}
+            placeholder='cp "$VERUN_REPO_PATH/.env" .env && pnpm install'
+            minRows={2}
+            maxRows={5}
           />
         </div>
 
-        <div class="flex items-center justify-between">
-          <div>
-            <label class="text-xs text-text-muted">Auto-start</label>
-            <div class="text-[10px] text-text-dim mt-0.5">Run start command automatically for new tasks</div>
-          </div>
-          <Toggle checked={autoStart()} onChange={setAutoStart} />
+        <div>
+          <button
+            type="button"
+            class="flex items-center gap-1 text-[11px] text-text-dim hover:text-text-secondary transition-colors"
+            onClick={() => setShowDestroy(!showDestroy())}
+          >
+            <Show when={showDestroy()} fallback={<ChevronRight size={12} />}>
+              <ChevronDown size={12} />
+            </Show>
+            Destroy script
+          </button>
+          <Show when={showDestroy()}>
+            <div class="mt-1.5">
+              <CodeTextarea
+                value={destroyHook()}
+                onInput={setDestroyHook}
+                onSave={handleAdd}
+                placeholder="cleanup commands before deleting worktree"
+                minRows={1}
+                maxRows={4}
+              />
+            </div>
+          </Show>
         </div>
       </div>
 
@@ -210,7 +347,7 @@ export const AddProjectDialog: Component<Props> = (props) => {
         <button
           class="btn-primary text-xs px-4 py-1.5 disabled:opacity-40"
           onClick={handleAdd}
-          disabled={adding()}
+          disabled={adding() || !effectivePath()}
         >
           <Show when={adding()} fallback={props.existingProject ? 'Save' : 'Add Project'}>
             <Loader2 size={12} class="animate-spin mr-1" />

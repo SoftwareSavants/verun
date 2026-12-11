@@ -26,8 +26,10 @@ import {
   Component,
   For,
   Show,
+  Suspense,
   createEffect,
   createSignal,
+  lazy,
   on,
   onCleanup,
   untrack,
@@ -116,6 +118,7 @@ import {
   setShowCloneRepo,
   setShowSettings,
   setShowTerminal,
+  setTerminalHeight,
   setTerminalHeightAndPersist,
   showTerminal,
   terminalHeight,
@@ -128,7 +131,7 @@ import { ChatView } from "./ChatView";
 import { ClaudeViewToggle } from "./ClaudeViewToggle";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu } from "./ContextMenu";
-import { FileViewer } from "./FileViewer";
+const FileViewer = lazy(() => import("./FileViewer").then(m => ({ default: m.FileViewer })));
 import { GitActions, hasGitActionsContent } from "./GitActions";
 import { GithubIcon } from "./icons/GithubIcon";
 import { MessageInput } from "./MessageInput";
@@ -157,13 +160,11 @@ function formatDuration(ms: number): string {
 function SessionTime(props: { session: Session }) {
   const [now, setNow] = createSignal(Date.now());
 
-  const interval =
-    props.session.status === "running"
-      ? setInterval(() => setNow(Date.now()), 1000)
-      : undefined;
-
-  onCleanup(() => {
-    if (interval) clearInterval(interval);
+  createEffect(() => {
+    if (props.session.status !== "running") return;
+    setNow(Date.now());
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(interval));
   });
 
   const elapsed = () => {
@@ -259,24 +260,39 @@ export const TaskPanel: Component = () => {
       if (taskId) {
         initTaskContext(taskId);
         restoreTabState(taskId);
-        await loadSessions(taskId);
-        // Scope writes to taskId: if the user switched tasks during the await,
-        // plain setSelectedSessionId would read the current selectedTaskId and
-        // clobber the wrong task's context — surfacing as messages from one task
-        // appearing in another task's session view.
-        const pending = consumePendingSessionNav(taskId);
-        const taskSessions = sessionsForTask(taskId);
-        if (pending && taskSessions.some((s) => s.id === pending)) {
-          setSelectedSessionIdForTask(taskId, pending);
-        } else {
-          const last = getLastSessionForTask(taskId);
-          if (last && taskSessions.some((s) => s.id === last)) {
-            setSelectedSessionIdForTask(taskId, last);
-          } else if (taskSessions.length > 0) {
-            setSelectedSessionIdForTask(taskId, taskSessions[0].id);
+        const pickSession = () => {
+          // Scope writes to taskId: if the user switched tasks during the await,
+          // plain setSelectedSessionId would read the current selectedTaskId and
+          // clobber the wrong task's context — surfacing as messages from one task
+          // appearing in another task's session view.
+          const pending = consumePendingSessionNav(taskId);
+          const taskSessions = sessionsForTask(taskId);
+          if (pending && taskSessions.some((s) => s.id === pending)) {
+            setSelectedSessionIdForTask(taskId, pending);
           } else {
-            setSelectedSessionIdForTask(taskId, null);
+            const last = getLastSessionForTask(taskId);
+            if (last && taskSessions.some((s) => s.id === last)) {
+              setSelectedSessionIdForTask(taskId, last);
+            } else if (taskSessions.length > 0) {
+              setSelectedSessionIdForTask(taskId, taskSessions[0].id);
+            } else {
+              setSelectedSessionIdForTask(taskId, null);
+            }
           }
+        };
+
+        // Switch immediately when sessions for this task are already cached,
+        // refreshing from SQLite in the background so task switches feel instant.
+        if (sessionsForTask(taskId).length > 0) {
+          pickSession();
+          void loadSessions(taskId).then(() => {
+            if (selectedTaskId() === taskId && !selectedSessionId()) {
+              pickSession();
+            }
+          });
+        } else {
+          await loadSessions(taskId);
+          pickSession();
         }
         // The LSP is not started here: the editor and the Problems panel
         // start it on demand (see ProblemsPanel), so merely viewing a task
@@ -457,7 +473,7 @@ export const TaskPanel: Component = () => {
   };
 
   return (
-    <div class="flex-1 h-full flex bg-surface-0">
+    <div class="flex-1 min-w-0 min-h-0 w-full h-full flex overflow-hidden bg-surface-0">
       <Show
         when={task()}
         fallback={
@@ -553,7 +569,7 @@ export const TaskPanel: Component = () => {
               <div class="flex flex-col flex-1 min-w-0 overflow-hidden bg-surface-1">
                 {/* Header — drag region for titlebar */}
                 <div
-                  class="px-4 pt-8 pb-2 flex items-center justify-between bg-surface-1 drag-region"
+                  class="shrink-0 px-4 pt-8 pb-2 flex items-center justify-between gap-2 bg-surface-1 drag-region"
                   data-tauri-drag-region
                 >
                   <div class="flex items-center gap-2 min-w-0 no-drag">
@@ -733,7 +749,7 @@ export const TaskPanel: Component = () => {
                       <p class="text-sm text-text-secondary mb-2">
                         {getCloudTaskPhase(t().id) ? "Cloud import failed" : "Task setup failed"}
                       </p>
-                      <p class="text-xs text-status-error/80 bg-status-error/5 border border-status-error/10 rounded-lg px-3 py-2 mb-4 text-left">
+                      <p class="text-xs text-status-error/80 bg-status-error/5 ring-1 ring-status-error/10 rounded-lg px-3 py-2 mb-4 text-left">
                         {error()}
                       </p>
                       <div class="flex items-center justify-center gap-2">
@@ -787,7 +803,7 @@ export const TaskPanel: Component = () => {
                   {/* Unified tab bar — sessions + open files */}
                   <div
                     ref={tabBarRef}
-                    class="relative z-10 flex items-stretch overflow-x-auto scrollbar-hide tab-bar-bg"
+                    class="shrink-0 relative z-10 flex items-stretch overflow-x-auto scrollbar-hide tab-bar-bg"
                   >
                     {/* New session button */}
                     <NewSessionMenu
@@ -814,7 +830,7 @@ export const TaskPanel: Component = () => {
                           <div
                             data-session-id={session.id}
                             class={clsx(
-                              "group h-8 flex items-center gap-1.5 px-3 text-[11px] rounded-t-md whitespace-nowrap cursor-pointer",
+                              "group shrink-0 h-8 flex items-center gap-1.5 px-3 text-[11px] rounded-t-md whitespace-nowrap cursor-pointer",
                               isActive()
                                 ? "relative z-10 bg-surface-0 text-text-primary tab-active-frame"
                                 : hasUnread()
@@ -982,7 +998,7 @@ export const TaskPanel: Component = () => {
                           <div
                             data-tab-path={tab.relativePath}
                             class={clsx(
-                              "group h-8 flex items-center gap-1.5 px-3 text-[11px] rounded-t-md whitespace-nowrap cursor-pointer",
+                              "group shrink-0 h-8 flex items-center gap-1.5 px-3 text-[11px] rounded-t-md whitespace-nowrap cursor-pointer",
                               isActive()
                                 ? "relative z-10 bg-surface-0 text-text-primary tab-active-frame"
                                 : "text-text-muted hover:text-text-secondary hover:bg-outline/3",
@@ -1061,8 +1077,8 @@ export const TaskPanel: Component = () => {
                       A file dropped anywhere on it goes to the chat composer. */}
                   <div
                     data-chat-drop-zone
-                    class="relative -mt-px flex-1 flex flex-col min-h-0 overflow-hidden rounded-t-md bg-surface-0 border-t-1 border-t-solid border-t-outline/8 border-l-1 border-l-solid border-l-outline/8 border-r-1 border-r-solid border-r-outline/8"
-                    style="isolation: isolate; clip-path: inset(0 round 4px 4px 0 0);"
+                    class="relative -mt-px flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden rounded-t-md bg-surface-0 border-t-1 border-t-solid border-t-outline/8 border-l-1 border-l-solid border-l-outline/8 border-r-1 border-r-solid border-r-outline/8"
+                    style="isolation: isolate; clip-path: inset(0 round 6px 6px 0 0);"
                   >
                     <Show
                       when={mainView(t().id) !== "session"}
@@ -1077,7 +1093,7 @@ export const TaskPanel: Component = () => {
                             }
                             fallback={
                               <>
-                                <div class="flex-1 overflow-hidden">
+                                <div class="flex-1 min-h-0 min-w-0 overflow-hidden">
                                   <Show when={selectedSessionId()} keyed>
                                     {(sid) => {
                                       const session = () => sessionById(sid);
@@ -1137,7 +1153,7 @@ export const TaskPanel: Component = () => {
                               </>
                             }
                           >
-                            <div class="flex-1 overflow-hidden">
+                            <div class="flex-1 min-h-0 min-w-0 overflow-hidden">
                               {/* `keyed` so switching between two terminal-mode
                                   sessions in the same task remounts SessionTerminal
                                   - otherwise its onMount only fires once and the
@@ -1150,11 +1166,13 @@ export const TaskPanel: Component = () => {
                         </>
                       }
                     >
-                      <div class="flex-1 overflow-hidden">
-                        <FileViewer
-                          taskId={t().id}
-                          relativePath={mainView(t().id)}
-                        />
+                      <div class="flex-1 min-h-0 min-w-0 overflow-hidden">
+                        <Suspense>
+                          <FileViewer
+                            taskId={t().id}
+                            relativePath={mainView(t().id)}
+                          />
+                        </Suspense>
                       </div>
                     </Show>
                   </div>
@@ -1269,13 +1287,14 @@ export const TaskPanel: Component = () => {
                       const startH = terminalHeight();
                       const onMove = (ev: MouseEvent) => {
                         const delta = startY - ev.clientY;
-                        setTerminalHeightAndPersist(
+                        setTerminalHeight(
                           Math.max(100, Math.min(600, startH + delta)),
                         );
                       };
                       const onUp = () => {
                         document.removeEventListener("mousemove", onMove);
                         document.removeEventListener("mouseup", onUp);
+                        setTerminalHeightAndPersist(terminalHeight());
                         // Refit after resize completes
                         const tid = selectedTaskId();
                         if (tid) refitActiveTerminal(tid);
@@ -1313,9 +1332,10 @@ export const TaskPanel: Component = () => {
                     const startX = e.clientX;
                     const startW = rightPanelWidth();
                     const onMove = (ev: MouseEvent) => {
+                      const maxRight = Math.max(220, Math.min(700, window.innerWidth - 360));
                       const next = Math.max(
                         220,
-                        Math.min(700, startW + (startX - ev.clientX)),
+                        Math.min(maxRight, startW + (startX - ev.clientX)),
                       );
                       setRightPanelWidth(next);
                     };

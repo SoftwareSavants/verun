@@ -251,14 +251,8 @@ fn parse_untracked_numstat(worktree_path: &str) -> Result<Vec<FileDiffStats>, St
             Err(_) => continue,
         };
         let full = std::path::Path::new(worktree_path).join(&path);
-        // Read content; if file is binary (read fails) or oversize, return 0/0.
-        let insertions = match std::fs::read_to_string(&full) {
-            Ok(content) => {
-                let count = content.lines().count();
-                if count > UNTRACKED_LINE_CAP { 0 } else { count as u32 }
-            }
-            Err(_) => 0,
-        };
+        // Bounded read: skip oversize files (> 2MB) and stop counting once past UNTRACKED_LINE_CAP.
+        let insertions = count_untracked_lines(&full);
         stats.push(FileDiffStats {
             path,
             insertions,
@@ -266,6 +260,42 @@ fn parse_untracked_numstat(worktree_path: &str) -> Result<Vec<FileDiffStats>, St
         });
     }
     Ok(stats)
+}
+
+const UNTRACKED_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn count_untracked_lines(path: &std::path::Path) -> u32 {
+    use std::io::{BufRead, BufReader};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() > UNTRACKED_MAX_BYTES {
+        return 0;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut lines: usize = 0;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if buf.contains(&0) || std::str::from_utf8(&buf).is_err() {
+                    return 0;
+                }
+                lines += 1;
+                if lines > UNTRACKED_LINE_CAP {
+                    return 0;
+                }
+            }
+            Err(_) => return 0,
+        }
+    }
+    lines as u32
 }
 
 // ---------------------------------------------------------------------------

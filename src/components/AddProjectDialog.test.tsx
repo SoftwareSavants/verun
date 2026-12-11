@@ -11,9 +11,16 @@ const mocks = vi.hoisted(() => ({
   createTask: vi.fn(),
   sendMessage: vi.fn(),
   addToast: vi.fn(),
+  addProject: vi.fn(),
+  updateHooks: vi.fn(),
+  listSubdirs: vi.fn().mockResolvedValue([]),
 }))
-vi.mock('../lib/ipc', () => ({ readTextFile: vi.fn(() => Promise.reject(new Error('no .verun.json'))) }))
-vi.mock('../store/projects', () => ({ addProject: vi.fn(), updateHooks: vi.fn() }))
+vi.mock('../lib/ipc', () => ({
+  readTextFile: vi.fn(() => Promise.reject(new Error('no .verun.json'))),
+  listSubdirs: (p: string) => mocks.listSubdirs(p),
+  createSubdir: vi.fn(),
+}))
+vi.mock('../store/projects', () => ({ addProject: mocks.addProject, updateHooks: mocks.updateHooks }))
 vi.mock('../store/tasks', () => ({ createTask: mocks.createTask }))
 vi.mock('../store/sessions', () => ({ sendMessage: mocks.sendMessage, setSessions: vi.fn(), setOutputItems: vi.fn() }))
 vi.mock('../store/ui', () => ({
@@ -147,5 +154,29 @@ describe('AddProjectDialog auto-detect', () => {
     detect()
 
     await waitFor(() => expect(toastsOfType('error')).toEqual(['Project p-001 not found']))
+  })
+})
+
+describe('AddProjectDialog one-step folder picker', () => {
+  beforeEach(() => {
+    mocks.addProject.mockReset()
+    mocks.updateHooks.mockReset()
+    mocks.listSubdirs.mockReset().mockResolvedValue(['my-app'])
+    localStorage.clear()
+  })
+
+  test('renders PathAutocomplete folder input when adding a new project and adds in one step', async () => {
+    mocks.addProject.mockResolvedValue({ ...project, id: 'p-new', repoPath: '/Users/me/my-app' })
+    mocks.updateHooks.mockResolvedValue(undefined)
+    const onAdded = vi.fn()
+    render(() => <AddProjectDialog open repoPath={null} onClose={() => {}} onAdded={onAdded} />)
+
+    const input = screen.getByRole('textbox') as HTMLInputElement
+    fireEvent.input(input, { target: { value: '~/my-app/' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add Project' }))
+
+    await waitFor(() => expect(onAdded).toHaveBeenCalledWith('p-new'))
+    expect(mocks.addProject).toHaveBeenCalledWith('~/my-app')
+    expect(mocks.updateHooks).toHaveBeenCalledWith('p-new', '', '', '', false)
   })
 })

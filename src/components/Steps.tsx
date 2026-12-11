@@ -99,10 +99,10 @@ const LiveFor: Component<{ startedAt?: number }> = (props) => {
 
 /** A turn's work log under one row: how long it took (or is taking) and what it did. */
 export const TurnFoldRow: Component<{ row: Extract<FoldRow, { kind: 'turn' }>; title?: string; onToggle: () => void }> = (props) => (
-  <div style={{ 'padding-inline': 'var(--step-pad, 1.25rem)' }}>
+  <div style={{ 'padding-inline': 'var(--step-pad, 1.25rem)' }} class="min-w-0">
     <button
       type="button"
-      class="group/fold w-full flex items-center gap-2 h-7 text-left text-xs text-text-secondary hover:text-text-primary focus-visible:text-text-primary outline-none transition-colors"
+      class="group/fold w-full min-w-0 flex items-center gap-2 h-7 text-left text-xs text-text-secondary hover:text-text-primary focus-visible:text-text-primary outline-none transition-colors"
       aria-expanded={props.row.open}
       title={props.title}
       onClick={props.onToggle}
@@ -110,7 +110,7 @@ export const TurnFoldRow: Component<{ row: Extract<FoldRow, { kind: 'turn' }>; t
       <Show when={props.row.live}>
         <span class="w-3.5 shrink-0 flex items-center justify-center"><Loader2 size={13} class="animate-spin text-status-running" aria-hidden="true" /></span>
       </Show>
-      <span class="shrink-0 whitespace-pre">
+      <span class="min-w-0 truncate">
         <Show when={props.row.live} fallback={props.row.durationMs ? `Worked for ${formatElapsed(props.row.durationMs)}` : 'Worked'}>
           <LiveFor startedAt={props.row.startedAt} />
         </Show>

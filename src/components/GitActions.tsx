@@ -429,7 +429,7 @@ export const GitActions: Component<Props> = (props) => {
 
       {/* Dropdown */}
       <Show when={open()}>
-        <div class="absolute right-0 top-full mt-1 z-50 w-52 bg-surface-2 border border-slate-700 rounded-lg shadow-xl py-1 animate-in">
+        <div class="absolute right-0 top-full mt-1 z-50 w-52 bg-surface-2 ring-1 ring-outline/10 rounded-lg shadow-xl py-1 animate-in">
           <For each={secondaryActions()}>
             {(action) => {
               const Icon = action.icon
@@ -446,7 +446,7 @@ export const GitActions: Component<Props> = (props) => {
           </For>
 
           <Show when={failedChecks().length > 0 && primaryAction().label !== 'Fix CI'}>
-            <div class="border-t border-border-subtle my-1" />
+            <div class="border-t-1 border-t-solid border-t-border-subtle my-1" />
             <button
               class="menu-item !text-amber-400"
               onClick={() => send(`fix the failing CI checks: ${failedChecks().map(c => c.name).join(', ')}`)}
@@ -458,7 +458,7 @@ export const GitActions: Component<Props> = (props) => {
 
           {/* Links */}
           <Show when={pr()}>
-            <div class="border-t border-border-subtle my-1" />
+            <div class="border-t-1 border-t-solid border-t-border-subtle my-1" />
             <button
               class="menu-item"
               onClick={() => { openUrl(pr()!.url); setOpen(false) }}
@@ -473,7 +473,7 @@ export const GitActions: Component<Props> = (props) => {
       </Show>
 
       <Show when={mergePanelOpen()}>
-        <div class="absolute right-0 top-full mt-1 z-50 w-56 bg-surface-2 border border-slate-700 rounded-lg shadow-xl py-3 px-3 flex flex-col gap-2.5 animate-in">
+        <div class="absolute right-0 top-full mt-1 z-50 w-56 bg-surface-2 ring-1 ring-outline/10 rounded-lg shadow-xl py-3 px-3 flex flex-col gap-2.5 animate-in">
           <label class="flex items-center gap-2 cursor-pointer select-none">
             <input
               type="checkbox"

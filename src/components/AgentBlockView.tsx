@@ -223,7 +223,7 @@ export const AgentBlockView: Component<{
         <button
           type="button"
           class={clsx(
-            'group/agent w-full text-left px-2.5 py-1.5 flex flex-col gap-1 rounded-md outline-none focus-visible:ring-1 focus-visible:ring-accent/60',
+            'group/agent w-full min-w-0 text-left px-2.5 py-1.5 flex flex-col gap-1 rounded-md outline-none focus-visible:ring-1 focus-visible:ring-accent/60',
             expanded() && 'rounded-b-none',
           )}
           aria-expanded={expanded()}
@@ -289,7 +289,7 @@ export const AgentBlockView: Component<{
             <Show when={finished() && finalText()}>
               <div class="mx-2.5 py-1.5 border-t-1 border-t-solid border-t-outline/8">
                 <div class="text-[10px] uppercase tracking-wide text-text-dim mb-0.5">Report</div>
-                <pre class="text-xs text-text-secondary whitespace-pre-wrap font-sans leading-relaxed max-h-60 overflow-y-auto select-text">{finalText()}</pre>
+                <pre class="text-xs text-text-secondary whitespace-pre-wrap break-words font-sans leading-relaxed max-h-60 overflow-y-auto select-text">{finalText()}</pre>
               </div>
             </Show>
           </div>

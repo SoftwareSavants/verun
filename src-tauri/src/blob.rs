@@ -206,6 +206,9 @@ pub fn extract_hashes_from_attachments_json(json: Option<&str>) -> Vec<String> {
 /// empty. Tolerant of malformed lines for the same reason as
 /// `extract_hashes_from_attachments_json`.
 pub fn extract_hashes_from_output_line(line: &str) -> Vec<String> {
+    if !line.contains("verun_user_message") {
+        return Vec::new();
+    }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
     };

@@ -187,4 +187,39 @@ describe('PathAutocomplete', () => {
     fireEvent.click(suggestion)
     expect(onChange).toHaveBeenCalledWith('~/Desktop/')
   })
+
+  it('does not re-fetch listSubdirs when typing within the same parent directory', async () => {
+    listSubdirsMock.mockResolvedValue(['Desktop', 'Documents', 'Downloads'])
+    const [v, setV] = createSignal('~/')
+    const { findByText, getByRole } = render(() => (
+      <PathAutocomplete value={v()} onChange={setV} />
+    ))
+    fireEvent.focus(getByRole('textbox'))
+    await findByText('Desktop')
+    expect(listSubdirsMock).toHaveBeenCalledTimes(1)
+
+    setV('~/D')
+    setV('~/Do')
+    setV('~/Doc')
+    await Promise.resolve()
+    expect(listSubdirsMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('hides the Create row when allowCreate is false', async () => {
+    listSubdirsMock.mockResolvedValue(['Desktop', 'Documents'])
+    const { queryByText, getByRole } = render(() => (
+      <PathAutocomplete value="~/myproj" onChange={() => {}} allowCreate={false} />
+    ))
+    fireEvent.focus(getByRole('textbox'))
+    await waitFor(() => expect(listSubdirsMock).toHaveBeenCalled())
+    expect(queryByText(/Create.*myproj/)).toBeNull()
+    expect(queryByText('Desktop')).toBeNull()
+    // Sanity: when prefix matches a substring, it still shows matching dirs
+    cleanup()
+    const { findByText: find2, getByRole: role2 } = render(() => (
+      <PathAutocomplete value="~/ment" onChange={() => {}} allowCreate={false} />
+    ))
+    fireEvent.focus(role2('textbox'))
+    expect(await find2('Documents')).toBeTruthy()
+  })
 })

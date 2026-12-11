@@ -328,9 +328,7 @@ fn parse_search_repos_api(json_str: &str) -> Result<Vec<RemoteRepo>, String> {
 /// "destination already exists". Returns the absolute path of the cloned
 /// directory on success.
 pub fn clone_repo(remote_url: &str, parent_dir: &str, dir_name: &str) -> Result<String, String> {
-    use std::path::Path;
-
-    let parent = Path::new(parent_dir);
+    let parent = crate::bts_scaffold::expand_tilde(parent_dir)?;
     if !parent.is_dir() {
         return Err(format!("Destination parent does not exist: {parent_dir}"));
     }
@@ -340,7 +338,7 @@ pub fn clone_repo(remote_url: &str, parent_dir: &str, dir_name: &str) -> Result<
     }
 
     let output = Command::new("git")
-        .current_dir(parent_dir)
+        .current_dir(&parent)
         .args(["clone", remote_url, dir_name])
         .output()
         .map_err(|e| format!("git failed to launch: {e}"))?;

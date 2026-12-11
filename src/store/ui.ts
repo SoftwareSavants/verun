@@ -1,6 +1,5 @@
 import { createSignal } from 'solid-js'
 import { emit } from '@tauri-apps/api/event'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { isTaskWindow, registerWindowedTaskChecker } from '../lib/windowContext'
 import { pendingSessionNavForTask, selectedSessionForTask, setPendingSessionNavForTask, setSelectedSessionForTask, setTerminalOpenForTask, terminalOpenForTask } from './taskContext'
 import { openTaskWindow } from '../lib/ipc'
@@ -138,15 +137,15 @@ export function requestNewTaskForProject(projectId: string) {
   setNewTaskProjectId(projectId)
 }
 
+export const [showAddProject, setShowAddProject] = createSignal(false)
 export const [addProjectPath, setAddProjectPath] = createSignal<string | null>(null)
 
-// Open the native directory picker and route the selected path through the
-// AddProjectDialog (by setting addProjectPath). Every "add project" entry point
-// must go through this so users always see the hooks / start-command dialog
-// before the New Task dialog opens on success.
-export async function pickAndAddProject() {
-  const selected = await openDialog({ directory: true, multiple: false })
-  if (selected) setAddProjectPath(selected as string)
+// Open the fast, one-step AddProjectDialog (with built-in PathAutocomplete
+// folder picker + scripts) directly without blocking on the native Finder dialog.
+export function pickAndAddProject() {
+  setSetupProject(null)
+  setAddProjectPath(null)
+  setShowAddProject(true)
 }
 
 export const [showBtsBuilder, setShowBtsBuilder] = createSignal(false)

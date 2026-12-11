@@ -8,6 +8,7 @@ interface Props {
   onChange: (next: string) => void
   placeholder?: string
   autoFocus?: boolean
+  allowCreate?: boolean
 }
 
 function splitPath(raw: string): { parent: string; prefix: string } {
@@ -46,11 +47,12 @@ export const PathAutocomplete: Component<Props> = (props) => {
     }),
   )
 
+  const parentDir = createMemo(() => splitPath(props.value).parent)
+
   createEffect(
     on(
-      () => props.value,
-      async (val) => {
-        const { parent } = splitPath(val)
+      parentDir,
+      async (parent) => {
         try {
           const list = await listSubdirs(parent)
           setEntries(list)
@@ -68,10 +70,18 @@ export const PathAutocomplete: Component<Props> = (props) => {
     const all = entries()
     if (!prefix) return all
     const lower = prefix.toLowerCase()
-    return all.filter((n) => n.toLowerCase().startsWith(lower))
+    const prefixHits: string[] = []
+    const subHits: string[] = []
+    for (const n of all) {
+      const nl = n.toLowerCase()
+      if (nl.startsWith(lower)) prefixHits.push(n)
+      else if (nl.includes(lower)) subHits.push(n)
+    }
+    return prefixHits.length > 0 && subHits.length === 0 ? prefixHits : [...prefixHits, ...subHits]
   })
 
   const createName = createMemo<string | null>(() => {
+    if (props.allowCreate === false) return null
     const { prefix } = splitPath(props.value)
     if (!prefix || prefix === '.' || prefix === '..' || !VALID_NAME.test(prefix)) return null
     const exact = entries().some((n) => n.toLowerCase() === prefix.toLowerCase())
@@ -198,7 +208,7 @@ export const PathAutocomplete: Component<Props> = (props) => {
       <Show when={open()}>
         <ul
           ref={listRef}
-          class="list-none m-0 p-1 absolute left-0 right-0 top-full mt-1 z-10 bg-surface-2 ring-1 ring-white/8 rounded-lg max-h-40 overflow-y-auto shadow-xl"
+          class="list-none m-0 p-1 absolute left-0 right-0 top-full mt-1 z-10 bg-surface-2 ring-1 ring-outline/8 rounded-lg max-h-40 overflow-y-auto shadow-xl"
           role="listbox"
         >
           <For each={matches()}>

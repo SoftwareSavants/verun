@@ -44,11 +44,11 @@ export const FileViewer: Component<Props> = (props) => {
       />
     }>
     <Switch fallback={
-      <div class="flex flex-col h-full">
+      <div class="flex flex-col h-full min-h-0">
         <div class="flex items-center px-3 py-1 shrink-0">
           <BreadcrumbBar taskId={props.taskId} currentPath={resolvedPath()} />
         </div>
-        <div class="flex-1 overflow-hidden">
+        <div class="flex-1 min-h-0 overflow-hidden">
           <CodeEditor taskId={props.taskId} relativePath={resolvedPath()} />
         </div>
       </div>

@@ -47,7 +47,7 @@ export const TurnOutline: Component<{
       <nav aria-label="Turns" class="group absolute right-0 top-1/2 -translate-y-1/2 z-20 flex items-center pl-2 pr-1.5">
         <div
           class={clsx(
-            'absolute right-full mr-0.5 w-[22rem] max-h-[60vh] overflow-y-auto p-1 rounded-lg bg-surface-2 ring-1 ring-outline/10 shadow-xl',
+            'absolute right-full mr-0.5 w-[22rem] max-w-[calc(100vw-3rem)] max-h-[60vh] overflow-y-auto p-1 rounded-lg bg-surface-2 ring-1 ring-outline/10 shadow-xl',
             'opacity-0 translate-x-1 pointer-events-none transition-[opacity,transform] duration-150 ease-out',
             'group-hover:opacity-100 group-hover:translate-x-0 group-hover:pointer-events-auto',
             'group-focus-within:opacity-100 group-focus-within:translate-x-0 group-focus-within:pointer-events-auto',

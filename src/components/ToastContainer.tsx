@@ -40,7 +40,7 @@ export const ToastContainer: Component = () => {
           return (
             <div
               class={clsx(
-                'pointer-events-auto rounded-xl border shadow-xl backdrop-blur-sm animate-slide-in min-w-64 max-w-md overflow-hidden',
+                'pointer-events-auto rounded-xl border-1 border-solid shadow-xl backdrop-blur-sm animate-slide-in min-w-64 max-w-md overflow-hidden',
                 colors[toast.type],
                 'bg-surface-2/90',
                 'px-3.5 py-2.5',

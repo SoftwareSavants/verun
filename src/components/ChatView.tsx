@@ -88,11 +88,11 @@ function frameThrottled(source: () => string, live: () => boolean): () => string
 /** `quiet`: text written on the way (narration), set apart from a reply. */
 const AssistantMarkdown: Component<{ text: string; streaming?: boolean; worktreePath?: string; quiet?: boolean }> = (props) => {
   const text = frameThrottled(() => props.text, () => !!props.streaming)
-  const html = createMemo(() => renderMarkdown(text(), props.worktreePath))
+  const html = createMemo(() => renderMarkdown(text(), { worktreePath: props.worktreePath, cache: !props.streaming }))
   return (
     <div
       class={clsx(
-        'leading-relaxed prose-verun select-text break-words overflow-hidden',
+        'leading-relaxed prose-verun select-text break-words min-w-0 max-w-full',
         props.quiet ? 'text-[13px] text-text-secondary' : 'text-sm text-text-primary',
       )}
       innerHTML={html()}
@@ -918,7 +918,7 @@ export const ForkButton: Component<{ sessionId: string; messageUuid: string }> =
           </Show>
         </div>
         <Show when={error()}>
-          <div class="mt-1 px-2.5 py-1 text-[10px] text-status-error border-t border-outline/8">{error()}</div>
+          <div class="mt-1 px-2.5 py-1 text-[10px] text-status-error border-t-1 border-t-solid border-t-outline/8">{error()}</div>
         </Show>
       </Popover>
     </div>
@@ -961,7 +961,7 @@ const ThinkingBlockView: Component<{ id: string; text: string }> = (props) => {
         </div>
         <Show when={expanded()}>
           <pre
-            class="ml-[22px] mt-0.5 mb-1.5 px-3 py-2 rounded-md bg-surface-1 ring-1 ring-outline/8 text-xs text-text-muted whitespace-pre-wrap font-sans leading-relaxed max-h-60 overflow-y-auto"
+            class="ml-[22px] mt-0.5 mb-1.5 px-3 py-2 rounded-md bg-surface-1 ring-1 ring-outline/8 text-xs text-text-muted whitespace-pre-wrap break-words font-sans leading-relaxed max-h-60 overflow-y-auto"
             ref={(el) => {
               const saved = thinkingScrollPositions.get(props.id)
               if (saved) requestAnimationFrame(() => { el.scrollTop = saved })
@@ -1123,12 +1123,12 @@ export const ToolBlockView: Component<{
       <Show when={expanded() && hasExpandedContent()}>
         <div class="ml-[22px] mt-0.5 mb-1.5 rounded-md bg-surface-1 ring-1 ring-outline/8 overflow-hidden">
           <Show when={questions()}>
-            <pre class="px-3 py-2 text-xs text-text-muted whitespace-pre-wrap font-mono leading-relaxed max-h-40 overflow-y-auto">
+            <pre class="px-3 py-2 text-xs text-text-muted whitespace-pre-wrap break-words font-mono leading-relaxed max-h-40 overflow-y-auto">
               {questions()}
             </pre>
           </Show>
           <Show when={!isQuestion() && inputSummary()}>
-            <pre class="px-3 py-2 text-[11px] text-text-secondary whitespace-pre-wrap font-mono leading-relaxed">
+            <pre class="px-3 py-2 text-[11px] text-text-secondary whitespace-pre-wrap break-words font-mono leading-relaxed">
               {inputSummary()}
             </pre>
           </Show>
@@ -1187,24 +1187,24 @@ const WakeupBlockView: Component<{ prompt: string; reason?: string }> = (props) 
     <div ref={root} class="px-5 py-0.5">
       <div ref={head} class={pinnedClass(expanded())} style={pinnedStyle(expanded())}>
       <button
-        class="flex items-center gap-1.5 text-xs text-text-dim hover:text-text-muted transition-colors"
+        class="max-w-full min-w-0 flex items-center gap-1.5 text-xs text-text-dim hover:text-text-muted transition-colors"
         aria-expanded={expanded()}
         onClick={toggle}
       >
-        <Show when={expanded()} fallback={<ChevronRight size={11} />}>
-          <ChevronDown size={11} />
+        <Show when={expanded()} fallback={<ChevronRight size={11} class="shrink-0" />}>
+          <ChevronDown size={11} class="shrink-0" />
         </Show>
-        <span>{headline()}</span>
+        <span class="shrink-0">{headline()}</span>
         <Show when={!expanded() && props.prompt}>
-          <span class="text-text-dim truncate max-w-md font-mono text-[11px]">
+          <span class="min-w-0 text-text-dim truncate max-w-md font-mono text-[11px]">
             {props.prompt.split('\n')[0].slice(0, 80)}
           </span>
         </Show>
       </button>
       </div>
       <Show when={expanded() && props.prompt}>
-        <div class="pl-4 mt-1 border-l border-border-subtle">
-          <pre class="text-[11px] text-text-muted whitespace-pre-wrap font-mono leading-relaxed">
+        <div class="pl-4 mt-1 border-l-1 border-l-solid border-l-border-subtle">
+          <pre class="text-[11px] text-text-muted whitespace-pre-wrap break-words font-mono leading-relaxed">
             {props.prompt}
           </pre>
         </div>
@@ -1256,13 +1256,15 @@ function highlightMatches(container: HTMLElement, query: string): HTMLElement[] 
 
 function clearHighlights(container: HTMLElement) {
   const marks = container.querySelectorAll('mark.chat-search-match')
+  const parents = new Set<Node>()
   marks.forEach(mark => {
     const parent = mark.parentNode
     if (parent) {
       parent.replaceChild(document.createTextNode(mark.textContent || ''), mark)
-      parent.normalize()
+      parents.add(parent)
     }
   })
+  parents.forEach(parent => parent.normalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,10 +1351,10 @@ export const ErrorBlockView: Component<{
   }
 
   return (
-    <div class="mx-5 mt-1 flex flex-col gap-2 px-3 py-2.5 rounded-lg bg-status-error/8 ring-1 ring-status-error/15">
-      <div class="flex items-start gap-2">
+    <div class="mx-5 mt-1 min-w-0 flex flex-col gap-2 px-3 py-2.5 rounded-lg bg-status-error/8 ring-1 ring-status-error/15">
+      <div class="flex items-start gap-2 min-w-0">
         <AlertTriangle size={14} class="text-status-error shrink-0 mt-0.5" />
-        <span class="text-xs text-status-error whitespace-pre-wrap break-words">{props.message}</span>
+        <span class="min-w-0 flex-1 text-xs text-status-error whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{props.message}</span>
       </div>
       <div class="flex items-center gap-2 ml-5.5 flex-wrap">
         {/* Out of usage on this account: carry the session over to another. */}
@@ -1664,17 +1666,24 @@ export const ChatView: Component<Props> = (props) => {
     requestAnimationFrame(() => {
       marksRaf = false
       if (!containerRef || !contentRef) return
+      if (autoScroll) {
+        const list = turns()
+        setActiveTurn(list.length ? list[list.length - 1].index : -1)
+        if (!unseen() || dividerVisited) {
+          setUnseenAbove(false)
+          return
+        }
+      }
       const top = containerRef.getBoundingClientRect().top
-      const els = contentRef.querySelectorAll<HTMLElement>('[data-turn]')
-      let active = els.length ? Number(els[0].dataset.turn) : -1
-      if (autoScroll && els.length) active = Number(els[els.length - 1].dataset.turn)
-      else {
+      if (!autoScroll) {
+        const els = contentRef.querySelectorAll<HTMLElement>('[data-turn]')
+        let active = els.length ? Number(els[0].dataset.turn) : -1
         for (const el of els) {
           if (el.getBoundingClientRect().top - top > 96) break
           active = Number(el.dataset.turn)
         }
+        setActiveTurn(active)
       }
-      setActiveTurn(active)
       const d = contentRef.querySelector('[data-unseen-divider]')
       if (!d) { setUnseenAbove(false); return }
       const r = d.getBoundingClientRect()
@@ -1884,7 +1893,7 @@ export const ChatView: Component<Props> = (props) => {
     <div class="w-full h-full relative">
       {/* Search bar — outside scroll container */}
       <Show when={showSearch()}>
-        <div class="absolute top-2 right-3 z-20 flex items-center gap-1 bg-surface-2 border border-border rounded-lg px-2 py-1 shadow-lg">
+        <div class="absolute top-2 right-3 z-20 flex items-center gap-1 bg-surface-2 ring-1 ring-border rounded-lg px-2 py-1 shadow-lg">
           <input
             ref={searchInputRef}
             class="bg-transparent text-sm text-text-primary outline-none w-52 placeholder-text-dim"
@@ -1934,7 +1943,7 @@ export const ChatView: Component<Props> = (props) => {
       >
       <div
         ref={contentRef}
-        class={clsx('flex flex-col gap-2 pt-4', needsBtwPad() ? 'pb-16' : 'pb-6', turns().length >= 3 && 'pr-3')}
+        class={clsx('flex flex-col gap-2 min-w-0 w-full pt-4', needsBtwPad() ? 'pb-16' : 'pb-6', turns().length >= 3 && 'pr-3')}
       >
         <For each={blocks}>
           {(block, index) => (<>
@@ -1990,8 +1999,8 @@ export const ChatView: Component<Props> = (props) => {
                         </div>
                       </Show>
                       <Show when={b.text}>
-                        <div class="max-w-[75%] bg-accent/15 rounded-2xl rounded-br-lg border border-accent/10 overflow-hidden">
-                          <div class="px-4 py-2.5 text-sm text-text-primary whitespace-pre-wrap leading-relaxed select-text">
+                        <div class="max-w-[75%] min-w-0 bg-accent/15 rounded-2xl rounded-br-lg ring-1 ring-accent/10 overflow-hidden">
+                          <div class="px-4 py-2.5 text-sm text-text-primary whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed select-text">
                             <For each={parseMentions(b.text)}>
                               {(seg) => (
                                 <Show when={seg.type === 'mention'} fallback={seg.value}>
@@ -2010,7 +2019,7 @@ export const ChatView: Component<Props> = (props) => {
                 {(() => {
                   const b = block as AssistantBlock
                   return (
-                    <div class="relative group/reply px-5 py-1">
+                    <div class="relative group/reply min-w-0 px-5 py-1">
                       <AssistantMarkdown text={b.text} streaming={b.isStreaming} worktreePath={worktreePath()} quiet={foldAt(index()).narration} />
                       <Show when={b.isLastInTurn && !b.isStreaming}>
                         {/* The reply's actions float on its top edge while you point at it,
@@ -2077,8 +2086,8 @@ export const ChatView: Component<Props> = (props) => {
                 })()}
               </Match>
               <Match when={block.type === 'system'}>
-                <div class="flex justify-center px-5 py-1">
-                  <span class="text-[11px] text-text-dim whitespace-pre-wrap">{(block as SystemBlock).text}</span>
+                <div class="flex justify-center min-w-0 px-5 py-1">
+                  <span class="min-w-0 text-[11px] text-text-dim whitespace-pre-wrap break-words">{(block as SystemBlock).text}</span>
                 </div>
               </Match>
               <Match when={block.type === 'wakeup'}>
@@ -2114,16 +2123,16 @@ export const ChatView: Component<Props> = (props) => {
                           <span class="text-[11px] uppercase tracking-wide text-accent font-medium">Proposed plan</span>
                         </div>
                         <Show when={b.explanation}>
-                          <p class="text-xs text-text-secondary mb-2 whitespace-pre-wrap">{b.explanation}</p>
+                          <p class="text-xs text-text-secondary mb-2 whitespace-pre-wrap break-words">{b.explanation}</p>
                         </Show>
                         <ul class="flex flex-col gap-1">
                           <For each={b.items}>
                             {(step) => (
-                              <li class="flex items-start gap-2 text-xs text-text-primary leading-relaxed">
+                              <li class="flex items-start gap-2 min-w-0 text-xs text-text-primary leading-relaxed">
                                 <span class="mt-0.5 shrink-0 inline-flex items-center justify-center w-4 h-4 rounded-full text-[10px] text-text-muted/80 ring-1 ring-border">
                                   {step.status === 'completed' ? '✓' : step.status === 'in_progress' ? '·' : ' '}
                                 </span>
-                                <span class={step.status === 'completed' ? 'line-through text-text-dim' : ''}>{step.step}</span>
+                                <span class={clsx('min-w-0 break-words', step.status === 'completed' && 'line-through text-text-dim')}>{step.step}</span>
                               </li>
                             )}
                           </For>
@@ -2175,7 +2184,7 @@ export const ChatView: Component<Props> = (props) => {
       </div>
       </div>
       <TurnOutline turns={turns()} active={activeTurn()} newFrom={unseen()?.index} onJump={jumpToTurn} />
-      <Show when={unseenAbove() && unseen()} keyed>
+      <Show when={unseenAbove() && !showSearch() && unseen()} keyed>
         {(a) => (
           <div class="absolute top-3 left-1/2 -translate-x-1/2 z-30">
             <UnseenJump anchor={a} onClick={jumpToUnseen} />

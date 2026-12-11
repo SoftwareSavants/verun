@@ -94,6 +94,17 @@ function titleLinks(doc: Document) {
   })
 }
 
+/** Wrap tables in a horizontally scrollable container so wide tables never clip or blow out layout width. */
+function wrapTables(doc: Document) {
+  doc.querySelectorAll('table').forEach(table => {
+    if (table.parentElement?.hasAttribute('data-table-wrap')) return
+    const wrap = doc.createElement('div')
+    wrap.setAttribute('data-table-wrap', '')
+    table.parentNode!.replaceChild(wrap, table)
+    wrap.appendChild(table)
+  })
+}
+
 export function getWorktreePath(taskId?: string): string | undefined {
   if (!taskId) return undefined
   return tasks.find(t => t.id === taskId)?.worktreePath || undefined
@@ -102,6 +113,8 @@ export function getWorktreePath(taskId?: string): string | undefined {
 export interface RenderOptions {
   worktreePath?: string
   fileDir?: string
+  /** Set false for transient streaming chunks so they don't evict completed messages from the LRU cache. */
+  cache?: boolean
 }
 
 // Rendered HTML by (worktree, dir, text). Finished chat messages re-render
@@ -109,9 +122,13 @@ export interface RenderOptions {
 // marked + DOMParser pass. Bounded LRU; Map keeps insertion order.
 const RENDER_CACHE_MAX = 500
 const renderCache = new Map<string, string>()
+let sharedDomParser: DOMParser | null = null
 
 export function renderMarkdown(text: string, opts?: string | RenderOptions): string {
   const options: RenderOptions = typeof opts === 'string' ? { worktreePath: opts } : (opts ?? {})
+  if (options.cache === false) {
+    return renderMarkdownUncached(text, options)
+  }
   const key = `${options.worktreePath ?? ''}\0${options.fileDir ?? ''}\0${text}`
   const hit = renderCache.get(key)
   if (hit !== undefined) {
@@ -128,8 +145,8 @@ export function renderMarkdown(text: string, opts?: string | RenderOptions): str
 function renderMarkdownUncached(text: string, options: RenderOptions): string {
   const raw = marked.parse(text, { async: false }) as string
 
-  const parser = new DOMParser()
-  const doc = parser.parseFromString(raw, 'text/html')
+  if (!sharedDomParser) sharedDomParser = new DOMParser()
+  const doc = sharedDomParser.parseFromString(raw, 'text/html')
 
   if (options.worktreePath) {
     resolveLocalImages(doc, options.worktreePath, options.fileDir)
@@ -137,6 +154,7 @@ function renderMarkdownUncached(text: string, options: RenderOptions): string {
   linkifyFilePaths(doc)
   titleLinks(doc)
   decorateCodeBlocks(doc)
+  wrapTables(doc)
 
   return doc.body.innerHTML
 }

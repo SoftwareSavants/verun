@@ -100,11 +100,11 @@ export const StepList: Component<Props> = (props) => {
 
   return (
     <Show when={stepList().length > 0}>
-      <div class="border-t border-border bg-surface-1 px-3 py-1.5 max-h-48 flex flex-col min-h-0">
+      <div class="shrink-0 min-w-0 overflow-hidden border-t-1 border-t-solid border-t-border bg-surface-1 px-3 py-1.5 max-h-48 flex flex-col min-h-0">
         <div class="flex items-center justify-between mb-1">
           <span class="text-[10px] text-text-dim font-medium uppercase tracking-wider">Next Steps</span>
         </div>
-        <div class="flex-1 overflow-y-auto min-h-0">
+        <div class="flex-1 overflow-y-auto min-h-0 min-w-0">
           <For each={stepList()}>
           {(step, i) => {
             const isEditing = () => editingId() === step.id
@@ -116,13 +116,13 @@ export const StepList: Component<Props> = (props) => {
               <div
                 data-step-id={step.id}
                 class={clsx(
-                  'group flex gap-1 px-1.5 py-1 rounded text-xs relative transition-colors',
+                  'group flex gap-1 min-w-0 px-1.5 py-1 rounded text-xs relative transition-colors',
                   isEditing() ? 'items-start' : 'items-center',
                   dragging() === i() && 'opacity-40',
-                  dropTarget() === i() && dragging() !== null && dragging() !== i() && 'border-t-2 border-accent',
+                  dropTarget() === i() && dragging() !== null && dragging() !== i() && 'border-t-2 border-t-solid border-t-accent',
                   !isEditing() && 'hover:bg-surface-2',
                   isEditing() && 'bg-surface-2 ring-1 ring-accent/40',
-                  !isEditing() && step.armed && 'shadow-[inset_2px_0_0_0_#2d6e4f]',
+                  !isEditing() && step.armed && 'shadow-[inset_2px_0_0_0_var(--accent)]',
                 )}
                 style={!isEditing() ? { height: `${ROW_HEIGHT}px` } : undefined}
                 onMouseDown={(e) => {

@@ -1,10 +1,11 @@
+import { createMemo, createRoot } from 'solid-js'
 import { clearsPendingApprovals } from '../lib/sessionActivity'
 import { createStore, produce, reconcile, unwrap } from 'solid-js/store'
 import { listen } from '@tauri-apps/api/event'
 import type { OutsideSession, Session, SessionOutputEvent, SessionStatusEvent, OutputItem, AttachmentRef, ToolApprovalRequest, PolicyAutoApprovedEvent, AutoModeUnavailableEvent, RateLimitInfo, McpServerStatus, Step, AccountSelection, AgentType, TaskWithSession } from '../types'
 import { setSessionMcpServers } from './mcpServers'
 import { addToast } from './ui'
-import { setTasks } from './tasks'
+import { setTasks, taskById } from './tasks'
 import { addStep, dequeueArmedStep, disarmAllSteps, clearSteps, restoreStep } from './steps'
 import * as ipc from '../lib/ipc'
 import { notifyAccountError } from '../lib/accountErrors'
@@ -63,11 +64,36 @@ function seedSessionAggregates(session: Session) {
  * / session-removed events cover the common case, but a missed event (e.g. the
  * user was on another desktop) would leave the sidebar stale until reload.
  */
+let focusRefreshAttached = false
+let focusRefreshInFlight = false
+
 export function initSessionWindowFocusRefresh(): void {
+  if (focusRefreshAttached) return
+  focusRefreshAttached = true
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') return
+    if (document.visibilityState !== 'visible' || focusRefreshInFlight) return
     const taskIds = Array.from(new Set(sessions.map(s => s.taskId)))
-    for (const tid of taskIds) loadSessions(tid)
+      .filter(tid => !taskById(tid)?.archived)
+    if (taskIds.length === 0) return
+    focusRefreshInFlight = true
+    void Promise.all(
+      taskIds.map(tid => ipc.listSessions(tid).then(list => [tid, list] as const).catch(() => null)),
+    ).then((results) => {
+      const byTask = new Map<string, Session[]>()
+      for (const entry of results) {
+        if (entry) byTask.set(entry[0], entry[1])
+      }
+      if (byTask.size === 0) return
+      setSessions(prev => [
+        ...prev.filter(s => !byTask.has(s.taskId)),
+        ...Array.from(byTask.values()).flat(),
+      ])
+      for (const list of byTask.values()) {
+        for (const s of list) seedSessionAggregates(s)
+      }
+    }).finally(() => {
+      focusRefreshInFlight = false
+    })
   })
 }
 
@@ -476,11 +502,28 @@ export function tryDrainSteps(sessionId: string) {
   }
 }
 
+const EMPTY_SESSIONS: Session[] = []
+
+const sessionIndex = createRoot(() => createMemo(() => {
+  const byId = new Map<string, Session>()
+  const byTask = new Map<string, Session[]>()
+  for (const s of sessions) {
+    if (!byId.has(s.id)) byId.set(s.id, s)
+    let list = byTask.get(s.taskId)
+    if (!list) {
+      list = []
+      byTask.set(s.taskId, list)
+    }
+    list.push(s)
+  }
+  return { byId, byTask }
+}))
+
 export const sessionsForTask = (taskId: string) =>
-  sessions.filter(s => s.taskId === taskId)
+  sessionIndex().byTask.get(taskId) ?? EMPTY_SESSIONS
 
 export const sessionById = (id: string) =>
-  sessions.find(s => s.id === id)
+  sessionIndex().byId.get(id)
 
 /** Sessions already told that Claude's auto mode isn't available to them. */
 const toldAutoModeUnavailable = new Set<string>()

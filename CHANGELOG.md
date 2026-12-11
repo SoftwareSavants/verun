@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Chat pane horizontal overflow fixed across `Layout`, `TaskPanel`, `ChatView`, `StepList`, `TurnFoldRow`, and `MessageInput`, with scrollable markdown tables, portaled composer popovers (usage, tool policy, MCP), and explicit UnoCSS borders
+- One-step **Add Project** dialog replaces the slow native Finder modal with the keyboard-driven `PathAutocomplete` folder picker (with inline Finder fallback, tilde expansion in Rust, `.verun.json` auto-loading, optional group picker, and compact scripts/auto-detect controls), skipping redundant setup popups after GitHub clones that already include `.verun.json`
+- Startup, switching, and streaming performance optimizations: kept Sidebar/TaskPanel mounted across Settings/Archived toggles, lazy-loaded `FileViewer`/secondary dialogs (~1 MB smaller startup chunk), skipped archived tasks and redundant `checkGithub` calls during git/session refresh, indexed `projectById`/`sessionById`/`sessionsForTask`, O(W) work-log retry detection, parallel CLI probing, bounded untracked/preview file reads, and SQLite `synchronous=NORMAL` + `sessions(resume_session_id)` index
+
 ## 0.19.0 - 2026-12-07
 
 - Centered command-palette modals for both **New task** (`⌘N`) and the task **`+` (New session)** button, with Esc/backdrop dismiss keeping drafts intact

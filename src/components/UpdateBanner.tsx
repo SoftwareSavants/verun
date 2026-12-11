@@ -22,7 +22,7 @@ export const UpdateToast: Component = () => {
 
   return (
     <Show when={visible()}>
-      <div class="pointer-events-auto rounded-xl border border-border shadow-xl bg-surface-2/90 backdrop-blur-sm p-3.5 min-w-64 max-w-sm animate-slide-in">
+      <div class="pointer-events-auto rounded-xl ring-1 ring-border shadow-xl bg-surface-2/90 backdrop-blur-sm p-3.5 min-w-64 max-w-sm animate-slide-in">
 
         <Show when={updateError()}>
           {(err) => (

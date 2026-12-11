@@ -121,15 +121,21 @@ function ensureKey(taskId: string) {
   }
 }
 
+const githubCheckedTasks = new Set<string>()
+
 async function refreshLocal(taskId: string): Promise<void> {
+  const needGithub = !githubCheckedTasks.has(taskId)
   const [status, commits, branchStatus, github] = await Promise.all([
     ipc.getGitStatus(taskId).catch(() => null),
     ipc.getBranchCommits(taskId).catch(() => [] as BranchCommit[]),
     ipc.getBranchStatus(taskId).catch(() => [0, 0, 0] as [number, number, number]),
-    ipc.checkGithub(taskId).catch(() => null),
+    needGithub
+      ? ipc.checkGithub(taskId).catch(() => null)
+      : Promise.resolve(gitStates[taskId]?.github ?? null),
   ])
 
   if (!gitStates[taskId]) return
+  if (needGithub) githubCheckedTasks.add(taskId)
 
   // Use reconcile so individual file / commit object references are preserved
   // across refreshes when their identifiers (path / hash) match. This stops
@@ -172,7 +178,8 @@ export async function refreshTaskGit(
   taskId: string,
   opts: RefreshOpts = {},
 ): Promise<void> {
-  if (taskById(taskId)?.isGit === false) return
+  const task = taskById(taskId)
+  if (task?.isGit === false || task?.archived) return
   const { local = true, remote = false, force = false } = opts
 
   ensureKey(taskId)
@@ -233,6 +240,7 @@ export function invalidateRemote(taskId: string): void {
 /** Remove a task's state entirely (on task deletion). */
 export function clearTaskGitState(taskId: string): void {
   remoteTrackedTasks.delete(taskId)
+  githubCheckedTasks.delete(taskId)
   lastLocalStart.delete(taskId)
   const trailing = localTrailingTimers.get(taskId)
   if (trailing) clearTimeout(trailing)

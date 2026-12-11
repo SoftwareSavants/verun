@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach, beforeEach, vi } from 'vitest'
-import { render, cleanup, fireEvent } from '@solidjs/testing-library'
+import { render, cleanup, fireEvent, screen } from '@solidjs/testing-library'
 
 vi.mock('../lib/ipc', () => ({}))
 
@@ -30,31 +30,31 @@ describe('McpStatusChip', () => {
 
   test('the list separates failed from not signed in, with connector names', () => {
     setSessionMcpServers('m4', [{ name: 'moyasar', status: 'failed', error: 'No endpoint' }, ...connectors])
-    const { getByRole, container } = render(() => <McpStatusChip sessionId="m4" />)
-    fireEvent.click(getByRole('button', { name: /MCP/ }))
-    const t = container.textContent ?? ''
+    render(() => <McpStatusChip sessionId="m4" />)
+    fireEvent.click(screen.getByRole('button', { name: /MCP/ }))
+    const t = document.body.textContent ?? ''
     expect(t).toContain('Failed')
     expect(t).toContain('No endpoint')
-    expect(getByRole('button', { name: 'Reconnect moyasar' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Reconnect moyasar' })).toBeTruthy()
     // Optional connectors fold into one line until asked for.
     expect(t).toContain('Not signed in')
     expect(t).toContain('3 servers')
     expect(t).not.toContain('Google Drive')
-    fireEvent.click(getByRole('button', { name: 'Show servers not signed in' }))
-    expect(container.textContent).toContain('Google Drive')
-    expect(getByRole('button', { name: 'Sign in to Attio' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Show servers not signed in' }))
+    expect(document.body.textContent).toContain('Google Drive')
+    expect(screen.getByRole('button', { name: 'Sign in to Attio' })).toBeTruthy()
   })
 
   test('hiding servers is remembered and can be undone', () => {
     setSessionMcpServers('m5', connectors)
-    const { getByRole, container } = render(() => <McpStatusChip sessionId="m5" />)
-    fireEvent.click(getByRole('button', { name: /MCP/ }))
-    fireEvent.click(getByRole('button', { name: 'Hide all not signed in' }))
+    render(() => <McpStatusChip sessionId="m5" />)
+    fireEvent.click(screen.getByRole('button', { name: /MCP/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Hide all not signed in' }))
     // Down to a bare icon, still there to bring them back.
-    expect(getByRole('button', { name: /MCP/ }).textContent).toBe('')
-    expect(container.textContent).toContain('3 hidden')
+    expect(screen.getByRole('button', { name: /MCP/ }).textContent).toBe('')
+    expect(document.body.textContent).toContain('3 hidden')
     expect(JSON.parse(localStorage.getItem('verun:mcpHidden') ?? '[]')).toHaveLength(3)
-    fireEvent.click(getByRole('button', { name: 'Show hidden' }))
-    expect(getByRole('button', { name: /MCP/ }).textContent).toContain('3 MCP sign-ins')
+    fireEvent.click(screen.getByRole('button', { name: 'Show hidden' }))
+    expect(screen.getByRole('button', { name: /MCP/ }).textContent).toContain('3 MCP sign-ins')
   })
 })

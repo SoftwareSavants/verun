@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
+use std::str::FromStr;
 use sqlx::FromRow;
 use tauri_plugin_sql::{Migration, MigrationKind};
 use tokio::sync::mpsc;
@@ -338,6 +339,14 @@ pub fn migrations() -> Vec<Migration> {
                 WHERE output_lines.session_id = sessions.id
                 ORDER BY id DESC LIMIT 1
             );
+        "#,
+        kind: MigrationKind::Up,
+    },
+    Migration {
+        version: 28,
+        description: "index sessions resume_session_id for fast lookups",
+        sql: r#"
+            CREATE INDEX IF NOT EXISTS idx_sessions_resume_id ON sessions(resume_session_id);
         "#,
         kind: MigrationKind::Up,
     }]
@@ -856,6 +865,9 @@ fn log_refcount_err(label: &str, result: Result<(), String>) {
 }
 
 pub(crate) fn usage_delta_from_output_line(line: &str) -> SessionUsageDelta {
+    if !line.contains("turnEnd") {
+        return SessionUsageDelta::default();
+    }
     let v: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => return SessionUsageDelta::default(),
@@ -2308,15 +2320,15 @@ pub async fn get_audit_log(
 pub async fn connect(app_data_dir: &std::path::Path) -> Result<SqlitePool, String> {
     let db_path = app_data_dir.join("verun.db");
     let url = format!("sqlite:{}?mode=rwc", db_path.display());
-    let pool = SqlitePool::connect(&url)
+    let opts = SqliteConnectOptions::from_str(&url)
+        .map_err(|e| format!("Invalid SQLite URL: {e}"))?
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-16000");
+    let pool = SqlitePool::connect_with(opts)
         .await
         .map_err(|e| format!("Failed to connect to SQLite: {e}"))?;
-
-    // Enable WAL mode for better concurrent read/write performance
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(&pool)
-        .await
-        .map_err(|e| format!("Failed to set WAL mode: {e}"))?;
 
     let backfill_pool = pool.clone();
     tokio::spawn(async move {
@@ -2461,7 +2473,7 @@ pub(crate) mod tests {
     #[test]
     fn migration_versions_are_sequential() {
         let m = migrations();
-        assert_eq!(m.len(), 27);
+        assert_eq!(m.len(), 28);
         for (i, mig) in m.iter().enumerate() {
             assert_eq!(
                 mig.version,

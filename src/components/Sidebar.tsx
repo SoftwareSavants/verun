@@ -53,7 +53,7 @@ import {
   setShowArchived,
   isTaskUnread,
   clearTaskIndicators,
-  setAddProjectPath,
+  pickAndAddProject,
   setShowBtsBuilder,
   setShowCloneRepo,
   isTaskWindowed,
@@ -83,7 +83,6 @@ import {
   ChevronRight,
 } from "lucide-solid";
 import { clsx } from "clsx";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import * as ipc from "../lib/ipc";
 import { ExternalLink, GitBranch } from "lucide-solid";
@@ -204,26 +203,26 @@ export const Sidebar: Component = () => {
     }),
   );
 
-  // Load tasks for all projects on mount / when projects change
+  // Load tasks for projects not yet fetched (avoids duplicate startup IPC when App.tsx already loaded them).
+  const loadedProjects = new Set<string>()
   createEffect(
     on(
-      () => projects.length,
-      () => {
-        for (const p of projects) {
-          loadTasks(p.id);
+      () => projects.map(p => p.id),
+      (ids) => {
+        for (const pid of ids) {
+          if (loadedProjects.has(pid)) continue
+          loadedProjects.add(pid)
+          loadTasks(pid)
         }
       },
     ),
   );
 
-  // Load sessions + git state only for tasks that are newly in the list. A
-  // prior version re-fired the whole loop on any length change, which made a
-  // single task insert spawn ~10 git subprocesses per existing task in
-  // parallel — enough to exhaust the macOS 256 FD ceiling while
-  // `ipc.createTask` was trying to spawn its own `git check-ref-format`.
+  // Load sessions + git state only for newly added active (non-archived) tasks.
+  // Skipping archived tasks avoids spawning hundreds of git subprocesses at startup.
   createEffect(
     on(
-      () => tasks.map(t => t.id),
+      () => tasks.filter(t => !t.archived).map(t => t.id),
       (currIds, prevIds) => {
         for (const id of newTaskIds(prevIds, currIds)) {
           loadSessions(id);
@@ -515,10 +514,7 @@ export const Sidebar: Component = () => {
               setContextMenu({
                 pos: { x: rect.left, y: rect.bottom + 4 },
                 items: buildAddProjectMenuItems({
-                  onAddExisting: async () => {
-                    const selected = await openDialog({ directory: true, multiple: false });
-                    if (selected) setAddProjectPath(selected as string);
-                  },
+                  onAddExisting: pickAndAddProject,
                   onCreateNew: () => setShowBtsBuilder(true),
                   onCloneRepo: () => setShowCloneRepo(true),
                   onQuickTask: () => { void openQuickTask() },
