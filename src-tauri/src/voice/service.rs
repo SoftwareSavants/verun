@@ -24,7 +24,7 @@ use super::engine::{Engine, ModelLoader};
 use super::hold::{FnSystemAction, HoldAction, HoldKey};
 use super::models::{self, DownloadError, Fetch, ModelStatus};
 use super::session::{
-    Capture, Dictation, EndOutcome, PendingTake, TakeRef, VoiceError, VoiceState, MIN_HOLD,
+    Capture, Dictation, EndOutcome, PendingTake, TakeRef, VoiceError, VoiceState,
 };
 use crate::db;
 
@@ -36,7 +36,12 @@ pub const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64
 /// for a window that has closed go here.
 pub const MAIN_WINDOW: &str = "main";
 
+/// Synthetic target window label used when the user holds the dictation key
+/// while an external (non-Verun) application is focused.
+pub const EXTERNAL_WINDOW: &str = "__external__";
+
 pub const KEY_ENABLED: &str = "voice.enabled";
+pub const KEY_GLOBAL_ENABLED: &str = "voice.global_enabled";
 pub const KEY_LANGUAGE: &str = "voice.language";
 pub const KEY_HOLD_KEY: &str = "voice.hold_key";
 
@@ -48,6 +53,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoiceSettings {
     pub enabled: bool,
+    pub global_enabled: bool,
     pub language: Language,
     pub hold_key: HoldKey,
 }
@@ -56,6 +62,7 @@ impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            global_enabled: true,
             language: Language::En,
             hold_key: HoldKey::default(),
         }
@@ -65,19 +72,26 @@ impl Default for VoiceSettings {
 impl VoiceSettings {
     /// The `app_meta` rows that store these settings.
     #[cfg(test)]
-    pub fn to_meta(self) -> [(&'static str, String); 3] {
+    pub fn to_meta(self) -> [(&'static str, String); 4] {
         [
             (KEY_ENABLED, self.enabled.to_string()),
+            (KEY_GLOBAL_ENABLED, self.global_enabled.to_string()),
             (KEY_LANGUAGE, self.language.code().to_string()),
             (KEY_HOLD_KEY, hold_key_name(self.hold_key)),
         ]
     }
 
     /// Missing or unreadable values keep their default.
-    pub fn from_meta(enabled: Option<&str>, language: Option<&str>, hold_key: Option<&str>) -> Self {
+    pub fn from_meta(
+        enabled: Option<&str>,
+        global_enabled: Option<&str>,
+        language: Option<&str>,
+        hold_key: Option<&str>,
+    ) -> Self {
         let d = Self::default();
         Self {
             enabled: enabled.map_or(d.enabled, |v| v == "true"),
+            global_enabled: global_enabled.map_or(d.global_enabled, |v| v == "true"),
             language: language.and_then(Language::from_code).unwrap_or(d.language),
             hold_key: hold_key.and_then(parse_hold_key).unwrap_or(d.hold_key),
         }
@@ -97,15 +111,23 @@ fn parse_hold_key(name: &str) -> Option<HoldKey> {
 }
 
 pub async fn load_settings(pool: &SqlitePool) -> VoiceSettings {
-    let mut values: [Option<String>; 3] = Default::default();
-    for (slot, key) in values.iter_mut().zip([KEY_ENABLED, KEY_LANGUAGE, KEY_HOLD_KEY]) {
+    let mut values: [Option<String>; 4] = Default::default();
+    for (slot, key) in values
+        .iter_mut()
+        .zip([KEY_ENABLED, KEY_GLOBAL_ENABLED, KEY_LANGUAGE, KEY_HOLD_KEY])
+    {
         *slot = db::read_meta(pool, key).await.unwrap_or_else(|e| {
             eprintln!("[verun][voice] reading {key} failed: {e}");
             None
         });
     }
-    let [enabled, language, hold_key] = values;
-    VoiceSettings::from_meta(enabled.as_deref(), language.as_deref(), hold_key.as_deref())
+    let [enabled, global_enabled, language, hold_key] = values;
+    VoiceSettings::from_meta(
+        enabled.as_deref(),
+        global_enabled.as_deref(),
+        language.as_deref(),
+        hold_key.as_deref(),
+    )
 }
 
 pub async fn save_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<(), String> {
@@ -149,6 +171,7 @@ pub fn language_status(models_dir: Option<&Path>) -> Vec<LanguageStatus> {
 pub struct VoiceStatus {
     pub supported: bool,
     pub enabled: bool,
+    pub global_enabled: bool,
     pub language: Language,
     pub hold_key: HoldKey,
     pub accessibility: bool,
@@ -166,6 +189,7 @@ pub fn unsupported_status() -> VoiceStatus {
     VoiceStatus {
         supported: false,
         enabled: settings.enabled,
+        global_enabled: settings.global_enabled,
         language: settings.language,
         hold_key: settings.hold_key,
         accessibility: false,
@@ -308,9 +332,6 @@ struct Inner<C: Capture> {
     /// The id of the last take the hold key began. Hold-key ends and cancels
     /// only touch the recording take when it is this one.
     hold_take: Option<u64>,
-    /// A hold armed in a window with no target: its window and key-down time.
-    /// It opened no microphone; a deliberate one gets a notice on release.
-    untargeted_hold: Option<(String, Instant)>,
     /// Take id -> the draft it is for, until its terminal event carries it.
     drafts: HashMap<u64, String>,
 }
@@ -377,7 +398,6 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
                 worker: None,
                 shown: idle(),
                 hold_take: None,
-                untargeted_hold: None,
                 drafts: HashMap::new(),
             }),
             events,
@@ -431,15 +451,15 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
         lock(&self.inner).settings.hold_key = key;
     }
 
+    pub fn set_global_enabled(&self, global_enabled: bool) {
+        lock(&self.inner).settings.global_enabled = global_enabled;
+    }
+
     /// Disabling cancels any take and unloads the model.
     pub fn set_enabled(&self, enabled: bool) {
         let mut inner = lock(&self.inner);
         inner.settings.enabled = enabled;
         if !enabled {
-            // Its release will never come (the listener goes) and the Reset's
-            // Cancel arrives disabled: forget it, or it would swallow the end
-            // of the first hold after dictation is back on.
-            inner.untargeted_hold = None;
             if let Some(worker) = &inner.worker {
                 let _ = worker.send(Job::Unload);
             }
@@ -449,23 +469,21 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
 
     /// Hold-key path. Ignored while disabled; begin errors become `voice-error`.
     /// `End` and `Cancel` only act on a take the hold key began, so they never
-    /// touch a take started with the mic button. A hold in a window with no
-    /// target opens no microphone; released after `MIN_HOLD` with no other key
-    /// pressed, it emits `NoTarget` for that window (no take, so no protocol).
+    /// touch a take started with the mic button. Works anywhere in Verun (even
+    /// without a mounted chat composer — focused inputs, terminals, dialogs) and
+    /// outside Verun when `window == EXTERNAL_WINDOW`.
     pub fn hold(&self, action: HoldAction, now: Instant) {
         if !self.settings().enabled {
             return;
         }
         match action {
             HoldAction::Begin { window, down_at } => {
-                let draft = lock(&self.targets).get(&window).cloned();
-                // A new hold replaces any no-composer hold whose end was missed.
-                lock(&self.inner).untargeted_hold = None;
-                let Some(draft) = draft else {
-                    lock(&self.inner).untargeted_hold = Some((window, down_at));
-                    return;
+                let draft = if window == EXTERNAL_WINDOW {
+                    None
+                } else {
+                    lock(&self.targets).get(&window).cloned()
                 };
-                if let Err(error) = self.begin_take(window.clone(), Some(draft), down_at, true) {
+                if let Err(error) = self.begin_take(window.clone(), draft, down_at, true) {
                     self.events.error(ErrorPayload {
                         window: Some(window),
                         take: None,
@@ -476,22 +494,13 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
             }
             HoldAction::End => {
                 let mut inner = lock(&self.inner);
-                if let Some((window, down_at)) = inner.untargeted_hold.take() {
-                    if now.saturating_duration_since(down_at) >= MIN_HOLD {
-                        self.events.error(ErrorPayload {
-                            window: Some(window),
-                            take: None,
-                            error: VoiceError::NoTarget,
-                            draft: None,
-                        });
-                    }
-                } else if Self::hold_take_recording(&inner) {
+                if Self::hold_take_recording(&inner) {
                     self.end_locked(&mut inner, now);
                 }
             }
             HoldAction::Cancel => {
                 let mut inner = lock(&self.inner);
-                if inner.untargeted_hold.take().is_none() && Self::hold_take_recording(&inner) {
+                if Self::hold_take_recording(&inner) {
                     self.cancel_locked(&mut inner);
                 }
             }
@@ -552,9 +561,6 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
     /// the window is destroyed, before a new window can reuse the label.
     pub fn window_closed(&self, label: &str) {
         let mut inner = lock(&self.inner);
-        if inner.untargeted_hold.as_ref().is_some_and(|(w, _)| w == label) {
-            inner.untargeted_hold = None;
-        }
         if inner.dictation.recording().is_some_and(|t| t.window == label) {
             self.cancel_locked(&mut inner);
         }
@@ -599,6 +605,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
         VoiceStatus {
             supported: SUPPORTED,
             enabled: settings.enabled,
+            global_enabled: settings.global_enabled,
             language: settings.language,
             hold_key: settings.hold_key,
             accessibility,
@@ -816,10 +823,10 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
         self.show_state(&mut inner);
     }
 
-    /// The window a transcript for `window` goes to: the main window once
-    /// `window` has closed, so the text is not lost.
+    /// The window a transcript for `window` goes to: external takes stay on
+    /// `EXTERNAL_WINDOW`, otherwise the main window once `window` has closed.
     fn deliver_to(&self, window: &str) -> String {
-        if (self.window_exists)(window) {
+        if window == EXTERNAL_WINDOW || (self.window_exists)(window) {
             window.to_string()
         } else {
             MAIN_WINDOW.to_string()
@@ -1504,26 +1511,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_hold_in_a_window_with_no_composer_opens_no_mic_and_notices_a_deliberate_hold() {
-        let r = rig(Script::default(), Opts::default());
+    fn a_hold_in_a_window_with_no_composer_still_records_and_transcribes() {
+        let r = rig(Script::texts(&["in terminal"]), Opts::default());
         let t0 = Instant::now();
         r.core.set_target("editor", None);
-        // Held past the arming delay, released after MIN_HOLD with no other key.
+        // Held past the arming delay, released after MIN_HOLD — works anywhere in Verun.
         r.core.hold(begin_hold("editor", t0), t0 + ms(150));
-        assert_eq!(r.cap.starts(), 0);
-        assert!(r.rec.all().is_empty());
-        r.core.hold(HoldAction::End, t0 + MIN_HOLD);
-        assert_eq!(r.cap.starts(), 0);
-        assert_eq!(r.rec.all(), vec![Ev::Error(Some("editor".into()), None, VoiceError::NoTarget)]);
+        assert_eq!(r.cap.starts(), 1);
+        r.core.hold(HoldAction::End, t0 + crate::voice::session::MIN_HOLD);
+        r.core.flush();
+        assert_eq!(r.rec.transcripts(), vec![tr("editor", 1, 1, "in terminal")]);
         assert_eq!(serde_json::to_value(VoiceError::NoTarget).unwrap(), "no-target");
+    }
+
+    #[test]
+    fn external_take_delivers_transcript_to_external_window() {
+        let r = rig(Script::texts(&["outside"]), Opts::default());
+        r.close_window(EXTERNAL_WINDOW);
+        let t0 = Instant::now();
+        r.core.hold(begin_hold(EXTERNAL_WINDOW, t0), t0 + ms(150));
+        r.core.hold(HoldAction::End, t0 + ms(600));
+        r.core.flush();
+        assert_eq!(r.rec.transcripts(), vec![tr(EXTERNAL_WINDOW, 1, 1, "outside")]);
     }
 
     #[test]
     fn a_no_composer_hold_cut_off_by_disabling_does_not_swallow_the_next_release() {
         let r = rig(Script::texts(&["kept"]), Opts::default());
         let t0 = Instant::now();
-        // Fn held in Settings, then dictation switched off mid-hold: the
-        // listener goes, so its release never comes; its Reset arrives disabled.
         r.core.hold(begin_hold("settings", t0), t0 + ms(150));
         r.core.set_enabled(false);
         r.core.hold(HoldAction::Cancel, t0 + ms(200));
@@ -1533,55 +1548,43 @@ pub(crate) mod tests {
         r.core.hold(HoldAction::End, t1 + ms(600));
         assert_ne!(r.core.state(), VoiceState::Recording, "the mic stayed open");
         r.core.flush();
-        assert_eq!(r.rec.transcripts(), vec![tr("main", 1, 1, "kept")]);
+        assert_eq!(r.rec.transcripts(), vec![tr("main", 2, 1, "kept")]);
         assert!(r.rec.errors().is_empty(), "{:?}", r.rec.errors());
     }
 
     #[test]
-    fn a_targeted_hold_replaces_a_leftover_no_composer_hold() {
+    fn a_short_or_interrupted_hold_with_no_composer_drops_cleanly() {
         let r = rig(Script::default(), Opts::default());
         let t0 = Instant::now();
-        // A Begin with no End or Cancel in between (a missed release).
-        r.core.hold(begin_hold("settings", t0), t0 + ms(150));
-        r.core.hold(begin_hold("main", t0 + ms(1000)), t0 + ms(1150));
-        r.core.hold(HoldAction::Cancel, t0 + ms(1400));
-        assert_eq!(r.rec.dropped(), vec![("main".into(), 1, DropReason::Cancelled)]);
-        assert!(r.rec.errors().is_empty());
-    }
-
-    #[test]
-    fn a_short_or_interrupted_hold_with_no_composer_shows_nothing() {
-        let r = rig(Script::default(), Opts::default());
-        let t0 = Instant::now();
-        // Never registered: no target either. Released before MIN_HOLD.
+        // Released before MIN_HOLD -> TooShort.
         r.core.hold(begin_hold("diff", t0), t0 + ms(150));
-        r.core.hold(HoldAction::End, t0 + MIN_HOLD - ms(1));
-        // Fn then an arrow after the arming delay.
+        r.core.hold(HoldAction::End, t0 + crate::voice::session::MIN_HOLD - ms(1));
+        // Fn then an arrow after the arming delay -> Cancelled.
         let t1 = t0 + ms(2000);
         r.core.hold(begin_hold("diff", t1), t1 + ms(150));
         r.core.hold(HoldAction::Cancel, t1 + ms(400));
         r.core.hold(HoldAction::End, t1 + ms(900));
-        assert_eq!(r.cap.starts(), 0);
-        assert!(r.rec.all().is_empty(), "{:?}", r.rec.all());
+        assert_eq!(
+            r.rec.dropped(),
+            vec![
+                ("diff".into(), 1, DropReason::TooShort),
+                ("diff".into(), 2, DropReason::Cancelled),
+            ]
+        );
+        assert!(r.rec.errors().is_empty(), "{:?}", r.rec.errors());
     }
 
     #[test]
-    fn a_window_whose_composer_went_away_or_closed_has_no_target() {
+    fn a_window_whose_composer_went_away_records_without_stale_draft() {
         let r = rig(Script::texts(&["hi"]), Opts::default());
         let t0 = Instant::now();
         r.core.set_target("task-9", Some("draft:task-9".into()));
         r.core.set_target("task-9", None);
         r.core.hold(begin_hold("task-9", t0), t0 + ms(150));
-        r.core.hold(HoldAction::Cancel, t0 + ms(200));
-        r.core.set_target("task-9", Some("draft:task-9".into()));
-        // What the runtime does when the window is destroyed.
-        r.core.set_target("task-9", None);
-        r.core.window_closed("task-9");
-        r.core.hold(begin_hold("task-9", t0 + ms(1000)), t0 + ms(1150));
-        assert_eq!(r.cap.starts(), 0);
-        // The mic button is not affected: it only exists where a composer is.
-        r.core.begin("task-9".into(), None, t0 + ms(2000)).unwrap();
-        assert_eq!(r.cap.starts(), 1);
+        r.core.hold(HoldAction::End, t0 + ms(600));
+        r.core.flush();
+        assert_eq!(r.rec.drafts(), vec![(1, None)]);
+        assert_eq!(r.rec.transcripts(), vec![tr("task-9", 1, 1, "hi")]);
     }
 
     fn some(d: &str) -> Option<String> {
@@ -2056,6 +2059,7 @@ pub(crate) mod tests {
 
         let s = VoiceSettings {
             enabled: true,
+            global_enabled: false,
             language: Language::Ar,
             hold_key: HoldKey::RightOption,
         };
@@ -2066,6 +2070,7 @@ pub(crate) mod tests {
         assert_eq!(db::read_meta(&pool, KEY_HOLD_KEY).await.unwrap().as_deref(), Some("right-option"));
         assert_eq!(db::read_meta(&pool, KEY_LANGUAGE).await.unwrap().as_deref(), Some("ar"));
         assert_eq!(db::read_meta(&pool, KEY_ENABLED).await.unwrap().as_deref(), Some("true"));
+        assert_eq!(db::read_meta(&pool, KEY_GLOBAL_ENABLED).await.unwrap().as_deref(), Some("false"));
 
         // Unreadable values fall back to their defaults.
         save_setting(&pool, KEY_LANGUAGE, "xx").await.unwrap();

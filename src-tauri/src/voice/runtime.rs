@@ -28,12 +28,14 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use super::catalog::{Language, ModelId};
 use super::hold::{HoldAction, HoldDetector, HoldKey, KeyEvent};
+use super::hud::{self, VOICE_HUD_WINDOW};
 use super::models::HttpFetch;
+use super::paste_macos;
 use super::service::{
     hold_key_name, load_settings, save_setting, unsupported_status, ErrorPayload, LevelCell,
     LevelPayload, MicPermission, ModelProgress, StatePayload, TakeDroppedPayload, Throttle,
-    TranscriptPayload, VoiceCore, VoiceEvents, VoiceStatus, KEY_ENABLED, KEY_HOLD_KEY,
-    KEY_LANGUAGE, SUPPORTED,
+    TranscriptPayload, VoiceCore, VoiceEvents, VoiceStatus, EXTERNAL_WINDOW, KEY_ENABLED,
+    KEY_GLOBAL_ENABLED, KEY_HOLD_KEY, KEY_LANGUAGE, SUPPORTED,
 };
 use super::session::{Capture, VoiceError, VoiceState};
 
@@ -46,12 +48,24 @@ pub struct TauriEvents(AppHandle);
 
 impl VoiceEvents for TauriEvents {
     fn state(&self, p: StatePayload) {
+        let external = p.window.as_deref() == Some(EXTERNAL_WINDOW);
+        if external && matches!(p.state, VoiceState::Recording | VoiceState::Transcribing) {
+            hud::show_hud(&self.0);
+        } else if p.state == VoiceState::Idle {
+            hud::hide_hud(&self.0);
+        }
         let _ = self.0.emit("voice-state", p);
     }
     fn level(&self, p: LevelPayload) {
         let _ = self.0.emit("voice-level", p);
     }
     fn transcript(&self, p: TranscriptPayload) {
+        if p.window == EXTERNAL_WINDOW && !p.text.trim().is_empty() {
+            let text = p.text.clone();
+            let _ = std::thread::Builder::new()
+                .name("voice-external-paste".into())
+                .spawn(move || paste_macos::paste_text_to_active_app(&text));
+        }
         let _ = self.0.emit("voice-transcript", p);
     }
     fn error(&self, p: ErrorPayload) {
@@ -297,6 +311,13 @@ impl VoiceService {
         let Some(rt) = &self.0 else { return unsupported_status() };
         rt.core.set_language(language);
         rt.persist(KEY_LANGUAGE, language.code().to_string());
+        rt.changed()
+    }
+
+    pub fn set_global_enabled(&self, enabled: bool) -> VoiceStatus {
+        let Some(rt) = &self.0 else { return unsupported_status() };
+        rt.core.set_global_enabled(enabled);
+        rt.persist(KEY_GLOBAL_ENABLED, enabled.to_string());
         rt.changed()
     }
 
@@ -563,7 +584,16 @@ impl<C: Capture + 'static, E: VoiceEvents> ControlState<C, E> {
                 // A deadline that passed before this event arms first.
                 let armed = self.detector.on_time(at);
                 self.core.hold(armed, at);
-                let focused = if ev == KeyEvent::HoldDown { focused() } else { None };
+                let focused = if ev == KeyEvent::HoldDown {
+                    focused().or_else(|| {
+                        self.core
+                            .settings()
+                            .global_enabled
+                            .then(|| EXTERNAL_WINDOW.to_string())
+                    })
+                } else {
+                    None
+                };
                 let action = self.detector.on_key(ev, focused, at);
                 self.core.hold(action, at);
             }
@@ -595,11 +625,11 @@ impl<C: Capture + 'static, E: VoiceEvents> ControlState<C, E> {
     }
 }
 
-/// Label of the focused Verun window, if any.
+/// Label of the focused Verun window, if any (ignoring the non-activating HUD).
 fn focused_window(app: &AppHandle) -> Option<String> {
     app.webview_windows()
         .into_iter()
-        .find(|(_, w)| w.is_focused().unwrap_or(false))
+        .find(|(label, w)| label != VOICE_HUD_WINDOW && w.is_focused().unwrap_or(false))
         .map(|(label, _)| label)
 }
 
@@ -837,6 +867,36 @@ mod tests {
         c.step(Some(Control::WindowClosed("b".into())), t0 + ms(50), main_window);
         c.step(None, t0 + ms(400), main_window);
         c.step(key(HoldUp, t0 + ms(500)), t0 + ms(500), main_window);
+        assert_eq!(r.cap.starts(), 0);
+        assert!(r.rec.all().is_empty());
+    }
+
+    #[test]
+    fn hold_outside_verun_records_for_external_when_global_enabled() {
+        let r = rig(Script::texts(&["from slack"]), Opts::default());
+        r.core.set_global_enabled(true);
+        let mut c = control(&r);
+        let t0 = Instant::now();
+        c.step(key(HoldDown, t0), t0, no_window);
+        c.step(None, t0 + ms(150), no_window);
+        assert_eq!(r.rec.states(), vec![rec_state(EXTERNAL_WINDOW, 1)]);
+        c.step(key(HoldUp, t0 + ms(400)), t0 + ms(400), no_window);
+        r.core.flush();
+        assert_eq!(
+            r.rec.transcripts(),
+            vec![(EXTERNAL_WINDOW.to_string(), 1, 1, "from slack".to_string())]
+        );
+    }
+
+    #[test]
+    fn hold_outside_verun_is_ignored_when_global_disabled() {
+        let r = rig(Script::texts(&["ignored"]), Opts::default());
+        r.core.set_global_enabled(false);
+        let mut c = control(&r);
+        let t0 = Instant::now();
+        c.step(key(HoldDown, t0), t0, no_window);
+        c.step(None, t0 + ms(200), no_window);
+        c.step(key(HoldUp, t0 + ms(500)), t0 + ms(500), no_window);
         assert_eq!(r.cap.starts(), 0);
         assert!(r.rec.all().is_empty());
     }

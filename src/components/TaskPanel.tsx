@@ -138,13 +138,13 @@ import { MessageInput } from "./MessageInput";
 import { NewSessionMenu } from "./NewSessionMenu";
 import { QuickOpen } from "./QuickOpen";
 import { RightPanel } from "./RightPanel";
-import { SessionTerminal } from "./SessionTerminal";
+const SessionTerminal = lazy(() => import("./SessionTerminal").then(m => ({ default: m.SessionTerminal })));
 import { AgentStrip } from "./AgentStrip";
-import { selectSettingsSection } from "./SettingsPage";
+import { selectSettingsSection } from "../store/settingsNav";
 import { SideQuestionPanel } from "./SideQuestionPanel";
 import { StepList } from "./StepList";
 import SvgIcon from "./SvgIcon";
-import { TerminalPanel } from "./TerminalPanel";
+const TerminalPanel = lazy(() => import("./TerminalPanel").then(m => ({ default: m.TerminalPanel })));
 
 function formatDuration(ms: number): string {
   const secs = Math.floor(ms / 1000);
@@ -1159,7 +1159,11 @@ export const TaskPanel: Component = () => {
                                   - otherwise its onMount only fires once and the
                                   visible PTY stays bound to the first session. */}
                               <Show when={selectedSessionId()} keyed>
-                                {(sid) => <SessionTerminal sessionId={sid} />}
+                                {(sid) => (
+                                  <Suspense>
+                                    <SessionTerminal sessionId={sid} />
+                                  </Suspense>
+                                )}
                               </Show>
                             </div>
                           </Show>
@@ -1311,11 +1315,13 @@ export const TaskPanel: Component = () => {
                     class="shrink-0 overflow-hidden"
                   >
                     <Show when={terminalMounted(t().id)}>
-                      <TerminalPanel
-                        taskId={t().id}
-                        startCommand={projectById(t().projectId)?.startCommand}
-                        autoStart={projectById(t().projectId)?.autoStart}
-                      />
+                      <Suspense>
+                        <TerminalPanel
+                          taskId={t().id}
+                          startCommand={projectById(t().projectId)?.startCommand}
+                          autoStart={projectById(t().projectId)?.autoStart}
+                        />
+                      </Suspense>
                     </Show>
                   </div>
                 </Show>

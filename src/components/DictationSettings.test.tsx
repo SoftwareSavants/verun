@@ -15,6 +15,7 @@ vi.mock('../lib/ipc', () => ({
   voiceStatus: vi.fn(),
   voiceSetTarget: vi.fn(),
   voiceSetEnabled: vi.fn(),
+  voiceSetGlobalEnabled: vi.fn(),
   voiceSetLanguage: vi.fn(),
   voiceSetHoldKey: vi.fn(),
   voiceDownloadModel: vi.fn(),
@@ -35,7 +36,7 @@ const CODES: Language[] = ['en', 'fr', 'es', 'ar', 'zh', 'hi', 'pt', 'ru', 'bn',
 function status(over: Partial<VoiceStatus> & { installed?: boolean } = {}): VoiceStatus {
   const { installed = true, ...rest } = over
   return {
-    supported: true, enabled: false, language: 'en', holdKey: 'fn', accessibility: true, fnSystemAction: 'none',
+    supported: true, enabled: false, globalEnabled: true, language: 'en', holdKey: 'fn', accessibility: true, fnSystemAction: 'none',
     microphone: 'granted', state: 'idle',
     models: [{ id: 'whisper-turbo', displayName: 'Whisper Turbo', installed, bytes: 574041195 }],
     languages: CODES.map(code => ({ code, model: 'whisper-turbo', installed })),
@@ -58,6 +59,7 @@ beforeEach(() => {
   listeners.clear()
   __resetVoiceForTests()
   vi.mocked(ipc.voiceSetEnabled).mockImplementation(async enabled => status({ enabled }))
+  vi.mocked(ipc.voiceSetGlobalEnabled).mockImplementation(async globalEnabled => status({ globalEnabled }))
   vi.mocked(ipc.voiceSetLanguage).mockImplementation(async language => status({ language }))
   vi.mocked(ipc.voiceSetHoldKey).mockImplementation(async holdKey => status({ holdKey }))
   vi.mocked(ipc.voiceDeleteModel).mockImplementation(async () => status({ installed: false }))

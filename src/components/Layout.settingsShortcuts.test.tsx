@@ -25,11 +25,13 @@ vi.mock('./CloneRepoDialog', () => ({ CloneRepoDialog: () => null }))
 vi.mock('./BtsBuilderDialog', () => ({ BtsBuilderDialog: () => null }))
 vi.mock('./TaskModelPickerHost', () => ({ TaskModelPickerHost: () => null }))
 vi.mock('./GlobalCommandPalette', () => ({ GlobalCommandPalette: () => null, setShowGlobalPalette: mocks.setShowGlobalPalette }))
-vi.mock('./SettingsPage', () => ({
-  SettingsPage: () => null,
+vi.mock('../store/settingsNav', () => ({
   setSettingsSaveRequested: vi.fn(),
   selectSettingsSection: mocks.selectSettingsSection,
   settingsSectionForShortcut: mocks.settingsSectionForShortcut,
+}))
+vi.mock('./SettingsPage', () => ({
+  SettingsPage: () => null,
 }))
 
 import { Layout } from './Layout'

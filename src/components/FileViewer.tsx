@@ -1,10 +1,10 @@
 import { isExternalFile } from '../lib/editorFilePath'
-import { Component, Switch, Match, Show, createSignal, createEffect, on } from 'solid-js'
+import { Component, Switch, Match, Show, Suspense, lazy, createSignal, createEffect, on } from 'solid-js'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { renderMarkdown, handleMarkdownLinkClick, getWorktreePath } from '../lib/markdown'
 import { Image, Film, Music, Eye, Code2, Loader2, AlertCircle } from 'lucide-solid'
-import { CodeEditor } from './CodeEditor'
-import { DiffEditor } from './DiffEditor'
+const CodeEditor = lazy(() => import('./CodeEditor').then(m => ({ default: m.CodeEditor })))
+const DiffEditor = lazy(() => import('./DiffEditor').then(m => ({ default: m.DiffEditor })))
 import { BreadcrumbBar } from './BreadcrumbBar'
 import { getPreviewType } from '../lib/fileTypes'
 import * as ipc from '../lib/ipc'
@@ -37,11 +37,13 @@ export const FileViewer: Component<Props> = (props) => {
 
   return (
     <Show when={!diffTab()} fallback={
-      <DiffEditor
-        taskId={props.taskId}
-        source={diffTab()!.diffSource!}
-        relativePath={diffTab()!.diffPath!}
-      />
+      <Suspense>
+        <DiffEditor
+          taskId={props.taskId}
+          source={diffTab()!.diffSource!}
+          relativePath={diffTab()!.diffPath!}
+        />
+      </Suspense>
     }>
     <Switch fallback={
       <div class="flex flex-col h-full min-h-0">
@@ -49,14 +51,20 @@ export const FileViewer: Component<Props> = (props) => {
           <BreadcrumbBar taskId={props.taskId} currentPath={resolvedPath()} />
         </div>
         <div class="flex-1 min-h-0 overflow-hidden">
-          <CodeEditor taskId={props.taskId} relativePath={resolvedPath()} />
+          <Suspense>
+            <CodeEditor taskId={props.taskId} relativePath={resolvedPath()} />
+          </Suspense>
         </div>
       </div>
     }>
       <Match when={isExternalFile(resolvedPath()) && !['image', 'video', 'audio', 'pdf'].includes(type())}>
         <div class="flex flex-col h-full min-h-0">
           <div class="text-xs text-text-muted px-3 py-2 truncate" title={resolvedPath()}>{resolvedPath()} · Read-only</div>
-          <div class="flex-1 min-h-0"><CodeEditor taskId={props.taskId} relativePath={resolvedPath()} /></div>
+          <div class="flex-1 min-h-0">
+            <Suspense>
+              <CodeEditor taskId={props.taskId} relativePath={resolvedPath()} />
+            </Suspense>
+          </div>
         </div>
       </Match>
       <Match when={type() === 'image'}>

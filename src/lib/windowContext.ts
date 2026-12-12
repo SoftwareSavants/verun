@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'solid-js'
 
-export type WindowType = 'main' | 'task'
+export type WindowType = 'main' | 'task' | 'voice-hud'
 
 export interface WindowContext {
   windowType: WindowType

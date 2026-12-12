@@ -4421,6 +4421,14 @@ pub async fn voice_set_enabled(app: AppHandle, enabled: bool) -> Result<VoiceSta
 }
 
 #[tauri::command]
+pub async fn voice_set_global_enabled(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<VoiceStatus, VoiceError> {
+    voice_blocking(app, move |v| v.set_global_enabled(enabled)).await
+}
+
+#[tauri::command]
 pub async fn voice_set_language(
     app: AppHandle,
     language: Language,

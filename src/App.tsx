@@ -4,6 +4,7 @@ import { parseWindowContext, WindowContextProvider } from './lib/windowContext'
 import { initListeners, loadInitialData, dismissSplash, checkCli, installContextMenu, initQuitListener, showQuitConfirm, closeQuitDialog } from './lib/appInit'
 import { Layout } from './components/Layout'
 import { TaskWindowShell } from './components/TaskWindowShell'
+import { VoiceHudWindow } from './components/VoiceHud'
 import { SelectionMenu } from './components/SelectionMenu'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import { WindowDialogs } from './components/WindowDialogs'
@@ -99,8 +100,13 @@ const MainApp: Component = () => {
 
 const App: Component = () => (
   <WindowContextProvider value={ctx}>
-    <Show when={ctx.windowType === 'main'} fallback={<TaskWindowShell />}>
-      <MainApp />
+    <Show
+      when={ctx.windowType !== 'voice-hud'}
+      fallback={<VoiceHudWindow />}
+    >
+      <Show when={ctx.windowType === 'main'} fallback={<TaskWindowShell />}>
+        <MainApp />
+      </Show>
     </Show>
   </WindowContextProvider>
 )

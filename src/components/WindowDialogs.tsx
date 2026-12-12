@@ -1,6 +1,7 @@
 import { Component } from 'solid-js'
 import { FileConflictDialog } from './FileConflictDialog'
 import { DictationSetupDialog } from './DictationSetupDialog'
+import { VoiceFloatingPill } from './VoiceHud'
 
 /**
  * The dialogs every window shell mounts (main and detached task windows), so a
@@ -10,5 +11,6 @@ export const WindowDialogs: Component = () => (
   <>
     <FileConflictDialog />
     <DictationSetupDialog />
+    <VoiceFloatingPill />
   </>
 )

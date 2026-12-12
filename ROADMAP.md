@@ -8,12 +8,12 @@ Track progress and discuss priorities in [Issues](https://github.com/SoftwareSav
 
 - **Multi-agent support** - run Codex, Antigravity, and other coding agents alongside Claude Code
 - **CLI parity** - full support for skills, slash commands, CLAUDE.md, AGENTS.md, and memory
-- **Code review on diffs** - leave comments directly on changed lines
-- **Idle LSP eviction** - stop language servers for inactive tasks to free memory, restart on focus
+- [X] **Code review on diffs** - leave comments directly on changed lines
+- [X] **Idle LSP eviction** - stop language servers for inactive tasks to free memory, restart on focus
 
 ## Planned
 
-- **Start command terminal + MCP integration** - surface errors from the project start command terminal and expose them via MCP so Claude can read logs, diagnose failures, and interact with the running process
+- [X] **Start command terminal + MCP integration** - surface errors from the project start command terminal and expose them via MCP so Claude can read logs, diagnose failures, and interact with the running process
 - **Better plan mode** - richer plan review and editing experience
 - **Customizable keybindings** - rebind any shortcut
 - **Error recovery** - guided messages instead of raw technical errors
@@ -25,7 +25,7 @@ Track progress and discuss priorities in [Issues](https://github.com/SoftwareSav
 Bigger bets we're thinking about but haven't committed to.
 
 - Mobile companion app
-- Voice mode
+- [X] Voice mode (inside Verun and system-wide on macOS)
 - Integrations (Linear, GitHub Issues, etc.)
 
 ## Accessibility

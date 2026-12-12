@@ -3,7 +3,7 @@ import { Toggle } from './Toggle'
 import { ConfirmDialog } from './ConfirmDialog'
 import { FnConflictHint, MIC_DENIED_HELP, ModelDownload, SMALL_BUTTON, stableKeys } from './DictationParts'
 import {
-  voiceStatus, openDictationSetup, refreshVoiceStatus, setDictationEnabled, setDictationLanguage,
+  voiceStatus, openDictationSetup, refreshVoiceStatus, setDictationEnabled, setDictationGlobalEnabled, setDictationLanguage,
   setDictationHoldKey, deleteDictationModel, requestMicrophone, openAccessibilitySettings, watchVoiceStatusOnFocus,
 } from '../store/voice'
 import { LANGUAGE_NAMES } from '../lib/voiceLanguages'
@@ -110,6 +110,18 @@ const Body: Component<{ status: VoiceStatus }> = (props) => {
             </select>
           </div>
           <FnConflictHint status={props.status} class="text-xs text-status-waiting -mt-2" />
+
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <div class="text-sm text-text-primary">Dictate outside Verun</div>
+              <div class="text-xs text-text-dim mt-0.5">Hold the key in any macOS app to transcribe and paste into the active field.</div>
+            </div>
+            <Toggle
+              label="Dictate outside Verun"
+              checked={props.status.globalEnabled}
+              onChange={(on) => void setDictationGlobalEnabled(on)}
+            />
+          </div>
         </div>
       </section>
 

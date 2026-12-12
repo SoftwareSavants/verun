@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Idle LSP eviction: automatically stops `tsgo` servers for inactive tasks after 5 minutes (skipping the focused task and detached task windows), restarts them transparently on focus, rebinds mounted `CodeEditor` views via a CodeMirror `Compartment`, and cleans up crashed clients on `lsp-exit`
+- Inline code review on diffs: click the review gutter `+` or **Comment** in `DiffEditor` (side-by-side or inline) to add, edit, or delete line/range review comments and batch-send them to the active chat composer with `@file` mentions
+- Start-command terminal + MCP integration: implemented `verun_app_restart` and `verun_app_send_input`, fixed exited Dev Server detection in `verun_app_start`/`verun_app_logs` with ANSI stripping + `exit_code`/`has_errors`/`error_lines`, synced MCP-managed Dev Servers live into `TerminalPanel`, and added a one-click **Fix** action on errored start-command tabs
+- Voice mode anywhere inside or outside Verun: hold-to-talk now works in any focused input, textarea, CodeMirror editor, or terminal across Verun (with an inline listening pill when outside a composer), plus system-wide macOS dictation into external apps via clipboard-preserving `Cmd+V` and a non-activating floating HUD (configurable in **Settings → Dictation → Dictate outside Verun**)
+- Startup bundle splitting: lazy-loaded `SettingsPage`, `AddProjectDialog`, `TerminalPanel`, `SessionTerminal`, `CodeEditor`, `DiffEditor`, `highlighter`, and `lsp` with vendor chunking (`xterm`, `cm-core`, `cm-lsp`, `cm-merge`, `solid`), cutting eager startup JS by ~38% (`index` chunk 1.95 MB → 693 KB)
+
 ## 0.20.0 - 2026-12-12
 
 - Terminal paste speed fixed: short-circuited macOS pasteboard image materialization/TIFF→PNG conversion when files or text win, cached repeated screenshot conversions by pasteboard change count, fast-pathed plain-text DOM pastes with zero IPC, decoupled PTY writes onto a dedicated FIFO writer thread (no DashMap lock hold or large-paste stall), and eliminated the 30 ms pre-emit sleep on idle PTY echoes (4 ms trailing coalesce)

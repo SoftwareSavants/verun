@@ -18,7 +18,7 @@ import { listen } from '@tauri-apps/api/event'
 import * as ipc from './ipc'
 import { openFilePinned } from '../store/editorView'
 import { markProblemsLoading, setProjectErrors } from '../store/problems'
-import { addToast, isTaskWindowed } from '../store/ui'
+import { addToast, isTaskWindowed, onSelectedTaskChange, selectedTaskId } from '../store/ui'
 import type { FileTreeChangedEvent } from '../types'
 
 interface LspMessagePayload {
@@ -53,15 +53,111 @@ const restartTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const starting = new Map<string, Promise<LSPClient>>()
 
 // Each live client is a tsgo LSP process plus a project-wide `tsgo --noEmit`.
-// Cap how many stay alive; the least recently used is stopped and restarts on
-// demand the next time an editor or the Problems panel needs it.
+// Cap how many stay alive AND evict inactive tasks after an idle timeout;
+// evicted servers restart transparently when their task is focused again.
 export const MAX_LIVE_LSP_CLIENTS = 2
+export const IDLE_LSP_EVICT_MS = 5 * 60_000
+export const IDLE_LSP_SWEEP_MS = 30_000
 const lspLru: string[] = []
+
+let activeTaskId: string | null = typeof selectedTaskId === 'function' ? selectedTaskId() : null
+// Timestamp when an inactive task's live LSP became idle.
+const idleSince = new Map<string, number>()
+// Worktree paths remembered for evicted tasks so focusing the task restarts tsgo.
+const evictedWorktrees = new Map<string, string>()
+// Subscribers notified when a task's LSPClient finishes initializing (so open
+// CodeEditors can reconfigure their LSP Compartment without recreating the view).
+const readyListeners = new Map<string, Set<(client: LSPClient) => void>>()
+let idleSweepTimer: ReturnType<typeof setInterval> | null = null
+
+export function onLspClientReady(
+  taskId: string,
+  cb: (client: LSPClient) => void,
+): () => void {
+  let set = readyListeners.get(taskId)
+  if (!set) {
+    set = new Set()
+    readyListeners.set(taskId, set)
+  }
+  set.add(cb)
+  return () => {
+    set!.delete(cb)
+    if (set!.size === 0) readyListeners.delete(taskId)
+  }
+}
+
+function notifyClientReady(taskId: string, client: LSPClient) {
+  const set = readyListeners.get(taskId)
+  if (!set) return
+  for (const cb of [...set]) {
+    try { cb(client) } catch { /* ignore subscriber error */ }
+  }
+}
+
+function ensureIdleSweep() {
+  if (idleSweepTimer || clients.size === 0) return
+  idleSweepTimer = setInterval(() => {
+    sweepIdleLspClients(Date.now())
+  }, IDLE_LSP_SWEEP_MS)
+}
+
+function maybeStopIdleSweep() {
+  if (clients.size === 0 && idleSweepTimer) {
+    clearInterval(idleSweepTimer)
+    idleSweepTimer = null
+  }
+}
+
+function sweepIdleLspClients(now: number) {
+  for (const taskId of [...clients.keys()]) {
+    if (taskId === activeTaskId || isTaskWindowed(taskId)) {
+      idleSince.delete(taskId)
+      continue
+    }
+    const since = idleSince.get(taskId)
+    if (since === undefined) {
+      idleSince.set(taskId, now)
+      continue
+    }
+    if (now - since >= IDLE_LSP_EVICT_MS) {
+      stopLspClient(taskId, { keepForRestart: true }).catch(() => {})
+    }
+  }
+  maybeStopIdleSweep()
+}
+
+/**
+ * Notify the LSP manager which task is currently focused in this window.
+ * Marks the outgoing task idle for background eviction and restarts an
+ * evicted server if the newly focused task previously had one running.
+ */
+export function setActiveLspTask(taskId: string | null) {
+  const prev = activeTaskId
+  if (prev && prev !== taskId && clients.has(prev) && !isTaskWindowed(prev)) {
+    idleSince.set(prev, Date.now())
+    ensureIdleSweep()
+  }
+  activeTaskId = taskId
+  if (!taskId) return
+  idleSince.delete(taskId)
+  if (!clients.has(taskId) && !starting.has(taskId)) {
+    const savedWorktree = evictedWorktrees.get(taskId)
+    if (savedWorktree) {
+      evictedWorktrees.delete(taskId)
+      getLspClient(taskId, savedWorktree).catch(() => {})
+    }
+  }
+}
+
+if (typeof onSelectedTaskChange === 'function') {
+  onSelectedTaskChange(setActiveLspTask)
+}
 
 function touchLsp(taskId: string) {
   const i = lspLru.indexOf(taskId)
   if (i >= 0) lspLru.splice(i, 1)
   lspLru.push(taskId)
+  if (taskId === activeTaskId) idleSince.delete(taskId)
 }
 
 function evictLspClients(keep: string) {
@@ -71,7 +167,7 @@ function evictLspClients(keep: string) {
     // A task open in its own window is that window's to manage.
     if (id === keep || isTaskWindowed(id)) continue
     live = live.filter(x => x !== id)
-    stopLspClient(id).catch(() => {})
+    stopLspClient(id, { keepForRestart: true }).catch(() => {})
   }
 }
 
@@ -454,8 +550,18 @@ async function startLspClient(taskId: string, worktreePath: string): Promise<LSP
 
   client.connect(createTauriTransport(taskId, workspaceFolders))
   clients.set(taskId, client)
+  evictedWorktrees.delete(taskId)
+  if (taskId !== activeTaskId && !isTaskWindowed(taskId)) {
+    idleSince.set(taskId, Date.now())
+  } else {
+    idleSince.delete(taskId)
+  }
+  ensureIdleSweep()
 
   await client.initializing
+
+  // Notify mounted CodeEditors so they can rebind their LSP Compartment.
+  notifyClientReady(taskId, client)
 
   // Mark loading so the Problems panel shows a spinner
   markProblemsLoading(taskId)
@@ -497,12 +603,16 @@ function scheduleProjectRecheck(taskId: string) {
   }, RECHECK_DEBOUNCE_MS))
 }
 
-/**
- * Stop and clean up the LSP client for a task.
- */
-export async function stopLspClient(taskId: string) {
+function teardownLocalClient(taskId: string, keepForRestart: boolean) {
   const lruIdx = lspLru.indexOf(taskId)
   if (lruIdx >= 0) lspLru.splice(lruIdx, 1)
+  idleSince.delete(taskId)
+  const wp = worktreePaths.get(taskId)
+  if (keepForRestart && wp) {
+    evictedWorktrees.set(taskId, wp)
+  } else if (!keepForRestart) {
+    evictedWorktrees.delete(taskId)
+  }
   const client = clients.get(taskId)
   if (client) {
     client.disconnect()
@@ -520,6 +630,14 @@ export async function stopLspClient(taskId: string) {
   const recheck = recheckTimers.get(taskId)
   if (recheck) clearTimeout(recheck)
   recheckTimers.delete(taskId)
+  maybeStopIdleSweep()
+}
+
+/**
+ * Stop and clean up the LSP client for a task.
+ */
+export async function stopLspClient(taskId: string, opts?: { keepForRestart?: boolean }) {
+  teardownLocalClient(taskId, Boolean(opts?.keepForRestart))
   ipc.tsgoCheckCancel(taskId).catch(() => {})
   await ipc.lspStop(taskId)
 }
@@ -528,7 +646,7 @@ export async function stopLspClient(taskId: string) {
  * Restart the LSP server for a task.
  */
 export async function restartLspServer(taskId: string) {
-  const worktreePath = worktreePaths.get(taskId)
+  const worktreePath = worktreePaths.get(taskId) ?? evictedWorktrees.get(taskId)
   if (!worktreePath) return
 
   // Go through stopLspClient so the transport's Tauri listener and all the
@@ -538,15 +656,15 @@ export async function restartLspServer(taskId: string) {
   await getLspClient(taskId, worktreePath)
 }
 
-// Surface LSP process crashes as long toasts. Rust emits `lsp-exit` when the
-// tsgo child closes stdout (abnormal or otherwise); if the client is still
-// connected from our perspective, treat that as a crash.
+// Surface LSP process crashes as long toasts and tear down the dead client so
+// the next getLspClient() call restarts cleanly instead of returning a zombie.
 interface LspExitPayload { taskId: string }
 listen<LspExitPayload>('lsp-exit', (event) => {
   const { taskId } = event.payload
   if (!clients.has(taskId)) return
+  teardownLocalClient(taskId, false)
   addToast(
-    'tsgo crashed — restart the task to recover',
+    'tsgo crashed — reopen or restart the LSP to recover',
     'error',
     { id: `lsp:${taskId}:crash`, duration: 10000 },
   )

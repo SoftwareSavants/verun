@@ -45,6 +45,8 @@ import {
   rejoinXterm,
   releaseXterm,
   MAX_LIVE_XTERMS,
+  terminalHasError,
+  terminalRecentOutput,
 } from './terminals'
 import { toasts, setToasts } from './ui'
 import type { PtyListEntry, PtyOutputEvent } from '../types'
@@ -607,5 +609,47 @@ describe('xterm lifecycle', () => {
     }
     expect(mounted.dispose).not.toHaveBeenCalled()
     releaseXterm('lc-mounted')
+  })
+})
+
+describe('MCP start-command sync & error surfacing', () => {
+  test('pty-spawned registers an MCP-started Dev Server and pty-closed removes it', async () => {
+    await initTerminalListeners()
+    const onSpawned = listenCallbacks.get('pty-spawned')
+    const onClosed = listenCallbacks.get('pty-closed')
+    expect(onSpawned).toBeDefined()
+    expect(onClosed).toBeDefined()
+
+    onSpawned!({
+      payload: { terminalId: 'mcp-dev-1', taskId: 't-1', name: 'Dev Server', isStartCommand: true },
+    })
+    const list = terminalsForTask('t-1')
+    expect(list.some(t => t.id === 'mcp-dev-1' && t.isStartCommand)).toBe(true)
+
+    onClosed!({ payload: { terminalId: 'mcp-dev-1', taskId: 't-1' } })
+    expect(terminalsForTask('t-1').some(t => t.id === 'mcp-dev-1')).toBe(false)
+  })
+
+  test('detects runtime/build errors in start-command output and strips ANSI', async () => {
+    await initTerminalListeners()
+    const onSpawned = listenCallbacks.get('pty-spawned')!
+    const onOutput = listenCallbacks.get('pty-output')!
+    onSpawned({
+      payload: { terminalId: 'dev-err', taskId: 't-1', name: 'Dev Server', isStartCommand: true },
+    })
+    registerXterm('dev-err', fakeXterm() as any, { fit: vi.fn() } as any)
+    expect(terminalHasError('dev-err')).toBe(false)
+
+    onOutput({
+      payload: {
+        terminalId: 'dev-err',
+        data: '\x1b[31mTypeError: Cannot read properties of undefined\x1b[0m\r\n',
+        seq: 60,
+        sequence: 1,
+      } satisfies PtyOutputEvent,
+    })
+    expect(terminalHasError('dev-err')).toBe(true)
+    expect(terminalRecentOutput('dev-err')).toContain('TypeError: Cannot read properties of undefined')
+    expect(terminalRecentOutput('dev-err')).not.toContain('\x1b[')
   })
 })

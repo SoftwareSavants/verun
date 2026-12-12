@@ -49,14 +49,24 @@ const uiMocks = vi.hoisted(() => ({ windowed: new Set<string>() }))
 vi.mock('../store/ui', () => ({
   addToast: vi.fn(),
   isTaskWindowed: (id: string) => uiMocks.windowed.has(id),
+  selectedTaskId: () => null,
+  onSelectedTaskChange: () => () => {},
 }))
 
 import * as ipc from './ipc'
-import { getLspClient, stopLspClient } from './lsp'
+import {
+  getLspClient,
+  stopLspClient,
+  setActiveLspTask,
+  onLspClientReady,
+  IDLE_LSP_EVICT_MS,
+  IDLE_LSP_SWEEP_MS,
+} from './lsp'
 
 const flush = () => new Promise(r => setTimeout(r, 0))
 
 beforeEach(async () => {
+  setActiveLspTask(null)
   for (const id of ['a', 'b', 'c', 'd']) await stopLspClient(id)
   uiMocks.windowed.clear()
   vi.clearAllMocks()
@@ -107,5 +117,78 @@ describe('LSP client lifecycle', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  test('idle eviction stops inactive tasks after IDLE_LSP_EVICT_MS but keeps the active task alive', async () => {
+    vi.useFakeTimers()
+    try {
+      setActiveLspTask('a')
+      await getLspClient('a', '/w/a')
+      setActiveLspTask('b')
+      await getLspClient('b', '/w/b')
+      expect(ipc.lspStop).not.toHaveBeenCalled()
+
+      // Advance past idle threshold + one sweep tick: task 'a' was inactive, 'b' is active.
+      await vi.advanceTimersByTimeAsync(IDLE_LSP_EVICT_MS + IDLE_LSP_SWEEP_MS)
+      expect(ipc.lspStop).toHaveBeenCalledTimes(1)
+      expect(ipc.lspStop).toHaveBeenCalledWith('a')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('idle eviction never stops a task open in a detached window', async () => {
+    vi.useFakeTimers()
+    try {
+      uiMocks.windowed.add('a')
+      setActiveLspTask('a')
+      await getLspClient('a', '/w/a')
+      setActiveLspTask('b')
+      await getLspClient('b', '/w/b')
+
+      await vi.advanceTimersByTimeAsync(IDLE_LSP_EVICT_MS + IDLE_LSP_SWEEP_MS)
+      expect(ipc.lspStop).not.toHaveBeenCalledWith('a')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('focusing an idle-evicted task restarts its server and notifies onLspClientReady subscribers', async () => {
+    vi.useFakeTimers()
+    try {
+      const ready = vi.fn()
+      const unsub = onLspClientReady('a', ready)
+      try {
+        setActiveLspTask('a')
+        await getLspClient('a', '/w/a')
+        expect(ready).toHaveBeenCalledTimes(1)
+
+        // Switch away to 'b' and let 'a' get idle-evicted
+        setActiveLspTask('b')
+        await vi.advanceTimersByTimeAsync(IDLE_LSP_EVICT_MS + IDLE_LSP_SWEEP_MS)
+        expect(ipc.lspStop).toHaveBeenCalledWith('a')
+
+        // Switch back to 'a' -> restarts automatically and notifies open editors
+        setActiveLspTask('a')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ipc.lspStart).toHaveBeenCalledTimes(2)
+        expect(ipc.lspStart).toHaveBeenLastCalledWith('a', '/w/a')
+        expect(ready).toHaveBeenCalledTimes(2)
+      } finally {
+        unsub()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('lsp-exit cleans up a crashed client so the next getLspClient restarts cleanly', async () => {
+    const first = await getLspClient('a', '/w/a')
+    expect(ipc.lspStart).toHaveBeenCalledTimes(1)
+
+    eventMocks.fire('lsp-exit', { taskId: 'a' })
+    const second = await getLspClient('a', '/w/a')
+    expect(second).not.toBe(first)
+    expect(ipc.lspStart).toHaveBeenCalledTimes(2)
   })
 })

@@ -33,6 +33,7 @@ export interface LanguageStatus {
 export interface VoiceStatus {
   supported: boolean
   enabled: boolean
+  globalEnabled: boolean
   language: Language
   holdKey: HoldKey
   accessibility: boolean

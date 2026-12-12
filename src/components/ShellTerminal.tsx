@@ -6,6 +6,7 @@ import { createWebLinksAddon } from '../lib/terminalWebLinks'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { registerXterm, getXtermEntry, consumeInitialReplay, markSeqWritten, rejoinXterm, releaseXterm } from '../store/terminals'
+import { registerActiveTerminalPaste } from '../store/voice'
 import type { XtermEntry } from '../store/terminals'
 import * as ipc from '../lib/ipc'
 import { isMac, modPressed } from '../lib/platform'
@@ -354,6 +355,28 @@ export const ShellTerminal: Component<Props> = (props) => {
     })
 
     term.open(terminalRef)
+
+    // Register terminal paste target while this terminal has keyboard focus
+    // so voice dictation inserts cleanly into the active shell.
+    const onTermFocusIn = () => {
+      unregisterPaste?.()
+      unregisterPaste = registerActiveTerminalPaste((text) => {
+        if (!props.isStopped?.()) term.paste(text)
+      })
+    }
+    const onTermFocusOut = () => {
+      unregisterPaste?.()
+      unregisterPaste = undefined
+    }
+    let unregisterPaste: (() => void) | undefined
+    terminalRef.addEventListener('focusin', onTermFocusIn)
+    terminalRef.addEventListener('focusout', onTermFocusOut)
+    onCleanup(() => {
+      terminalRef?.removeEventListener('focusin', onTermFocusIn)
+      terminalRef?.removeEventListener('focusout', onTermFocusOut)
+      unregisterPaste?.()
+      unregisterPaste = undefined
+    })
 
     // Replay any buffered scrollback BEFORE registering xterm. registerXterm
     // subscribes from this replay checkpoint, catching up output produced

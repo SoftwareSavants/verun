@@ -430,14 +430,18 @@ export const MessageInput: Component<Props> = (props) => {
   type SessionEditState = { messageIdx: number | null; stepId: string | null; draft: string; draftAttachments: AttachmentRef[] }
   const sessionEditStates = new Map<string, SessionEditState>()
 
-  // React to prefill requests from the editor's merged hover ("Ask agent to fix")
+  // React to prefill requests from the editor, diff review, or terminal error banner
   createEffect(on(chatPrefillRequest, (req) => {
     if (!req) return
     setChatPrefillRequest(null) // consume
-    setMessage(req.text)
+    const existing = message()
+    const nextText = req.mode === 'append' && existing.trim().length > 0
+      ? `${existing.trimEnd()}\n\n${req.text}`
+      : req.text
+    setMessage(nextText)
     requestAnimationFrame(() => {
       if (editorRef) {
-        editorRef.setValue(req.text, { moveCursorToEnd: true })
+        editorRef.setValue(nextText, { moveCursorToEnd: true })
         editorRef.focus()
       }
     })

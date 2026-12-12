@@ -14,6 +14,7 @@ vi.mock('../lib/ipc', () => ({
   voiceEnd: vi.fn(),
   voiceCancel: vi.fn(),
   voiceSetEnabled: vi.fn(),
+  voiceSetGlobalEnabled: vi.fn(),
   voiceSetLanguage: vi.fn(),
   voiceDownloadModel: vi.fn(),
   voiceCancelDownload: vi.fn(),
@@ -34,7 +35,7 @@ import {
   dictationSetupRequest, __resetVoiceForTests, type DictationTarget,
   modelDownloads, downloadDictationModel, deleteDictationModel, refreshVoiceStatus, setDictationEnabled,
   requestMicrophone, dictationAvailable, watchVoiceStatusOnFocus, chooseDictationLanguage, pendingDictationLanguage,
-  setDictationLanguage, cancelDictationDownload,
+  setDictationLanguage, cancelDictationDownload, setDictationGlobalEnabled, registerActiveTerminalPaste,
 } from './voice'
 import type { VoiceStatus } from '../types/voice'
 
@@ -58,7 +59,7 @@ const makeTarget = (sid: string | null = 's1'): TestTarget => ({
 const registerDictationTarget = register
 
 const status = (over: Partial<VoiceStatus> = {}): VoiceStatus => ({
-  supported: true, enabled: true, language: 'en', holdKey: 'fn', accessibility: true, fnSystemAction: 'none',
+  supported: true, enabled: true, globalEnabled: true, language: 'en', holdKey: 'fn', accessibility: true, fnSystemAction: 'none',
   microphone: 'granted', state: 'idle', models: [], languages: [], ...over,
 })
 
@@ -230,13 +231,55 @@ describe('delivery', () => {
     expect(voiceState()).toBe('idle')
   })
 
-  test('recording with no target cancels and toasts', () => {
-    rec(1)
-    expect(ipc.voiceCancel).toHaveBeenCalled()
-    expect(addToast).toHaveBeenCalledWith('Dictation works in the chat box and the new task box.', 'info')
+  test('recording with no composer target still records and inserts into a focused input/textarea', () => {
+    const input = document.createElement('textarea')
+    input.value = 'hello'
+    document.body.appendChild(input)
+    input.focus()
+    input.setSelectionRange(5, 5)
+    try {
+      rec(1)
+      expect(ipc.voiceCancel).not.toHaveBeenCalled()
+      expect(voiceState()).toBe('recording')
+      transcript('world', 1, 'main', null)
+      expect(input.value).toBe('hello world')
+      expect(voiceState()).toBe('idle')
+    } finally {
+      input.remove()
+    }
   })
 
-  test('a transcript with no draft shows the dropped toast', () => {
+  test('focused terminal receives dictation via active terminal paste hook even when a composer exists', () => {
+    const composer = makeTarget('a')
+    registerDictationTarget(composer)
+    const termHost = document.createElement('div')
+    termHost.className = 'xterm'
+    const helper = document.createElement('textarea')
+    helper.className = 'xterm-helper-textarea'
+    termHost.appendChild(helper)
+    document.body.appendChild(termHost)
+    const pasteSpy = vi.fn()
+    const unregister = registerActiveTerminalPaste(pasteSpy)
+    helper.focus()
+    try {
+      rec(1)
+      transcript('git status', 1, 'main', 'a')
+      expect(pasteSpy).toHaveBeenCalledWith('git status')
+      expect(composer.insert).not.toHaveBeenCalled()
+    } finally {
+      unregister()
+      termHost.remove()
+    }
+  })
+
+  test('setDictationGlobalEnabled updates status via IPC', async () => {
+    vi.mocked(ipc.voiceSetGlobalEnabled).mockResolvedValueOnce(status({ globalEnabled: false }))
+    await setDictationGlobalEnabled(false)
+    expect(ipc.voiceSetGlobalEnabled).toHaveBeenCalledWith(false)
+    expect(voiceStatus()?.globalEnabled).toBe(false)
+  })
+
+  test('a transcript with no draft and no focused input shows the dropped toast', () => {
     registerDictationTarget(makeTarget('a'))
     transcript('orphan', 9)
     expect(addToast).toHaveBeenCalledWith('Dictation dropped: that chat is gone.', 'info')

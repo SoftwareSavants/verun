@@ -801,6 +801,8 @@ export const voiceStatus = () =>
   invoke<VoiceStatus>('voice_status')
 export const voiceSetEnabled = (enabled: boolean) =>
   invoke<VoiceStatus>('voice_set_enabled', { enabled })
+export const voiceSetGlobalEnabled = (enabled: boolean) =>
+  invoke<VoiceStatus>('voice_set_global_enabled', { enabled })
 export const voiceSetLanguage = (language: Language) =>
   invoke<VoiceStatus>('voice_set_language', { language })
 export const voiceSetHoldKey = (key: HoldKey) =>

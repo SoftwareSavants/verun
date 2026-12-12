@@ -5,10 +5,11 @@ import { Sidebar } from './Sidebar'
 import { openQuickTask } from '../store/quickTasks'
 import { draftProjectOptions, openNewTask } from '../store/newTask'
 import { TaskPanel } from './TaskPanel'
-import { SettingsPage, selectSettingsSection, settingsSectionForShortcut, setSettingsSaveRequested } from './SettingsPage'
+import { selectSettingsSection, settingsSectionForShortcut, setSettingsSaveRequested } from '../store/settingsNav'
 import { NewTaskView } from './NewTaskView'
-import { AddProjectDialog } from './AddProjectDialog'
 
+const SettingsPage = lazy(() => import('./SettingsPage').then(m => ({ default: m.SettingsPage })))
+const AddProjectDialog = lazy(() => import('./AddProjectDialog').then(m => ({ default: m.AddProjectDialog })))
 const TaskBoardPage = lazy(() => import('./TaskBoardPage').then(m => ({ default: m.TaskBoardPage })))
 const ArchivedPage = lazy(() => import('./ArchivedPage').then(m => ({ default: m.ArchivedPage })))
 const CloneRepoDialog = lazy(() => import('./CloneRepoDialog').then(m => ({ default: m.CloneRepoDialog })))
@@ -189,7 +190,7 @@ export const Layout: Component = () => {
 
       <div class="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
         <Show when={showSettings()}>
-          <SettingsPage />
+          <Suspense><SettingsPage /></Suspense>
         </Show>
         <Show when={showArchived() && !showSettings()}>
           <Suspense><ArchivedPage /></Suspense>
@@ -216,17 +217,21 @@ export const Layout: Component = () => {
         />
       }</Show>
 
-      <AddProjectDialog
-        open={showAddProject() || !!addProjectPath() || !!setupProject()}
-        repoPath={setupProject()?.repoPath ?? addProjectPath()}
-        existingProject={setupProject()}
-        onClose={() => {
-          setShowAddProject(false)
-          setAddProjectPath(null)
-          setSetupProject(null)
-        }}
-        onAdded={(id) => { setSelectedProjectId(id); requestNewTaskForProject(id) }}
-      />
+      <Show when={showAddProject() || !!addProjectPath() || !!setupProject()}>
+        <Suspense>
+          <AddProjectDialog
+            open={true}
+            repoPath={setupProject()?.repoPath ?? addProjectPath()}
+            existingProject={setupProject()}
+            onClose={() => {
+              setShowAddProject(false)
+              setAddProjectPath(null)
+              setSetupProject(null)
+            }}
+            onAdded={(id) => { setSelectedProjectId(id); requestNewTaskForProject(id) }}
+          />
+        </Suspense>
+      </Show>
       <Show when={showBtsBuilder()}>
         <Suspense>
           <BtsBuilderDialog

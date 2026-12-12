@@ -1,7 +1,6 @@
 import { Component, Show, For, createSignal, createEffect, on } from 'solid-js'
 import { selectedTaskId, setShowSettings, setShowArchived } from '../store/ui'
 import { taskById } from '../store/tasks'
-import { restartLspServer } from '../lib/lsp'
 import { spawnStartCommand } from '../store/terminals'
 import { projectById } from '../store/projects'
 import { clearProblemsForTask } from '../store/problems'
@@ -33,7 +32,7 @@ export const GlobalCommandPalette: Component = () => {
         action: () => {
           if (taskId) {
             clearProblemsForTask(taskId)
-            restartLspServer(taskId)
+            void import('../lib/lsp').then(m => m.restartLspServer(taskId))
           }
         },
       },

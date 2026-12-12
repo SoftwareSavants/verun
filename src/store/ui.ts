@@ -9,12 +9,18 @@ export const [selectedProjectId, setSelectedProjectId] = createSignal<string | n
 const savedTaskId = typeof localStorage !== 'undefined' ? localStorage.getItem('verun:selectedTaskId') : null
 const [_selectedTaskId, _setSelectedTaskId] = createSignal<string | null>(savedTaskId)
 export const selectedTaskId = _selectedTaskId
+const selectedTaskListeners = new Set<(id: string | null) => void>()
+export function onSelectedTaskChange(cb: (id: string | null) => void): () => void {
+  selectedTaskListeners.add(cb)
+  return () => selectedTaskListeners.delete(cb)
+}
 export function setSelectedTaskId(id: string | null) {
   setShowTaskBoard(false)
   if (id !== null) setNewTaskProjectId(null)
   _setSelectedTaskId(id)
   if (id) localStorage.setItem('verun:selectedTaskId', id)
   else localStorage.removeItem('verun:selectedTaskId')
+  for (const cb of selectedTaskListeners) cb(id)
 }
 
 export function getLastSessionForTask(taskId: string): string | null {
@@ -316,7 +322,7 @@ export function dismissToast(id: string) {
 // Shared chat-prefill signal — set by the editor's merged hover ("Ask agent to fix")
 // button and consumed by MessageInput. Draft is set but NOT sent — the user
 // reviews and sends manually.
-export const [chatPrefillRequest, setChatPrefillRequest] = createSignal<{ text: string } | null>(null)
+export const [chatPrefillRequest, setChatPrefillRequest] = createSignal<{ text: string; mode?: 'replace' | 'append' } | null>(null)
 
 // Tracks which tasks are currently open in a separate window
 const [_windowedTaskIds, _setWindowedTaskIds] = createSignal<Set<string>>(new Set())

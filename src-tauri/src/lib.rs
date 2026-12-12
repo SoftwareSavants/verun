@@ -417,6 +417,7 @@ pub fn run() {
             // Voice dictation
             ipc::voice_status,
             ipc::voice_set_enabled,
+            ipc::voice_set_global_enabled,
             ipc::voice_set_language,
             ipc::voice_set_hold_key,
             ipc::voice_begin,

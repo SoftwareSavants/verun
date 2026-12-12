@@ -22,6 +22,58 @@ const deletingTasks = new Set<string>()
 // Terminal exit status: terminalId → exit code (undefined = still running, null = unknown)
 const [terminalExitCodes, setTerminalExitCodes] = createSignal<Record<string, number | null>>({})
 
+// Live error detection + bounded ANSI-stripped tail for start-command terminals.
+const MAX_RECENT_OUTPUT = 8192
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
+const ERROR_LINE_RE =
+  /\b(?:error:|err!|fatal:|failed to compile|syntaxerror|typeerror|referenceerror|rangeerror|uncaught |unhandled |panicked at|eaddrinuse|enoent|eacces|module not found|cannot find module|traceback \(most recent call last\)|segmentation fault|exited with code )\b|error\[/i
+
+const recentOutputByTerminal = new Map<string, string>()
+const [erroredTerminals, setErroredTerminals] = createSignal<ReadonlySet<string>>(new Set())
+
+export function stripAnsi(raw: string): string {
+  return raw.replace(ANSI_RE, '').replace(/\r/g, '')
+}
+
+export function terminalHasError(terminalId: string): boolean {
+  return erroredTerminals().has(terminalId)
+}
+
+export function terminalRecentOutput(terminalId: string): string {
+  return recentOutputByTerminal.get(terminalId) ?? ''
+}
+
+export function clearTerminalError(terminalId: string) {
+  if (!erroredTerminals().has(terminalId)) return
+  const next = new Set(erroredTerminals())
+  next.delete(terminalId)
+  setErroredTerminals(next)
+}
+
+function recordTerminalOutput(terminalId: string, rawData: string) {
+  const term = terminals.find(t => t.id === terminalId)
+  if (!term?.isStartCommand && !term?.hookType) return
+  const clean = stripAnsi(rawData)
+  if (!clean) return
+  const prev = recentOutputByTerminal.get(terminalId) ?? ''
+  const combined = prev + clean
+  recentOutputByTerminal.set(
+    terminalId,
+    combined.length > MAX_RECENT_OUTPUT ? combined.slice(-MAX_RECENT_OUTPUT) : combined,
+  )
+  if (!erroredTerminals().has(terminalId) && ERROR_LINE_RE.test(clean)) {
+    const next = new Set(erroredTerminals())
+    next.add(terminalId)
+    setErroredTerminals(next)
+  }
+}
+
+function forgetTerminalOutput(terminalId: string) {
+  recentOutputByTerminal.delete(terminalId)
+  clearTerminalError(terminalId)
+}
+
 // Tasks that have completed hydration (fetched existing PTYs from Rust). Used by
 // TerminalPanel to suppress auto-spawn until we know whether any PTYs already exist.
 const [hydratedTaskIds, setHydratedTaskIds] = createSignal<Set<string>>(new Set())
@@ -397,8 +449,9 @@ function removeTerminal(terminalId: string, opts: { suppressAutoSpawn?: boolean;
   const taskId = term?.taskId
   const isSpecial = !!term?.hookType || !!term?.isStartCommand
 
-  // Clean up exit code tracking
+  // Clean up exit code & error tail tracking
   setTerminalExitCodes(prev => { const next = { ...prev }; delete next[terminalId]; return next })
+  forgetTerminalOutput(terminalId)
 
   setTerminals(prev => prev.filter(t => t.id !== terminalId))
   xtermInstances.get(terminalId)?.term.dispose()
@@ -421,6 +474,7 @@ export function closeTerminalsForTask(taskId: string) {
   const ids = terminals.filter(t => t.taskId === taskId).map(t => t.id)
   for (const id of ids) {
     forgetWritten(id)
+    forgetTerminalOutput(id)
     xtermInstances.get(id)?.term.dispose()
     xtermInstances.delete(id)
     forgetXterm(id)
@@ -471,6 +525,7 @@ export function releaseKeptTerminal(terminalId: string) {
 export async function initTerminalListeners() {
   await listen<PtyOutputEvent>('pty-output', (event) => {
     const { terminalId, data, seq, sequence } = event.payload
+    recordTerminalOutput(terminalId, data)
     const entry = xtermInstances.get(terminalId)
     if (!entry) return // Rust retains bounded replay until a viewer subscribes.
     const acknowledge = () => ipc.ptyAck(terminalId, sequence)
@@ -482,6 +537,36 @@ export async function initTerminalListeners() {
     noteWritten(terminalId, seq)
     // write() enqueues data; only its callback means the parser consumed it.
     entry.term.write(data, () => { void acknowledge() })
+  })
+
+  await listen<{ terminalId: string; taskId: string; name: string; isStartCommand?: boolean }>('pty-spawned', (event) => {
+    const { terminalId, taskId, name, isStartCommand } = event.payload
+    if (terminals.some(t => t.id === terminalId)) return
+    if (isStartCommand) {
+      for (const old of terminals.filter(t => t.taskId === taskId && t.isStartCommand && t.id !== terminalId)) {
+        removeTerminal(old.id, { suppressAutoSpawn: true, closeNative: false })
+      }
+    }
+    const instance: TerminalInstance = {
+      id: terminalId,
+      taskId,
+      name: name || (isStartCommand ? 'Dev Server' : 'shell'),
+      isStartCommand: Boolean(isStartCommand),
+    }
+    if (isStartCommand) {
+      setTerminals(produce(t => t.unshift(instance)))
+    } else {
+      setTerminals(produce(t => t.push(instance)))
+    }
+    if (!activeTerminalForTask(taskId)) {
+      setActiveTerminalForTask(taskId, terminalId)
+    }
+  })
+
+  await listen<{ terminalId: string; taskId: string }>('pty-closed', (event) => {
+    const { terminalId } = event.payload
+    if (!terminals.some(t => t.id === terminalId)) return
+    removeTerminal(terminalId, { suppressAutoSpawn: true, closeNative: false })
   })
 
   await listen<PtyExitedEvent>('pty-exited', (event) => {

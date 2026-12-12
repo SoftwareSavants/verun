@@ -31,8 +31,6 @@ import { AUTODETECT_PROMPT } from '../lib/autodetect-prompt'
 import { toastError } from '../lib/accountErrors'
 import { produce } from 'solid-js/store'
 
-type SettingsSection = 'general' | 'appearance' | 'accounts' | 'dictation' | string // project id
-
 const BUILT_IN_LABELS: Record<string, string> = {
   general: 'General',
   appearance: 'Appearance',
@@ -42,40 +40,23 @@ const BUILT_IN_LABELS: Record<string, string> = {
 const builtInLabel = (section: string): string | undefined =>
   Object.prototype.hasOwnProperty.call(BUILT_IN_LABELS, section) ? BUILT_IN_LABELS[section] : undefined
 
-/**
- * The built-in sections with a Cmd+digit, in nav order: Cmd+1 opens the first.
- * Dictation is in the nav (where supported) but has no digit, so the project
- * numbers are the same on every Mac and do not move once the voice status loads.
- */
-const SHORTCUT_SECTIONS = ['general', 'appearance', 'accounts']
-
-/**
- * The section Cmd+`digit` opens in Settings: the built-in ones first, then the
- * projects in nav order. `null` when there is no such section.
- */
-export function settingsSectionForShortcut(digit: number, projectIds: string[]): string | null {
-  return [...SHORTCUT_SECTIONS, ...projectIds][digit - 1] ?? null
-}
-
-// Module-level signals so Layout can drive section switching and save via keyboard shortcuts
-const [activeSection, setActiveSection] = createSignal<SettingsSection>('general')
-const [editSetupHook, setEditSetupHook] = createSignal('')
-const [editDestroyHook, setEditDestroyHook] = createSignal('')
-const [editStartCommand, setEditStartCommand] = createSignal('')
-const [editAutoStart, setEditAutoStart] = createSignal(false)
-export const [settingsSaveRequested, setSettingsSaveRequested] = createSignal(0)
-
-export function selectSettingsSection(section: SettingsSection) {
-  setActiveSection(section)
-  if (section === 'general') return
-  const p = projects.find(pr => pr.id === section)
-  if (p) {
-    setEditSetupHook(p.setupHook)
-    setEditDestroyHook(p.destroyHook)
-    setEditStartCommand(p.startCommand)
-    setEditAutoStart(p.autoStart)
-  }
-}
+import {
+  activeSection,
+  setActiveSection,
+  editSetupHook,
+  setEditSetupHook,
+  editDestroyHook,
+  setEditDestroyHook,
+  editStartCommand,
+  setEditStartCommand,
+  editAutoStart,
+  setEditAutoStart,
+  settingsSaveRequested,
+  setSettingsSaveRequested,
+  settingsSectionForShortcut,
+  selectSettingsSection,
+} from '../store/settingsNav'
+export { settingsSaveRequested, setSettingsSaveRequested, settingsSectionForShortcut, selectSettingsSection }
 
 export const SettingsPage: Component = () => {
   const [saving, setSaving] = createSignal(false)

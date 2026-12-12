@@ -4,7 +4,6 @@ import { computePosition, flip, shift, offset } from '@floating-ui/dom'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { renderMarkdown, getWorktreePath } from '../lib/markdown'
 import { getFileIcon } from '../lib/fileIcons'
-import { highlightCode, langFromPath } from '../lib/highlighter'
 import { getPreviewType, isMediaType } from '../lib/fileTypes'
 import { readWorktreeFile, resolveWorktreeFilePath } from '../lib/ipc'
 import { openFile } from '../store/editorView'
@@ -86,7 +85,10 @@ export const FileMentionBadge: Component<Props> = (props) => {
         const html = renderMarkdown(content, getWorktreePath(props.taskId))
         result = { type: 'markdown', html }
       } else {
-        const content = await readWorktreeFile(props.taskId, props.filePath)
+        const [content, { highlightCode, langFromPath }] = await Promise.all([
+          readWorktreeFile(props.taskId, props.filePath),
+          import('../lib/highlighter'),
+        ])
         const lang = langFromPath(props.filePath)
         const html = await highlightCode(content, lang)
         result = { type: 'code', html }

@@ -1,8 +1,10 @@
 import { Component, For, Show, createSignal, createEffect, untrack } from 'solid-js'
-import { Plus, X, Square, Loader2, Check, AlertCircle, RotateCcw } from 'lucide-solid'
+import { Plus, X, Square, Loader2, Check, AlertCircle, RotateCcw, Sparkles } from 'lucide-solid'
 import { clsx } from 'clsx'
-import { terminalsForTask, activeTerminalId, setActiveTerminalForTask, spawnTerminal, closeTerminal, focusActiveTerminal, terminalExitCodes, isTerminalStopped, spawnStartCommand, isTaskHydrated } from '../store/terminals'
+import { terminalsForTask, activeTerminalId, setActiveTerminalForTask, spawnTerminal, closeTerminal, focusActiveTerminal, terminalExitCodes, isTerminalStopped, spawnStartCommand, isTaskHydrated, terminalHasError, terminalRecentOutput, clearTerminalError } from '../store/terminals'
 import { isSetupRunning } from '../store/setup'
+import { setChatPrefillRequest } from '../store/ui'
+import { setMainView } from '../store/editorView'
 import { ShellTerminal } from './ShellTerminal'
 import * as ipc from '../lib/ipc'
 import { notifyAccountError } from '../lib/accountErrors'
@@ -86,6 +88,18 @@ export const TerminalPanel: Component<Props> = (props) => {
     }
   })
 
+  const handleFixTerminalError = (terminalId: string, name: string, e: MouseEvent) => {
+    e.stopPropagation()
+    const recent = terminalRecentOutput(terminalId).trim()
+    const snippet = recent.length > 3500 ? recent.slice(-3500) : recent
+    const prompt = snippet
+      ? `The ${name} terminal reported an error. Please diagnose and fix it (you can also inspect live logs with \`verun_app_logs\`):\n\n\`\`\`\n${snippet}\n\`\`\``
+      : `The ${name} terminal exited with an error. Please inspect \`verun_app_logs\` and fix it.`
+    clearTerminalError(terminalId)
+    setMainView(props.taskId, 'session')
+    setChatPrefillRequest({ text: prompt, mode: 'append' })
+  }
+
   return (
     <div class="flex flex-col h-full bg-surface-0">
       {/* Tab bar */}
@@ -98,6 +112,7 @@ export const TerminalPanel: Component<Props> = (props) => {
             const running = () => isSpecial() && !stopped()
             const success = () => isSpecial() && stopped() && exitCode() === 0
             const failed = () => isSpecial() && stopped() && exitCode() !== 0
+            const liveError = () => isSpecial() && running() && terminalHasError(t.id)
 
             return (
               <div
@@ -114,8 +129,11 @@ export const TerminalPanel: Component<Props> = (props) => {
               >
                 {/* Status indicator for special terminals */}
                 <Show when={isSpecial()}>
-                  <Show when={running()}>
+                  <Show when={running() && !liveError()}>
                     <Loader2 size={10} class="animate-spin text-accent shrink-0" />
+                  </Show>
+                  <Show when={liveError()}>
+                    <AlertCircle size={10} class="text-status-warning shrink-0" />
                   </Show>
                   <Show when={success()}>
                     <Check size={10} class="text-emerald-400 shrink-0" />
@@ -126,6 +144,18 @@ export const TerminalPanel: Component<Props> = (props) => {
                 </Show>
 
                 <span>{t.name}</span>
+
+                {/* Send error output to chat */}
+                <Show when={t.isStartCommand && (failed() || liveError())}>
+                  <button
+                    class="ml-0.5 flex items-center gap-0.5 px-1 py-0.2 rounded text-[10px] text-status-warning hover:text-text-primary hover:bg-white/10 transition-colors"
+                    onClick={(e) => handleFixTerminalError(t.id, t.name, e)}
+                    title="Ask agent to diagnose and fix this error"
+                  >
+                    <Sparkles size={9} />
+                    <span>Fix</span>
+                  </button>
+                </Show>
 
                 {/* Actions for special terminals (hooks / start command) */}
                 <Show when={isSpecial()}>

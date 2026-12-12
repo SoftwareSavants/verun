@@ -285,7 +285,7 @@ export function NewTaskView(props: {
               </Show>
               <Show when={source() === 'local'}>
                 <div class="rounded-xl bg-surface-1 ring-1 ring-outline/10 focus-within:ring-accent/40 transition-colors">
-                  <textarea ref={textarea} aria-label="Task prompt" placeholder={quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`} value={message()} disabled={sending()}
+                  <textarea ref={textarea} data-dictation-target="true" aria-label="Task prompt" placeholder={quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`} value={message()} disabled={sending()}
                     class="w-full min-h-20 max-h-64 resize-none bg-transparent text-sm text-text-primary p-4 outline-none leading-relaxed"
                     onInput={e => updateMessage(e.currentTarget.value)}
                     onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send() } }} />

@@ -70,7 +70,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { buildAddProjectMenuItems } from "../lib/addProjectMenu";
 import { buildTaskMenuItems } from "../lib/taskMenu";
-import { selectSettingsSection } from "./SettingsPage";
+import { selectSettingsSection } from "../store/settingsNav";
 import {
   Plus,
   FolderOpen,

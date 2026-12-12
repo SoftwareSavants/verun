@@ -2,7 +2,7 @@ import { editorFilePath, isExternalFile } from '../lib/editorFilePath'
 import { Component, createEffect, on, createSignal, Show, onCleanup, onMount } from 'solid-js'
 import { EditorView, keymap, lineNumbers, ViewPlugin, GutterMarker, gutterLineClass, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightSpecialChars, showTooltip, hoverTooltip, tooltips, Decoration, type DecorationSet, type Tooltip } from '@codemirror/view'
 import { linter, forEachDiagnostic, type Diagnostic } from '@codemirror/lint'
-import { EditorState, StateField, StateEffect, RangeSet, Facet, Text, Transaction, type Extension } from '@codemirror/state'
+import { EditorState, StateField, StateEffect, RangeSet, Facet, Text, Transaction, Compartment, type Extension } from '@codemirror/state'
 import { setChatPrefillRequest } from '../store/ui'
 import { mainView, setMainView } from '../store/editorView'
 import { ContextMenu } from './ContextMenu'
@@ -33,7 +33,7 @@ import { getCachedContent, setCachedContent, getCachedOriginal, setCachedOrigina
 import { setTabDirty, pendingGoToLine, consumeGoToLine, setPendingGoToLine, openFilePinned, onBeforeActiveEditorChange, onTabClose, onTaskCleanup } from '../store/editorView'
 import { reloadNonce, checkBeforeSave } from '../store/fileSync'
 import { minimalChange } from '../lib/minimalChange'
-import { getLspClient, isLspSupported, registerEditorView, unregisterEditorView } from '../lib/lsp'
+import { getLspClient, isLspSupported, onLspClientReady, registerEditorView, unregisterEditorView } from '../lib/lsp'
 
 // Selection-aware active line: suppresses highlight when text is selected
 // so single-line selections remain visible through drawSelection()'s z-index layer.
@@ -1311,6 +1311,8 @@ export const CodeEditor: Component<Props> = (props) => {
     goToLine(req.line, req.column, req.preserveFocus)
   }
 
+  let unsubLspReady: (() => void) | undefined
+
   // ── Editor lifecycle ──────────────────────────────────────────────
   const createEditor = async (doc: string, path: string, worktreePath: string) => {
     // Save outgoing editor snapshot (selection + history) as JSON so we can
@@ -1319,6 +1321,8 @@ export const CodeEditor: Component<Props> = (props) => {
     snapshotCurrentEditor()
 
     // Destroy previous instance
+    unsubLspReady?.()
+    unsubLspReady = undefined
     if (editorView) {
       if (currentFileUri) unregisterEditorView(currentFileUri)
       editorView.destroy()
@@ -1347,19 +1351,24 @@ export const CodeEditor: Component<Props> = (props) => {
       extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false))
     }
 
-    // Add LSP plugin with correct languageId for JS/TS files.
-    if (!isExternalFile(path) && isLspSupported(path)) {
+    // Add LSP plugin inside a Compartment so idle-evicted or restarted servers
+    // rebind transparently without recreating the editor view.
+    const lspCompartment = new Compartment()
+    let lspFileUri: string | null = null
+    let lspLanguageId: string | null = null
+    if (!isExternalFile(path) && isLspSupported(path) && worktreePath) {
+      lspFileUri = `file://${editorFilePath(worktreePath, path)}`
+      const ext = path.split('.').pop()?.toLowerCase() || ''
+      lspLanguageId = ext === 'tsx' ? 'typescriptreact'
+        : ext === 'jsx' ? 'javascriptreact'
+        : ['mjs', 'cjs', 'js'].includes(ext) ? 'javascript'
+        : 'typescript'
       try {
         const client = await getLspClient(props.taskId, worktreePath)
-        const fileUri = `file://${editorFilePath(worktreePath, path)}`
-        const ext = path.split('.').pop()?.toLowerCase() || ''
-        const languageId = ext === 'tsx' ? 'typescriptreact'
-          : ext === 'jsx' ? 'javascriptreact'
-          : ['mjs', 'cjs', 'js'].includes(ext) ? 'javascript'
-          : 'typescript'
-        extensions.push(client.plugin(fileUri, languageId))
+        extensions.push(lspCompartment.of(client.plugin(lspFileUri, lspLanguageId)))
       } catch (e) {
         console.warn('LSP not available:', e)
+        extensions.push(lspCompartment.of([]))
       }
     }
 
@@ -1376,7 +1385,19 @@ export const CodeEditor: Component<Props> = (props) => {
       state = EditorState.create({ doc, extensions })
     }
 
-    editorView = new EditorView({ state, parent: editorParentRef })
+    const view = new EditorView({ state, parent: editorParentRef })
+    editorView = view
+
+    if (lspFileUri && lspLanguageId) {
+      const boundUri = lspFileUri
+      const boundLang = lspLanguageId
+      unsubLspReady = onLspClientReady(props.taskId, (newClient) => {
+        if (editorView !== view) return
+        view.dispatch({
+          effects: lspCompartment.reconfigure(newClient.plugin(boundUri, boundLang)),
+        })
+      })
+    }
 
     // Restore scroll position after DOM layout
     const savedScroll = scrollPositionCache.get(newKey)
@@ -1462,6 +1483,8 @@ export const CodeEditor: Component<Props> = (props) => {
 
   // Cleanup — save state before destroying so it survives component remount
   onCleanup(() => {
+    unsubLspReady?.()
+    unsubLspReady = undefined
     snapshotCurrentEditor()
     if (currentFileUri) unregisterEditorView(currentFileUri)
     if (editorView) {

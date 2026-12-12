@@ -23,6 +23,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::db;
+use crate::logfile::strip_ansi;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const SERVER_NAME: &str = "verun";
@@ -107,10 +108,21 @@ pub enum McpAction {
         task_id: String,
         reply: oneshot::Sender<Result<AppStopOutcome, String>>,
     },
+    AppRestart {
+        task_id: String,
+        reply: oneshot::Sender<Result<AppStartOutcome, String>>,
+    },
     AppLogs {
         task_id: String,
         tail_bytes: i64,
+        raw: bool,
         reply: oneshot::Sender<Result<AppLogsOutcome, String>>,
+    },
+    AppSendInput {
+        task_id: String,
+        input: String,
+        append_newline: bool,
+        reply: oneshot::Sender<Result<AppSendInputOutcome, String>>,
     },
     CreateSession {
         task_id: String,
@@ -160,8 +172,19 @@ pub struct AppLogsOutcome {
     pub task_id: String,
     pub terminal_id: Option<String>,
     pub running: bool,
+    pub exit_code: Option<u32>,
+    pub has_errors: bool,
+    pub error_lines: Vec<String>,
     pub output: String,
     pub bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppSendInputOutcome {
+    pub task_id: String,
+    pub terminal_id: String,
+    pub sent: bool,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +256,9 @@ fn tools_list_result() -> Value {
             tool_schema_spawn_task(),
             tool_schema_app_start(),
             tool_schema_app_stop(),
+            tool_schema_app_restart(),
             tool_schema_app_logs(),
+            tool_schema_app_send_input(),
         ]
     })
 }
@@ -288,7 +313,9 @@ async fn handle_tools_call(ctx: &McpContext, params: Value) -> Result<Value, Jso
         "verun_spawn_task" => tool_spawn_task(ctx, arguments).await?,
         "verun_app_start" => tool_app_start(ctx, arguments).await?,
         "verun_app_stop" => tool_app_stop(ctx, arguments).await?,
+        "verun_app_restart" => tool_app_restart(ctx, arguments).await?,
         "verun_app_logs" => tool_app_logs(ctx, arguments).await?,
+        "verun_app_send_input" => tool_app_send_input(ctx, arguments).await?,
         other => {
             return Err(JsonRpcError {
                 code: E_METHOD_NOT_FOUND,
@@ -1146,10 +1173,26 @@ fn tool_schema_app_stop() -> Value {
     })
 }
 
+fn tool_schema_app_restart() -> Value {
+    json!({
+        "name": "verun_app_restart",
+        "description": "Restart the project's configured start command (Dev Server) for a Verun task. Stops any existing running or exited Dev Server terminal first, then spawns a fresh one.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "Optional. Defaults to the caller's task."
+                }
+            }
+        }
+    })
+}
+
 fn tool_schema_app_logs() -> Value {
     json!({
         "name": "verun_app_logs",
-        "description": "Read the most recent stdout/stderr from a task's running start command (Dev Server). Returns the last `tail_bytes` of buffered terminal output (default 16 KiB, clamped 1 KiB-64 KiB). When the dev server isn't running, returns running=false with empty output. Useful for verifying the app booted, reading framework warnings, or grabbing a stack trace after a crash.",
+        "description": "Read the most recent stdout/stderr from a task's start command (Dev Server), whether still running or recently exited/crashed. Strips ANSI codes by default and returns structured error detection (`has_errors`, `error_lines`, `exit_code`). Returns the last `tail_bytes` of buffered terminal output (default 16 KiB, clamped 1 KiB-64 KiB).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1162,8 +1205,39 @@ fn tool_schema_app_logs() -> Value {
                     "default": 16384,
                     "minimum": 1024,
                     "maximum": 65536
+                },
+                "raw": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "If true, preserve raw ANSI escape codes instead of stripping them."
                 }
             }
+        }
+    })
+}
+
+fn tool_schema_app_send_input() -> Value {
+    json!({
+        "name": "verun_app_send_input",
+        "description": "Write input to the stdin of a task's running start command (Dev Server) terminal — e.g. press 'r' to reload Vite, answer an interactive prompt, or send '\\u0003' (Ctrl+C). Fails if no start command is currently running.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "Optional. Defaults to the caller's task."
+                },
+                "input": {
+                    "type": "string",
+                    "description": "Text or control sequence to send to the running dev server PTY."
+                },
+                "append_newline": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Append a carriage return ('\\r') after `input`. Set false for raw control keys like '\\u0003'."
+                }
+            },
+            "required": ["input"]
         }
     })
 }
@@ -1267,6 +1341,46 @@ async fn tool_app_stop(ctx: &McpContext, args: Value) -> Result<String, JsonRpcE
     serde_json::to_string(&payload).map_err(internal)
 }
 
+async fn tool_app_restart(ctx: &McpContext, args: Value) -> Result<String, JsonRpcError> {
+    let task_id = resolve_task_id(ctx, &args).await?;
+
+    let actions = ctx.actions.as_ref().ok_or_else(|| JsonRpcError {
+        code: E_INTERNAL,
+        message: "verun_app_restart: server is not configured to perform side-effect actions."
+            .into(),
+    })?;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actions
+        .send(McpAction::AppRestart {
+            task_id,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: format!("verun_app_restart: action queue closed: {e}"),
+        })?;
+    let outcome = reply_rx
+        .await
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: format!("verun_app_restart: worker dropped reply: {e}"),
+        })?
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: e,
+        })?;
+
+    let payload = json!({
+        "task_id": outcome.task_id,
+        "terminal_id": outcome.terminal_id,
+        "command": outcome.command,
+        "restarted": true,
+    });
+    serde_json::to_string(&payload).map_err(internal)
+}
+
 async fn tool_app_logs(ctx: &McpContext, args: Value) -> Result<String, JsonRpcError> {
     let task_id = resolve_task_id(ctx, &args).await?;
     let tail_bytes = args
@@ -1274,6 +1388,7 @@ async fn tool_app_logs(ctx: &McpContext, args: Value) -> Result<String, JsonRpcE
         .and_then(|v| v.as_i64())
         .unwrap_or(DEFAULT_TAIL_BYTES)
         .clamp(MIN_TAIL_BYTES, MAX_TAIL_BYTES);
+    let raw = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let actions = ctx.actions.as_ref().ok_or_else(|| JsonRpcError {
         code: E_INTERNAL,
@@ -1285,6 +1400,7 @@ async fn tool_app_logs(ctx: &McpContext, args: Value) -> Result<String, JsonRpcE
         .send(McpAction::AppLogs {
             task_id,
             tail_bytes,
+            raw,
             reply: reply_tx,
         })
         .await
@@ -1307,7 +1423,64 @@ async fn tool_app_logs(ctx: &McpContext, args: Value) -> Result<String, JsonRpcE
         "task_id": outcome.task_id,
         "terminal_id": outcome.terminal_id,
         "running": outcome.running,
+        "exit_code": outcome.exit_code,
+        "has_errors": outcome.has_errors,
+        "error_lines": outcome.error_lines,
         "output": outcome.output,
+        "bytes": outcome.bytes,
+    });
+    serde_json::to_string(&payload).map_err(internal)
+}
+
+async fn tool_app_send_input(ctx: &McpContext, args: Value) -> Result<String, JsonRpcError> {
+    let task_id = resolve_task_id(ctx, &args).await?;
+    let input = args
+        .get("input")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: E_INVALID_PARAMS,
+            message: "verun_app_send_input: 'input' string is required.".into(),
+        })?
+        .to_string();
+    let append_newline = args
+        .get("append_newline")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let actions = ctx.actions.as_ref().ok_or_else(|| JsonRpcError {
+        code: E_INTERNAL,
+        message: "verun_app_send_input: server is not configured to perform side-effect actions."
+            .into(),
+    })?;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actions
+        .send(McpAction::AppSendInput {
+            task_id,
+            input,
+            append_newline,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: format!("verun_app_send_input: action queue closed: {e}"),
+        })?;
+    let outcome = reply_rx
+        .await
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: format!("verun_app_send_input: worker dropped reply: {e}"),
+        })?
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: e,
+        })?;
+
+    let payload = json!({
+        "task_id": outcome.task_id,
+        "terminal_id": outcome.terminal_id,
+        "sent": outcome.sent,
         "bytes": outcome.bytes,
     });
     serde_json::to_string(&payload).map_err(internal)
@@ -1395,12 +1568,26 @@ pub async fn run_action_worker(app: tauri::AppHandle, mut rx: mpsc::Receiver<Mcp
                 let result = perform_app_stop(&app, &task_id).await;
                 let _ = reply.send(result);
             }
+            McpAction::AppRestart { task_id, reply } => {
+                let result = perform_app_restart(&app, &task_id).await;
+                let _ = reply.send(result);
+            }
             McpAction::AppLogs {
                 task_id,
                 tail_bytes,
+                raw,
                 reply,
             } => {
-                let result = perform_app_logs(&app, &task_id, tail_bytes).await;
+                let result = perform_app_logs(&app, &task_id, tail_bytes, raw).await;
+                let _ = reply.send(result);
+            }
+            McpAction::AppSendInput {
+                task_id,
+                input,
+                append_newline,
+                reply,
+            } => {
+                let result = perform_app_send_input(&app, &task_id, &input, append_newline).await;
                 let _ = reply.send(result);
             }
             McpAction::CreateSession {
@@ -1629,7 +1816,7 @@ async fn perform_app_start(
     app: &tauri::AppHandle,
     task_id: &str,
 ) -> Result<AppStartOutcome, String> {
-    use tauri::Manager;
+    use tauri::{Emitter, Manager};
 
     let pool = app.state::<SqlitePool>();
     let pty_map = app.state::<crate::pty::ActivePtyMap>();
@@ -1649,13 +1836,23 @@ async fn perform_app_start(
         ));
     }
 
-    if let Some(running) = find_start_command_pty(pty_map.inner(), task_id) {
-        return Ok(AppStartOutcome {
-            task_id: task.id,
-            terminal_id: running,
-            command,
-            already_running: true,
-        });
+    if let Some((existing_id, running)) = find_start_command_pty(pty_map.inner(), task_id) {
+        if running {
+            return Ok(AppStartOutcome {
+                task_id: task.id,
+                terminal_id: existing_id,
+                command,
+                already_running: true,
+            });
+        }
+        // Previous start command exited/crashed: close its stale PTY before spawning fresh.
+        let map_close = pty_map.inner().clone();
+        let tid = existing_id.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::pty::close_pty(&map_close, &tid)).await;
+        let _ = app.emit(
+            "pty-closed",
+            json!({ "terminalId": existing_id, "taskId": task.id }),
+        );
     }
 
     let repo_path = db::get_repo_path_for_task(pool.inner(), task_id).await?;
@@ -1686,6 +1883,16 @@ async fn perform_app_start(
     .await
     .map_err(|e| format!("Join error: {e}"))??;
 
+    let _ = app.emit(
+        "pty-spawned",
+        json!({
+            "terminalId": result.terminal_id,
+            "taskId": task.id,
+            "name": result.shell_name,
+            "isStartCommand": true,
+        }),
+    );
+
     Ok(AppStartOutcome {
         task_id: task.id,
         terminal_id: result.terminal_id,
@@ -1695,7 +1902,7 @@ async fn perform_app_start(
 }
 
 async fn perform_app_stop(app: &tauri::AppHandle, task_id: &str) -> Result<AppStopOutcome, String> {
-    use tauri::Manager;
+    use tauri::{Emitter, Manager};
 
     let pool = app.state::<SqlitePool>();
     let pty_map = app.state::<crate::pty::ActivePtyMap>();
@@ -1705,7 +1912,7 @@ async fn perform_app_stop(app: &tauri::AppHandle, task_id: &str) -> Result<AppSt
         .ok_or_else(|| format!("Task '{task_id}' not found."))?;
 
     let terminal_id = match find_start_command_pty(pty_map.inner(), task_id) {
-        Some(id) => id,
+        Some((id, _)) => id,
         None => {
             return Ok(AppStopOutcome {
                 task_id: task_id.to_string(),
@@ -1721,10 +1928,63 @@ async fn perform_app_stop(app: &tauri::AppHandle, task_id: &str) -> Result<AppSt
         .await
         .map_err(|e| format!("Join error: {e}"))??;
 
+    let _ = app.emit(
+        "pty-closed",
+        json!({ "terminalId": terminal_id, "taskId": task_id }),
+    );
+
     Ok(AppStopOutcome {
         task_id: task_id.to_string(),
         stopped: true,
         terminal_id: Some(terminal_id),
+    })
+}
+
+async fn perform_app_restart(
+    app: &tauri::AppHandle,
+    task_id: &str,
+) -> Result<AppStartOutcome, String> {
+    let _ = perform_app_stop(app, task_id).await?;
+    perform_app_start(app, task_id).await
+}
+
+async fn perform_app_send_input(
+    app: &tauri::AppHandle,
+    task_id: &str,
+    input: &str,
+    append_newline: bool,
+) -> Result<AppSendInputOutcome, String> {
+    use tauri::Manager;
+
+    let pool = app.state::<SqlitePool>();
+    let pty_map = app.state::<crate::pty::ActivePtyMap>();
+
+    db::get_task(pool.inner(), task_id)
+        .await?
+        .ok_or_else(|| format!("Task '{task_id}' not found."))?;
+
+    let terminal_id = match find_start_command_pty(pty_map.inner(), task_id) {
+        Some((id, true)) => id,
+        Some((_, false)) => {
+            return Err("Start command has already exited; call verun_app_start or verun_app_restart first.".into());
+        }
+        None => {
+            return Err("No start command is running for this task; call verun_app_start first.".into());
+        }
+    };
+
+    let mut payload = input.to_string();
+    if append_newline {
+        payload.push('\r');
+    }
+    let bytes = payload.len();
+    crate::pty::write_pty(pty_map.inner(), &terminal_id, payload.as_bytes())?;
+
+    Ok(AppSendInputOutcome {
+        task_id: task_id.to_string(),
+        terminal_id,
+        sent: true,
+        bytes,
     })
 }
 
@@ -1870,6 +2130,7 @@ async fn perform_app_logs(
     app: &tauri::AppHandle,
     task_id: &str,
     tail_bytes: i64,
+    raw: bool,
 ) -> Result<AppLogsOutcome, String> {
     use tauri::Manager;
 
@@ -1880,39 +2141,120 @@ async fn perform_app_logs(
         .await?
         .ok_or_else(|| format!("Task '{task_id}' not found."))?;
 
-    let entries = crate::pty::list_for_task(pty_map.inner(), task_id);
-    let entry = entries.into_iter().find(|e| e.is_start_command);
+    let found = find_start_command_pty(pty_map.inner(), task_id).and_then(|(tid, running)| {
+        pty_map.get(&tid).map(|entry| {
+            let (buf, _) = entry.value().output.snapshot();
+            let exit_code = entry.value().output.exit_status().flatten();
+            (tid, running, exit_code, buf)
+        })
+    });
 
-    let entry = match entry {
-        Some(e) => e,
-        None => {
-            return Ok(AppLogsOutcome {
-                task_id: task_id.to_string(),
-                terminal_id: None,
-                running: false,
-                output: String::new(),
-                bytes: 0,
-            });
+    match found {
+        Some((terminal_id, running, exit_code, buf)) => Ok(analyze_app_logs(
+            task_id,
+            Some(terminal_id),
+            running,
+            exit_code,
+            &buf,
+            tail_bytes,
+            raw,
+        )),
+        None => Ok(AppLogsOutcome {
+            task_id: task_id.to_string(),
+            terminal_id: None,
+            running: false,
+            exit_code: None,
+            has_errors: false,
+            error_lines: Vec::new(),
+            output: String::new(),
+            bytes: 0,
+        }),
+    }
+}
+
+/// Extract recent lines that look like build, runtime, or process errors from
+/// ANSI-stripped terminal output. Returns up to `max` lines in chronological order.
+fn extract_error_lines(clean: &str, max: usize) -> Vec<String> {
+    const PATTERNS: &[&str] = &[
+        "error:",
+        "error[",
+        "err!",
+        "fatal:",
+        "failed to compile",
+        "syntaxerror",
+        "typeerror",
+        "referenceerror",
+        "rangeerror",
+        "uncaught ",
+        "unhandled ",
+        "panicked at",
+        "eaddrinuse",
+        "enoent",
+        "eacces",
+        "module not found",
+        "cannot find module",
+        "traceback (most recent call last)",
+        "segmentation fault",
+        "exited with code ",
+    ];
+
+    let mut matched: Vec<String> = Vec::new();
+    let mut last: Option<&str> = None;
+    for raw_line in clean.lines().rev() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
         }
-    };
+        let lower = line.to_ascii_lowercase();
+        let is_err = PATTERNS.iter().any(|p| lower.contains(p));
+        if !is_err {
+            continue;
+        }
+        if last == Some(line) {
+            continue;
+        }
+        last = Some(line);
+        matched.push(line.to_string());
+        if matched.len() >= max {
+            break;
+        }
+    }
+    matched.reverse();
+    matched
+}
 
-    let buf = entry.buffered_output;
+fn analyze_app_logs(
+    task_id: &str,
+    terminal_id: Option<String>,
+    running: bool,
+    exit_code: Option<u32>,
+    buf: &str,
+    tail_bytes: i64,
+    raw: bool,
+) -> AppLogsOutcome {
     let take = (tail_bytes as usize).min(buf.len());
     let start = buf.len().saturating_sub(take);
-    let output = if let Some(slice_start) = nearest_char_boundary(&buf, start) {
-        buf[slice_start..].to_string()
+    let sliced = if let Some(slice_start) = nearest_char_boundary(buf, start) {
+        &buf[slice_start..]
     } else {
         buf
     };
+    let clean = strip_ansi(sliced);
+    let error_lines = extract_error_lines(&clean, 25);
+    let has_errors = !error_lines.is_empty() || exit_code.is_some_and(|c| c != 0);
+    let output = if raw { sliced.to_string() } else { clean };
     let bytes = output.len() as i64;
 
-    Ok(AppLogsOutcome {
+    AppLogsOutcome {
         task_id: task_id.to_string(),
-        terminal_id: Some(entry.terminal_id),
-        running: true,
+        terminal_id,
+        running,
+        exit_code,
+        has_errors,
+        error_lines,
         output,
         bytes,
-    })
+    }
 }
 
 /// Walk forward from `from` until we land on a UTF-8 char boundary so the
@@ -1929,10 +2271,22 @@ fn nearest_char_boundary(s: &str, from: usize) -> Option<usize> {
     Some(i)
 }
 
-fn find_start_command_pty(map: &crate::pty::ActivePtyMap, task_id: &str) -> Option<String> {
-    map.iter()
-        .find(|e| e.value().task_id == task_id && e.value().is_start_command)
-        .map(|e| e.key().clone())
+/// Locate the start-command PTY for `task_id`, preferring a live (running)
+/// instance over an already-exited one. Returns `(terminal_id, is_running)`.
+fn find_start_command_pty(map: &crate::pty::ActivePtyMap, task_id: &str) -> Option<(String, bool)> {
+    let mut exited: Option<String> = None;
+    for entry in map.iter() {
+        let h = entry.value();
+        if h.task_id == task_id && h.is_start_command {
+            if !h.output.has_exited() {
+                return Some((entry.key().clone(), true));
+            }
+            if exited.is_none() {
+                exited = Some(entry.key().clone());
+            }
+        }
+    }
+    exited.map(|id| (id, false))
 }
 
 /// Path to the per-task verun MCP config file: `<app_data>/mcp-configs/<task-id>.json`.
@@ -2052,6 +2406,7 @@ const SAFE_AUTO_APPROVED_TOOLS: &[&str] = &[
     "verun_app_start",
     "verun_app_stop",
     "verun_app_restart",
+    "verun_app_send_input",
 ];
 
 /// Canonical Unix socket path for the in-app MCP host. macOS caps
@@ -3804,7 +4159,13 @@ mod tests {
                     McpAction::AppStop { reply, .. } => {
                         let _ = reply.send(Err("not supported by this test worker".into()));
                     }
+                    McpAction::AppRestart { reply, .. } => {
+                        let _ = reply.send(Err("not supported by this test worker".into()));
+                    }
                     McpAction::AppLogs { reply, .. } => {
+                        let _ = reply.send(Err("not supported by this test worker".into()));
+                    }
+                    McpAction::AppSendInput { reply, .. } => {
                         let _ = reply.send(Err("not supported by this test worker".into()));
                     }
                     McpAction::CreateSession { reply, .. } => {
@@ -4219,7 +4580,13 @@ mod tests {
                     McpAction::AppStop { reply, .. } => {
                         let _ = reply.send(Err("not supported by this test worker".into()));
                     }
+                    McpAction::AppRestart { reply, .. } => {
+                        let _ = reply.send(Err("not supported by this test worker".into()));
+                    }
                     McpAction::AppLogs { reply, .. } => {
+                        let _ = reply.send(Err("not supported by this test worker".into()));
+                    }
+                    McpAction::AppSendInput { reply, .. } => {
                         let _ = reply.send(Err("not supported by this test worker".into()));
                     }
                     McpAction::CreateSession { reply, .. } => {
@@ -4616,12 +4983,14 @@ mod tests {
     struct CapturedAppCalls {
         starts: Vec<String>,
         stops: Vec<String>,
+        restarts: Vec<String>,
         logs: Vec<(String, i64)>,
+        inputs: Vec<(String, String, bool)>,
     }
 
     type CapturedApps = std::sync::Arc<tokio::sync::Mutex<CapturedAppCalls>>;
 
-    /// Worker that records app_start/stop/logs args and replies with the
+    /// Worker that records app_start/stop/restart/logs/send_input args and replies with the
     /// supplied outcomes. Used to assert the tool layer's contract without a
     /// real PTY.
     fn spawn_capture_app_worker(
@@ -4644,10 +5013,15 @@ mod tests {
                         captured_for_worker.lock().await.stops.push(task_id);
                         let _ = reply.send(Ok(stop.clone()));
                     }
+                    McpAction::AppRestart { task_id, reply } => {
+                        captured_for_worker.lock().await.restarts.push(task_id);
+                        let _ = reply.send(Ok(start.clone()));
+                    }
                     McpAction::AppLogs {
                         task_id,
                         tail_bytes,
                         reply,
+                        ..
                     } => {
                         captured_for_worker
                             .lock()
@@ -4655,6 +5029,25 @@ mod tests {
                             .logs
                             .push((task_id, tail_bytes));
                         let _ = reply.send(Ok(logs.clone()));
+                    }
+                    McpAction::AppSendInput {
+                        task_id,
+                        input,
+                        append_newline,
+                        reply,
+                    } => {
+                        let bytes = input.len() + usize::from(append_newline);
+                        captured_for_worker
+                            .lock()
+                            .await
+                            .inputs
+                            .push((task_id.clone(), input, append_newline));
+                        let _ = reply.send(Ok(AppSendInputOutcome {
+                            task_id,
+                            terminal_id: start.terminal_id.clone(),
+                            sent: true,
+                            bytes,
+                        }));
                     }
                     McpAction::SendUserMessage { reply, .. } => {
                         let _ = reply.send(Ok(()));
@@ -4691,6 +5084,9 @@ mod tests {
                 task_id: "t-a".into(),
                 terminal_id: Some("term-1".into()),
                 running: true,
+                exit_code: None,
+                has_errors: false,
+                error_lines: Vec::new(),
                 output: "ready on http://localhost:3000\n".into(),
                 bytes: 31,
             },
@@ -5039,7 +5435,91 @@ mod tests {
         let tools = resp.result.unwrap()["tools"].as_array().cloned().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "verun_app_start"));
         assert!(tools.iter().any(|t| t["name"] == "verun_app_stop"));
+        assert!(tools.iter().any(|t| t["name"] == "verun_app_restart"));
         assert!(tools.iter().any(|t| t["name"] == "verun_app_logs"));
+        assert!(tools.iter().any(|t| t["name"] == "verun_app_send_input"));
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_cr() {
+        let raw = "\x1b[31mERROR\x1b[0m: build failed\r\n\x1b]0;title\x07ok\n";
+        assert_eq!(strip_ansi(raw), "ERROR: build failed\nok\n");
+    }
+
+    #[test]
+    fn extract_error_lines_catches_build_and_runtime_errors() {
+        let log = "vite v6.4.1 dev server\nready in 200ms\nTypeError: Cannot read properties of undefined\n    at App.tsx:12\nEADDRINUSE: port 3000 already in use\n";
+        let errs = extract_error_lines(log, 10);
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("TypeError"));
+        assert!(errs[1].contains("EADDRINUSE"));
+    }
+
+    #[test]
+    fn analyze_app_logs_reports_crashed_exit_code_and_errors() {
+        let out = analyze_app_logs(
+            "t-a",
+            Some("term-1".into()),
+            false,
+            Some(1),
+            "\x1b[31merror[E0425]: cannot find value `x`\x1b[0m\n",
+            16384,
+            false,
+        );
+        assert!(!out.running);
+        assert_eq!(out.exit_code, Some(1));
+        assert!(out.has_errors);
+        assert_eq!(out.error_lines, vec!["error[E0425]: cannot find value `x`"]);
+        assert!(!out.output.contains('\x1b'));
+    }
+
+    #[tokio::test]
+    async fn app_restart_and_send_input_dispatch_cleanly() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "App")))
+            .await
+            .unwrap();
+        process_write(
+            &pool,
+            DbWrite::InsertTask(task("t-a", "p-1", "alpha", 1000)),
+        )
+        .await
+        .unwrap();
+
+        let (start, stop, logs) = default_outcomes();
+        let (tx, captured) = spawn_capture_app_worker(start, stop, logs);
+        let ctx = McpContext {
+            pool: pool.clone(),
+            caller_task_id: Some("t-a".into()),
+            actions: Some(tx),
+        };
+
+        let restart_req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: json!({ "name": "verun_app_restart", "arguments": {} }),
+        };
+        let r1 = dispatch(&ctx, restart_req).await;
+        assert!(r1.error.is_none(), "{:?}", r1.error);
+        let p1 = extract_payload(&r1);
+        assert_eq!(p1["terminal_id"], "term-1");
+
+        let input_req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "tools/call".into(),
+            params: json!({ "name": "verun_app_send_input", "arguments": { "input": "r", "append_newline": true } }),
+        };
+        let r2 = dispatch(&ctx, input_req).await;
+        assert!(r2.error.is_none(), "{:?}", r2.error);
+        let p2 = extract_payload(&r2);
+        assert_eq!(p2["sent"], true);
+        assert_eq!(captured.lock().await.restarts, vec!["t-a".to_string()]);
+        assert_eq!(
+            captured.lock().await.inputs,
+            vec![("t-a".to_string(), "r".to_string(), true)]
+        );
     }
 
     #[tokio::test]

@@ -7,6 +7,8 @@ import type {
   HoldKey, Language, ModelId, VoiceError, VoiceErrorEvent, VoiceLevelEvent, VoiceModelProgressEvent,
   VoiceState, VoiceStateEvent, VoiceStatus, VoiceTakeDroppedEvent, VoiceTranscriptEvent,
 } from '../types/voice'
+import { EditorView } from '@codemirror/view'
+import { dictationInsertText } from '../lib/dictationInsert'
 import { sessionById } from './sessions'
 import { projectById } from './projects'
 import { appendToDraft, newTaskDraftProject } from './sessionDrafts'
@@ -117,6 +119,7 @@ async function act(run: () => Promise<VoiceStatus>): Promise<void> {
 /** Re-reads the status (permissions may have changed in System Settings). */
 export const refreshVoiceStatus = () => act(ipc.voiceStatus)
 export const setDictationEnabled = (enabled: boolean) => act(() => ipc.voiceSetEnabled(enabled))
+export const setDictationGlobalEnabled = (enabled: boolean) => act(() => ipc.voiceSetGlobalEnabled(enabled))
 /** The language a `voice_set_language` call is on its way to set, so it is not sent twice. */
 let languageInFlight: Language | null = null
 
@@ -253,6 +256,95 @@ export function openDictationSetup(request: DictationSetupRequest = { reason: 'e
 
 // Registered targets, oldest first; the last one is the visible composer.
 let targets: DictationTarget[] = []
+const [hasRegisteredTarget, setHasRegisteredTarget] = createSignal(false)
+export { hasRegisteredTarget }
+
+// Focused terminal paste handler (registered by ShellTerminal on focus/blur).
+let activeTerminalPaste: ((text: string) => void) | null = null
+export function registerActiveTerminalPaste(paste: (text: string) => void): () => void {
+  activeTerminalPaste = paste
+  return () => {
+    if (activeTerminalPaste === paste) activeTerminalPaste = null
+  }
+}
+
+const EDITABLE_INPUT_TYPES = new Set(['', 'text', 'search', 'url', 'email', 'tel', 'password'])
+
+function isEditableInput(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+  if (!el) return false
+  if (el instanceof HTMLTextAreaElement) return !el.readOnly && !el.disabled
+  if (el instanceof HTMLInputElement) {
+    return EDITABLE_INPUT_TYPES.has((el.type || '').toLowerCase()) && !el.readOnly && !el.disabled
+  }
+  return false
+}
+
+function isFocusedInsideComposer(el: Element | null): boolean {
+  return Boolean(el?.closest?.('.composer-editor, [data-dictation-target]'))
+}
+
+function isNonComposerEditableFocused(): boolean {
+  const el = typeof document !== 'undefined' ? document.activeElement : null
+  if (!el || el === document.body || el === document.documentElement) return false
+  if (isFocusedInsideComposer(el)) return false
+  if (el.closest?.('.xterm') && activeTerminalPaste) return true
+  if (el.closest?.('.cm-editor')) return true
+  if (isEditableInput(el)) return true
+  if (el instanceof HTMLElement && el.isContentEditable) return true
+  return false
+}
+
+function insertIntoFocusedElement(text: string): boolean {
+  const el = typeof document !== 'undefined' ? document.activeElement : null
+  if (!el || el === document.body || el === document.documentElement) return false
+
+  // 1. Focused xterm terminal
+  if (el.closest?.('.xterm') && activeTerminalPaste) {
+    activeTerminalPaste(text)
+    return true
+  }
+
+  // 2. Focused CodeMirror 6 editor (CodeEditor, CodeTextarea, etc.)
+  const cmRoot = el.closest?.('.cm-editor')
+  if (cmRoot) {
+    const view = EditorView.findFromDOM(cmRoot as HTMLElement)
+    if (view && !view.state.readOnly) {
+      const { from, to } = view.state.selection.main
+      const doc = view.state.doc.toString()
+      const insert = dictationInsertText(doc, text, { start: from, end: to })
+      view.dispatch({
+        changes: { from, to, insert },
+        selection: { anchor: from + insert.length },
+        scrollIntoView: true,
+      })
+      return true
+    }
+  }
+
+  // 3. Native <input> / <textarea> (Settings, DiffEditor comment box, Search, Command Palette, Dialogs)
+  if (isEditableInput(el)) {
+    const start = el.selectionStart ?? el.value.length
+    const end = el.selectionEnd ?? el.value.length
+    const insert = dictationInsertText(el.value, text, { start, end })
+    if (typeof el.setRangeText === 'function') {
+      el.setRangeText(insert, start, end, 'end')
+    } else {
+      el.value = el.value.slice(0, start) + insert + el.value.slice(end)
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  }
+
+  // 4. Generic contenteditable element
+  if (el instanceof HTMLElement && el.isContentEditable) {
+    if (typeof document.execCommand === 'function') {
+      document.execCommand('insertText', false, text)
+      return true
+    }
+  }
+
+  return false
+}
 
 const label = () => windowContext.windowLabel
 
@@ -290,10 +382,12 @@ function reportTarget() {
 
 export function registerDictationTarget(t: DictationTarget): () => void {
   targets.push(t)
+  setHasRegisteredTarget(targets.length > 0)
   reportTarget()
   return () => {
     const i = targets.indexOf(t)
     if (i >= 0) targets.splice(i, 1)
+    setHasRegisteredTarget(targets.length > 0)
     reportTarget()
   }
 }
@@ -326,23 +420,18 @@ function onState({ state, window, take }: VoiceStateEvent) {
   setRecordingTake(null)
   if (state === 'idle' && window === null) setTakesOut(new Set<number>())
   if (state !== 'recording' || window !== label() || take === null) return
-  if (targets.length > 0) {
-    setTakesOut(new Set(takesOut()).add(take))
-    // The meter starts from silence, not from the last take's final level.
-    setLevel(0)
-    setRecordingTake(take)
-  } else {
-    // The composer went away between this window's last target report and the
-    // recording event (a race): the take would land in a draft no one sees.
-    ipc.voiceCancel().catch(e => console.error('voice cancel:', e))
-    addToast('Dictation works in the chat box and the new task box.', 'info')
-  }
+  setTakesOut(new Set(takesOut()).add(take))
+  // The meter starts from silence, not from the last take's final level.
+  setLevel(0)
+  setRecordingTake(take)
 }
 
 /**
  * The backend sends a transcript to exactly one window: the one the take began
- * in, or the main window once that closed. It goes to the live target of the
- * take's draft in this window, else to that draft.
+ * in, or the main window once that closed. If the user is focused in a
+ * non-composer input/editor/terminal anywhere in Verun, insert right there;
+ * otherwise deliver to the live composer target for the take's draft, or fall
+ * back to its persisted draft.
  */
 function onTranscript({ window, take, text, draft }: VoiceTranscriptEvent) {
   if (window !== label()) return
@@ -350,9 +439,14 @@ function onTranscript({ window, take, text, draft }: VoiceTranscriptEvent) {
   // Nothing to insert. Every target and draft comes through here, so none can
   // turn a blank take into a deleted selection (an empty insertText does that).
   if (!text.trim()) return
+  // If the user is actively focused in a terminal, input, textarea, or non-composer editor,
+  // deliver directly into that focused control so voice mode works anywhere in Verun.
+  if (isNonComposerEditableFocused() && insertIntoFocusedElement(text)) return
   // A remounted composer for the same chat has a new object with the same draft.
   const live = draft !== null && [...targets].reverse().find(t => t.draftId === draft)
   if (live) return live.insert(text)
+  // No pinned composer draft: try any currently focused editable element.
+  if (draft === null && insertIntoFocusedElement(text)) return
   // Its box is hidden, unmounted or sending, or the take is from a window that
   // closed (sent to this one): it goes to that box's draft.
   if (draft !== null && draftExists(draft)) {
@@ -437,6 +531,8 @@ export function __resetVoiceForTests(): void {
   initialized = false
   statusEventSeen = false
   targets = []
+  setHasRegisteredTarget(false)
+  activeTerminalPaste = null
   reportedDraft = undefined
   reportQueued = false
   setStatus(null)
