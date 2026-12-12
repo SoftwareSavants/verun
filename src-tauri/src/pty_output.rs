@@ -4,8 +4,8 @@ use std::sync::{Condvar, Mutex};
 use tokio::sync::Notify;
 
 pub const BATCH_BYTES: usize = 32 * 1024;
-/// How long a trickle of output waits to coalesce before it goes out.
-pub const COALESCE: std::time::Duration = std::time::Duration::from_millis(30);
+/// Sub-frame coalescing window for rapid trailing bursts after a send.
+pub const COALESCE: std::time::Duration = std::time::Duration::from_millis(4);
 // The replay ring evicts whole chunks. Leave one chunk of headroom so
 // eviction cannot discard the unread suffix of a partially consumed chunk.
 pub const BUFFER_BYTES: usize = REPLAY_BUFFER_CAP - BATCH_BYTES;
@@ -16,6 +16,7 @@ struct State {
     cursor: u64,
     sequence: u64,
     in_flight: Option<(u64, u64)>,
+    last_sent: Option<std::time::Instant>,
     closed: bool,
     finished: Option<Option<u32>>,
     exit_sent: bool,
@@ -39,6 +40,7 @@ impl Default for OutputBuffer {
                 cursor: 0,
                 sequence: 0,
                 in_flight: None,
+                last_sent: None,
                 closed: false,
                 finished: None,
                 exit_sent: false,
@@ -122,13 +124,21 @@ impl OutputBuffer {
         true
     }
 
-    /// The pause before the next batch: none while a full batch is already
-    /// waiting (catching up after the terminal was hidden), else `COALESCE`
-    /// so a burst of small writes goes out as one event.
+    /// The pause before the next batch: none when nothing is sendable, when a
+    /// full batch is waiting, or when the terminal was idle (so interactive
+    /// keystrokes and paste echoes render with 0 ms artificial latency). Only
+    /// rapid trailing trickles right after a send coalesce for `COALESCE`.
     pub fn coalesce_pause(&self) -> Option<std::time::Duration> {
         let state = self.state.lock().unwrap();
+        if state.owner.is_none() || state.closed || state.in_flight.is_some() {
+            return None;
+        }
         let behind = state.buffer.total_written().saturating_sub(state.cursor);
-        (state.owner.is_none() || behind < BATCH_BYTES as u64).then_some(COALESCE)
+        if behind == 0 || behind >= BATCH_BYTES as u64 {
+            return None;
+        }
+        let last = state.last_sent?;
+        COALESCE.checked_sub(last.elapsed())
     }
 
     pub fn snapshot(&self) -> (String, u64) {
@@ -162,6 +172,7 @@ impl OutputBuffer {
         state.sequence += 1;
         let sequence = state.sequence;
         state.in_flight = Some((sequence, seq));
+        state.last_sent = Some(std::time::Instant::now());
         Some(Batch {
             window,
             sequence,
@@ -238,22 +249,31 @@ mod tests {
 
     #[test]
     fn a_full_batch_waiting_goes_out_without_the_coalescing_pause() {
-        // Catching up a terminal that was hidden (or redrawing after its xterm
-        // was evicted) streams up to 256 KB. Pausing 30 ms before each 32 KB
-        // batch made that take a quarter second on top of parsing.
         let output = OutputBuffer::default();
-        assert_eq!(output.coalesce_pause(), Some(COALESCE));
+        assert_eq!(output.coalesce_pause(), None, "nothing to send when unattached/empty");
         output.attach("main", 0);
         output.push("ls\r\n");
         assert_eq!(
             output.coalesce_pause(),
-            Some(COALESCE),
-            "a trickle still coalesces"
+            None,
+            "first chunk after idle goes out immediately without coalescing pause"
+        );
+        let first = output.next_batch().unwrap();
+        output.push("more");
+        assert_eq!(
+            output.coalesce_pause(),
+            None,
+            "do not sleep while an in-flight batch is still awaiting ack"
+        );
+        output.acknowledge("main", first.sequence);
+        assert!(
+            output.coalesce_pause().is_some(),
+            "rapid trailing trickle right after a send coalesces briefly"
         );
         output.push(&"a".repeat(BATCH_BYTES * 3));
-        assert_eq!(output.coalesce_pause(), None);
-        let first = output.next_batch().unwrap();
-        output.acknowledge("main", first.sequence);
+        assert_eq!(output.coalesce_pause(), None, "full batch skips coalescing");
+        let second = output.next_batch().unwrap();
+        output.acknowledge("main", second.sequence);
         assert_eq!(output.coalesce_pause(), None, "still a full batch behind");
     }
 

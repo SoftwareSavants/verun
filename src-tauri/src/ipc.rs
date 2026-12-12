@@ -2941,19 +2941,24 @@ pub async fn claude_terminal_close(
 
 #[tauri::command]
 pub async fn read_clipboard() -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    let output = std::process::Command::new("pbpaste").output();
-    #[cfg(target_os = "linux")]
-    let output = std::process::Command::new("xclip")
-        .args(["-selection", "clipboard", "-o"])
-        .output();
-    #[cfg(target_os = "windows")]
-    let output = std::process::Command::new("powershell")
-        .args(["-command", "Get-Clipboard"])
-        .output();
+    flatten_join(
+        tokio::task::spawn_blocking(|| {
+            #[cfg(target_os = "macos")]
+            let output = std::process::Command::new("pbpaste").output();
+            #[cfg(target_os = "linux")]
+            let output = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard", "-o"])
+                .output();
+            #[cfg(target_os = "windows")]
+            let output = std::process::Command::new("powershell")
+                .args(["-command", "Get-Clipboard"])
+                .output();
 
-    let output = output.map_err(|e| format!("Failed to read clipboard: {e}"))?;
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+            let output = output.map_err(|e| format!("Failed to read clipboard: {e}"))?;
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        })
+        .await,
+    )
 }
 
 /// Clipboard contents shaped for pasting: Finder files, an image saved to a
@@ -2996,28 +3001,36 @@ pub async fn copy_image_to_clipboard(request: tauri::ipc::Request<'_>) -> Result
     #[cfg(target_os = "macos")]
     {
         let ext = ext_for_mime(&mime_type);
-        let tmp = std::env::temp_dir().join(format!("verun-clip-{}.{}", Uuid::new_v4(), ext));
-        std::fs::write(&tmp, bytes).map_err(|e| format!("Failed to write temp file: {e}"))?;
-        let posix = tmp.to_string_lossy().replace('"', "\\\"");
-        // PNGf is the universal pasteboard image flavor on macOS; AppKit will
-        // accept jpeg/gif/webp bytes flagged this way for the standard image pasteboards
-        // we whitelist on the frontend.
-        let script = format!(
-            "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
-            posix
-        );
-        let result = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output();
-        let _ = std::fs::remove_file(&tmp);
-        let output = result.map_err(|e| format!("Failed to run osascript: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "osascript failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(())
+        let owned = bytes.to_vec();
+        flatten_join(
+            tokio::task::spawn_blocking(move || {
+                let tmp =
+                    std::env::temp_dir().join(format!("verun-clip-{}.{}", Uuid::new_v4(), ext));
+                std::fs::write(&tmp, &owned)
+                    .map_err(|e| format!("Failed to write temp file: {e}"))?;
+                let posix = tmp.to_string_lossy().replace('"', "\\\"");
+                // PNGf is the universal pasteboard image flavor on macOS; AppKit will
+                // accept jpeg/gif/webp bytes flagged this way for the standard image pasteboards
+                // we whitelist on the frontend.
+                let script = format!(
+                    "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
+                    posix
+                );
+                let result = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .output();
+                let _ = std::fs::remove_file(&tmp);
+                let output = result.map_err(|e| format!("Failed to run osascript: {e}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "osascript failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                Ok(())
+            })
+            .await,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -71,6 +71,7 @@ vi.mock('./FileMention', () => ({ FileMention: () => null }))
 vi.mock('./ImageViewer', () => ({ ImageViewer: () => null }))
 vi.mock('./BlobImage', () => ({ BlobImage: () => null }))
 
+import { EditorView } from '@codemirror/view'
 import { MessageInput } from './MessageInput'
 import { setPlanFilePathForSession, planFilePathForSession, setPlanModeForSession, planModeForSession } from '../store/sessionContext'
 import { addStep, clearSteps, getSteps } from '../store/steps'
@@ -214,7 +215,7 @@ describe('MessageInput send', () => {
     finish(false)
     await flush()
 
-    expect(editor(container).textContent).toBe('Fix the bug\nand add a test')
+    expect(EditorView.findFromDOM(editor(container))!.state.doc.toString()).toBe('Fix the bug\nand add a test')
   })
 
   test('the message goes back to its own session if the user moved to another one meanwhile', async () => {

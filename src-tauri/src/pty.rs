@@ -119,7 +119,9 @@ pub struct PtyHandle {
     /// "setup" or "destroy" when spawned as a lifecycle hook, else None.
     pub hook_type: Option<String>,
     pub master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
-    pub writer: Mutex<Box<dyn Write + Send>>,
+    /// Dedicated FIFO writer queue so large pastes never hold the DashMap shard
+    /// lock or reorder concurrent `pty_write` calls.
+    pub writer_tx: std::sync::mpsc::Sender<Vec<u8>>,
     pub child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     pub output: Arc<OutputBuffer>,
 }
@@ -292,10 +294,24 @@ pub fn spawn_pty(
         .try_clone_reader()
         .map_err(|e| format!("Failed to clone PTY reader: {e}"))?;
 
-    let writer = pair
+    let mut writer = pair
         .master
         .take_writer()
         .map_err(|e| format!("Failed to take PTY writer: {e}"))?;
+
+    // Dedicated OS writer thread drains writes in FIFO order without holding
+    // the ActivePtyMap DashMap shard lock across blocking kernel TTY writes.
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Ok(bytes) = writer_rx.recv() {
+            if writer.write_all(&bytes).is_err() {
+                break;
+            }
+            if writer.flush().is_err() {
+                break;
+            }
+        }
+    });
 
     let display_name = name_override.unwrap_or_else(|| shell_name.clone());
     let output = Arc::new(OutputBuffer::default());
@@ -311,7 +327,7 @@ pub fn spawn_pty(
             is_start_command,
             hook_type,
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer_tx: writer_tx.clone(),
             child: Mutex::new(child),
             output: Arc::clone(&output),
         },
@@ -321,12 +337,7 @@ pub fn spawn_pty(
     if write_initial {
         if let Some(ref cmd) = initial_command {
             if !cmd.is_empty() {
-                if let Some(handle) = map.get(&terminal_id) {
-                    if let Ok(mut w) = handle.writer.lock() {
-                        let _ = w.write_all(format!("{cmd}\n").as_bytes());
-                        let _ = w.flush();
-                    }
-                }
+                let _ = writer_tx.send(format!("{cmd}\n").into_bytes());
             }
         }
     }
@@ -431,21 +442,17 @@ pub fn spawn_pty(
     })
 }
 
-/// Write user input to the PTY.
+/// Write user input to the PTY (enqueues on the dedicated FIFO writer thread
+/// and drops the DashMap shard lock immediately).
 pub fn write_pty(map: &ActivePtyMap, terminal_id: &str, data: &[u8]) -> Result<(), String> {
-    let handle = map
-        .get(terminal_id)
-        .ok_or_else(|| format!("Terminal {terminal_id} not found"))?;
-    let mut writer = handle
-        .writer
-        .lock()
-        .map_err(|e| format!("Writer lock failed: {e}"))?;
-    writer
-        .write_all(data)
-        .map_err(|e| format!("PTY write failed: {e}"))?;
-    writer
-        .flush()
-        .map_err(|e| format!("PTY flush failed: {e}"))?;
+    let tx = {
+        let handle = map
+            .get(terminal_id)
+            .ok_or_else(|| format!("Terminal {terminal_id} not found"))?;
+        handle.writer_tx.clone()
+    };
+    tx.send(data.to_vec())
+        .map_err(|_| "PTY writer closed".to_string())?;
     // Mark the user as having committed a command if their input contains a
     // newline / carriage return — the idle watcher will reload PATH once the
     // PTY output stream goes quiet.
@@ -707,7 +714,15 @@ pub(crate) fn insert_test_pty(map: &ActivePtyMap, terminal_id: &str, output: Arc
     command.args(["-c", "exit 0"]);
     let mut child = pair.slave.spawn_command(command).unwrap();
     child.wait().unwrap();
-    let writer = pair.master.take_writer().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Ok(bytes) = writer_rx.recv() {
+            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                break;
+            }
+        }
+    });
     map.insert(
         terminal_id.to_string(),
         PtyHandle {
@@ -718,7 +733,7 @@ pub(crate) fn insert_test_pty(map: &ActivePtyMap, terminal_id: &str, output: Arc
             is_start_command: false,
             hook_type: None,
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer_tx,
             child: Mutex::new(child),
             output,
         },

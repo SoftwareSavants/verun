@@ -54,7 +54,7 @@ export function setupCaptureKeyHandler(container: HTMLElement, term: XTerm, term
     if (mod && e.key === 'ArrowDown') { e.preventDefault(); term.scrollToBottom(); return }
     // Block PTY writes when stopped
     if (isStopped?.()) return
-    if (mod && e.key === 'v') {
+    if (mod && e.key.toLowerCase() === 'v') {
       e.preventDefault()
       e.stopImmediatePropagation()
       // Images and Finder files paste as quoted paths (agents attach image
@@ -70,6 +70,27 @@ export function setupCaptureKeyHandler(container: HTMLElement, term: XTerm, term
     if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); ipc.ptyWrite(terminalId, '\x1bb'); return }
     if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); ipc.ptyWrite(terminalId, '\x1bf'); return }
     if (e.altKey && e.key === 'Backspace') { e.preventDefault(); ipc.ptyWrite(terminalId, '\x17'); return }
+  }, true)
+
+  // Capture-phase DOM paste handler (right-click Paste, Edit → Paste):
+  // fast-path plain text synchronously with zero IPC; delegate files/images
+  // and empty/URL pastes (browser-copied images) to Rust's native pasteboard.
+  container.addEventListener('paste', (e: ClipboardEvent) => {
+    const inInput = (e.target as HTMLElement | null)?.tagName === 'INPUT'
+    if (inInput || isStopped?.()) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    const dt = e.clipboardData
+    const items = dt?.items ? Array.from(dt.items) : []
+    const hasFile = items.some(item => item.kind === 'file')
+    const text = dt?.getData('text/plain') ?? ''
+    const trimmed = text.trim()
+    const isSingleUrl = trimmed.length > 0 && !/\s/.test(trimmed) && (trimmed.startsWith('http://') || trimmed.startsWith('https://'))
+    if (!hasFile && trimmed.length > 0 && !isSingleUrl) {
+      term.paste(text)
+      return
+    }
+    ipc.readClipboardPaste().then(clip => term.paste(terminalPasteText(clip))).catch(() => {})
   }, true)
 }
 

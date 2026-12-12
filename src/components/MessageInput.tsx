@@ -30,7 +30,7 @@ import { clearDraft, loadDraftAttachments, loadDraftMessage, onDraftAppended, sa
 import { formatCost as fmtCost, formatTokens as fmtTokens, formatDurationShort } from '../lib/format'
 import { decidePlanAction } from '../lib/planAction'
 import { isImagePath, mentionPathForFile } from '../lib/composerFiles'
-import { parseMentions } from '../lib/mentions'
+import { formatMention } from '../lib/mentions'
 import { decideQuestionKeyAction, QUESTION_SKIP_MESSAGE } from '../lib/questionKeyAction'
 import { decideApprovalKeyAction } from '../lib/approvalKeyAction'
 import { ELICITATION_TOOL_NAME } from '../lib/mcpElicitation'
@@ -38,12 +38,11 @@ import { McpElicitationCard } from './McpElicitationCard'
 import { McpStatusChip } from './McpStatusChip'
 import { accountKey, inheritedSelection } from '../lib/accounts'
 import { openNewSession } from '../lib/newSession'
-import { typeText } from '../lib/typeText'
 import { fileDrag, onFileDrop } from '../store/fileDrag'
 import { registerDictationTarget } from '../store/voice'
 import { insertDictation, dictationInsertText } from '../lib/dictationInsert'
-import { serializeComposer, composerSelection, composerRangeOffsets, composerEndRange, moveOutOfMentions } from '../lib/composerText'
 import { DictationControl } from './DictationControl'
+import { ComposerEditor, type ComposerEditorHandle } from './ComposerEditor'
 
 interface Props {
   sessionId: string | null
@@ -276,7 +275,7 @@ function queuedNote(taskId: string): string {
 
 export const MessageInput: Component<Props> = (props) => {
   let fileInputRef!: HTMLInputElement
-  let inputRef!: HTMLDivElement
+  let editorRef: ComposerEditorHandle | undefined
   let customAnswerRef!: HTMLInputElement
 
   const sessionAgent = () => {
@@ -285,72 +284,13 @@ export const MessageInput: Component<Props> = (props) => {
     return at ? agents.find(a => a.id === at) : undefined
   }
 
-  // ── Contenteditable helpers ──────────────────────────────────────────
-  // The input is a contenteditable div with text nodes + badge spans.
-  // `data-mention` spans are non-editable inline badges.
-  // serializeInput() reads the DOM and returns plain text with @path tokens.
-
-  const serializeInput = (): string => (inputRef ? serializeComposer(inputRef) : '')
-
-  const setInputContent = (text: string) => {
-    if (!inputRef) return
-    // Parse text into mixed text nodes + badge elements
-    inputRef.innerHTML = ''
-    for (const seg of parseMentions(text)) {
-      inputRef.appendChild(seg.type === 'mention'
-        ? wrapBadge(createMentionBadge(seg.value))
-        : document.createTextNode(seg.value))
-    }
-    autoResizeInput()
-  }
-
-  const ZWS = '\u200B' // zero-width space — cursor landing pad around badges
-
-  const createMentionBadge = (filePath: string): HTMLSpanElement => {
-    const span = document.createElement('span')
-    span.dataset.mention = filePath
-    span.contentEditable = 'false'
-    span.className = 'inline-flex items-center gap-1 rounded-md font-mono ring-1 px-1.5 py-0.5 text-xs bg-accent/10 ring-accent/15 hover:bg-accent/20 transition-colors cursor-pointer align-baseline mx-0.5 select-all'
-    span.title = filePath
-    const name = filePath.split('/').pop() ?? filePath
-    span.textContent = name
-    span.addEventListener('click', () => {
-      const tid = selectedTaskId()
-      if (tid) openFile(tid, filePath, name)
-    })
-    return span
-  }
-
-  /** Wrap a badge with ZWS text nodes so the cursor can land before/after it */
-  const wrapBadge = (badge: HTMLSpanElement): DocumentFragment => {
-    const frag = document.createDocumentFragment()
-    frag.appendChild(document.createTextNode(ZWS))
-    frag.appendChild(badge)
-    frag.appendChild(document.createTextNode(ZWS))
-    return frag
-  }
-
-  /** The caret's offset into `serializeInput()`, block line breaks included; 0 when the caret is not in the input. */
-  const getCursorOffset = (): number => (inputRef ? composerSelection(inputRef)?.start : undefined) ?? 0
+  const getCursorOffset = (): number => editorRef?.getSelection().from ?? 0
 
   const setCursorToEnd = () => {
-    if (!inputRef) return
-    const sel = window.getSelection()
-    if (!sel) return
-    const range = document.createRange()
-    range.selectNodeContents(inputRef)
-    range.collapse(false)
-    sel.removeAllRanges()
-    sel.addRange(range)
+    if (!editorRef) return
+    editorRef.setSelection(editorRef.getValue().length)
   }
 
-  const autoResizeInput = () => {
-    if (!inputRef) return
-    const prev = inputRef.scrollTop
-    inputRef.style.height = 'auto'
-    inputRef.style.height = Math.min(inputRef.scrollHeight, 200) + 'px'
-    inputRef.scrollTop = prev
-  }
   // Drafts are keyed by sessionId so each session inside a task has its own
   // composer text + attachments. Task-scoped settings (plan mode, model,
   // trust level, …) are still keyed by taskId further down.
@@ -384,20 +324,12 @@ export const MessageInput: Component<Props> = (props) => {
       else persistDraft(sid)
     }
   }
-  /** Set message signal + sync the contenteditable DOM */
+  /** Set message signal + sync the CodeMirror composer */
   const setMessage = (v: string) => {
     setMessageRaw(v)
-    if (!inputRef) return
-    // Sync DOM when set programmatically (not from handleInput which already has the DOM right)
-    const current = serializeInput()
-    if (current !== v) {
-      if (v === '') {
-        inputRef.textContent = ''
-      } else {
-        setInputContent(v)
-        setCursorToEnd()
-      }
-      autoResizeInput()
+    if (!editorRef) return
+    if (editorRef.getValue() !== v) {
+      editorRef.setValue(v, { moveCursorToEnd: v.length > 0 })
     }
   }
   // Dictation target while a session is open and on screen (the task board hides
@@ -410,45 +342,28 @@ export const MessageInput: Component<Props> = (props) => {
   })
   /**
    * Dictated text goes in as plain text (never a badge) and never opens or leaves
-   * open the mention or command popover. Focused: at the caret, typed in like a
-   * paste so Cmd+Z undoes it. Unfocused: at the end of the last line shown,
-   * without touching focus or the selection (typing it would need focus).
+   * open the mention or command popover. Focused: at the caret, as one undoable
+   * edit. Unfocused: appended at the end without stealing focus.
    */
   function insertDictated(take: string) {
-    if (!inputRef) return
-    const current = serializeInput()
-    const docSel = window.getSelection()
-    const focused = document.activeElement === inputRef && composerSelection(inputRef) !== null
-    let range = focused && docSel ? docSel.getRangeAt(0) : composerEndRange(inputRef)
-    // Text put inside a badge would vanish with it: an edge inside one moves to just after it.
-    if (focused) moveOutOfMentions(range, inputRef)
-    const text = dictationInsertText(current, take, composerRangeOffsets(inputRef, range))
+    if (!editorRef) return
+    const current = editorRef.getValue()
+    const focused = editorRef.hasFocus()
+    const sel = editorRef.getSelection()
+    const range = focused ? { start: sel.from, end: sel.to } : null
+    const text = dictationInsertText(current, take, range)
     if (!text) return
-    // An empty input may hold a stray <br>; text after it would start a new line.
-    if (current === '') {
-      inputRef.textContent = ''
-      range = composerEndRange(inputRef)
+    const insertRange = focused
+      ? { from: sel.from, to: sel.to }
+      : { from: current.length, to: current.length }
+    dictating = true
+    try {
+      editorRef.insertText(text, insertRange)
+    } finally {
+      dictating = false
     }
-    if (focused && docSel) {
-      docSel.removeAllRanges()
-      docSel.addRange(range)
-      dictating = true
-      let inserted = false
-      try {
-        inserted = insertTextAtSelection(text)
-      } finally {
-        dictating = false
-      }
-      // The caret move queues a selectionchange, handled a frame later: hold the
-      // popovers closed for exactly what the take left, until the user changes it.
-      if (inserted) overlaysHeldFor = { value: message(), caret: getCursorOffset() }
-    } else {
-      const node = document.createTextNode(text)
-      range.deleteContents()
-      range.insertNode(node)
-      // Overlays follow the caret, which is elsewhere; the input's blur already closed them.
-      setMessageRaw(serializeInput())
-      autoResizeInput()
+    if (focused) {
+      overlaysHeldFor = { value: editorRef.getValue(), caret: editorRef.getSelection().from }
     }
   }
   // A take saved to the stored draft of a session this composer holds in memory
@@ -521,10 +436,9 @@ export const MessageInput: Component<Props> = (props) => {
     setChatPrefillRequest(null) // consume
     setMessage(req.text)
     requestAnimationFrame(() => {
-      if (inputRef) {
-        setInputContent(req.text)
-        setCursorToEnd()
-        inputRef.focus()
+      if (editorRef) {
+        editorRef.setValue(req.text, { moveCursorToEnd: true })
+        editorRef.focus()
       }
     })
   }))
@@ -577,13 +491,10 @@ export const MessageInput: Component<Props> = (props) => {
       const savedAtt = loadDraftAttachments(sid)
       if (savedAtt.length > 0) setSessionAttachments(prev => ({ ...prev, [sid]: savedAtt }))
     }
-    // Sync the contenteditable DOM to the restored draft
-    if (inputRef) {
+    // Restore per-session editor state (including undo/redo history, cursor, scroll)
+    if (editorRef) {
       const msg = sessionMessages()[sid] ?? ''
-      if (serializeInput() !== msg) {
-        if (msg === '') inputRef.textContent = ''
-        else { setInputContent(msg); setCursorToEnd() }
-      }
+      editorRef.switchSession(sid, msg)
     }
   }))
 
@@ -888,27 +799,18 @@ export const MessageInput: Component<Props> = (props) => {
     setIsCustomSelected({})
   }))
 
-  // Sync contenteditable DOM when task changes (each task has its own message)
+  // Focus composer when task changes
   createEffect(on(selectedTaskId, () => {
     setPlanFeedback('')
-    if (inputRef) {
-      const msg = message()
-      if (msg) {
-        setInputContent(msg)
-      } else {
-        inputRef.textContent = ''
-      }
-      inputRef.style.height = 'auto'
-      if (props.sessionId) {
-        requestAnimationFrame(() => { inputRef.focus(); setCursorToEnd() })
-      }
+    if (editorRef && props.sessionId) {
+      requestAnimationFrame(() => { editorRef?.focus(); setCursorToEnd() })
     }
   }))
 
   // Auto-focus input when user starts typing anywhere
   onMount(() => {
     requestAnimationFrame(() => {
-      if (inputRef && props.sessionId) inputRef.focus()
+      if (editorRef && props.sessionId) editorRef.focus()
     })
 
     const handler = (e: KeyboardEvent) => {
@@ -917,9 +819,9 @@ export const MessageInput: Component<Props> = (props) => {
       if (active && ((active as HTMLElement).isContentEditable || active.closest('.cm-editor'))) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
       if (e.key.length !== 1) return // non-printable
-      if (!inputRef || !props.sessionId) return
+      if (!editorRef || !props.sessionId) return
 
-      inputRef.focus()
+      editorRef.focus()
     }
     window.addEventListener('keydown', handler)
     onCleanup(() => window.removeEventListener('keydown', handler))
@@ -929,28 +831,14 @@ export const MessageInput: Component<Props> = (props) => {
   // (e.g. an xterm instance) is already holding focus — otherwise we steal it.
   onMount(() => {
     const handler = () => {
-      if (!inputRef || !props.sessionId) return
+      if (!editorRef || !props.sessionId) return
       const active = document.activeElement
-      if (active && active !== document.body && active !== inputRef) return
-      requestAnimationFrame(() => inputRef.focus())
+      const editorDom = editorRef.dom()
+      if (active && active !== document.body && active !== editorDom && !active.closest('.cm-editor')) return
+      requestAnimationFrame(() => editorRef?.focus())
     }
     window.addEventListener('focus', handler)
     onCleanup(() => window.removeEventListener('focus', handler))
-  })
-
-  // Re-evaluate overlays when cursor moves (arrow keys, click to reposition)
-  onMount(() => {
-    let raf = 0
-    const handler = () => {
-      if (!inputRef || document.activeElement !== inputRef) return
-      cancelAnimationFrame(raf)
-      raf = requestAnimationFrame(() => updateOverlays())
-    }
-    document.addEventListener('selectionchange', handler)
-    onCleanup(() => {
-      document.removeEventListener('selectionchange', handler)
-      cancelAnimationFrame(raf)
-    })
   })
 
   const addFiles = async (files: FileList | File[]) => {
@@ -961,33 +849,16 @@ export const MessageInput: Component<Props> = (props) => {
     }
   }
 
-  /** Insert @-mention badges at the caret (or at the end if the input isn't focused). */
+  /** Insert @-mention tokens at the caret (or at the end if the input isn't focused). */
   const insertMentions = (filePaths: string[]) => {
-    if (!inputRef || filePaths.length === 0) return
-    const frag = document.createDocumentFragment()
-    for (const p of filePaths) {
-      frag.appendChild(wrapBadge(createMentionBadge(p)))
-      frag.appendChild(document.createTextNode(' '))
-    }
-    const tail = frag.lastChild!
-    const sel = window.getSelection()
-    const range = sel && sel.rangeCount > 0 && inputRef.contains(sel.getRangeAt(0).startContainer)
-      ? sel.getRangeAt(0)
-      : null
-    if (range) {
-      range.deleteContents()
-      range.insertNode(frag)
-    } else {
-      inputRef.appendChild(frag)
-    }
-    const after = document.createRange()
-    after.setStartAfter(tail)
-    after.collapse(true)
-    sel?.removeAllRanges()
-    sel?.addRange(after)
-    setMessageRaw(serializeInput())
-    autoResizeInput()
-    inputRef.focus()
+    if (!editorRef || filePaths.length === 0) return
+    const tokens = filePaths.map(p => `${formatMention(p)} `).join('')
+    const focused = editorRef.hasFocus()
+    const range = focused
+      ? editorRef.getSelection()
+      : { from: editorRef.getValue().length, to: editorRef.getValue().length }
+    editorRef.replaceRange(range.from, range.to, tokens)
+    editorRef.focus()
   }
 
   /** Native file paths (drop / Finder paste): images attach, everything else becomes an @-mention. */
@@ -1179,55 +1050,23 @@ export const MessageInput: Component<Props> = (props) => {
       handleAppCommand(cmd)
     } else {
       setMessage(`/${cmd.name} `)
-      setInputContent(`/${cmd.name} `)
       setShowPalette(false)
-      inputRef?.focus()
+      editorRef?.focus()
       setCursorToEnd()
     }
   }
 
   const handleFileMentionSelect = (filePath: string) => {
-    if (!inputRef) return
+    if (!editorRef) return
     setShowFileMention(false)
-
-    // Find and remove the @query text from the DOM, then insert badge + space
-    const sel = window.getSelection()
-    if (!sel || sel.rangeCount === 0) return
-
-    const range = sel.getRangeAt(0)
-    const textNode = range.startContainer
-    if (textNode.nodeType !== Node.TEXT_NODE) return
-
-    const text = textNode.textContent ?? ''
-    const cursorPos = range.startOffset
-    // Walk backwards to find the @ trigger
-    let atIdx = cursorPos - 1
-    while (atIdx >= 0 && text[atIdx] !== '@') atIdx--
-    // Also account for possible space before @
-    const beforeAt = text.slice(0, atIdx)
-    const afterCursor = text.slice(cursorPos)
-
-    // Replace the text node: [beforeAt] [ZWS badge ZWS] [space + afterCursor]
-    const parent = textNode.parentNode!
-    const beforeNode = document.createTextNode(beforeAt)
-    const wrapped = wrapBadge(createMentionBadge(filePath))
-    const afterNode = document.createTextNode(' ' + afterCursor)
-
-    parent.insertBefore(beforeNode, textNode)
-    parent.insertBefore(wrapped, textNode)
-    parent.insertBefore(afterNode, textNode)
-    parent.removeChild(textNode)
-
-    // Place cursor after the space
-    const newRange = document.createRange()
-    newRange.setStart(afterNode, 1)
-    newRange.collapse(true)
-    sel.removeAllRanges()
-    sel.addRange(newRange)
-
-    setMessageRaw(serializeInput())
-    autoResizeInput()
-    inputRef.focus()
+    const val = editorRef.getValue()
+    const cursorPos = editorRef.getSelection().from
+    const before = val.slice(0, cursorPos)
+    const atMatch = before.match(/(?:^|[\s])(@[^\s]*)$/)
+    if (!atMatch) return
+    const atStart = cursorPos - atMatch[1].length
+    editorRef.replaceRange(atStart, cursorPos, `${formatMention(filePath)} `)
+    editorRef.focus()
   }
 
   const handleCancelEdit = () => {
@@ -1239,12 +1078,6 @@ export const MessageInput: Component<Props> = (props) => {
     setSavedDraftAttachments([])
     setMessage(draft)
     setAttachments(draftAtts)
-    requestAnimationFrame(() => {
-      if (inputRef) {
-        setInputContent(draft)
-        autoResizeInput()
-      }
-    })
   }
 
   const handleSaveEdit = () => {
@@ -1308,152 +1141,6 @@ export const MessageInput: Component<Props> = (props) => {
       return
     }
 
-    // Arrow keys — skip over ZWS nodes and badges.
-    // Given cursor position, find where to jump to skip the badge group.
-    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.shiftKey && !e.metaKey && inputRef) {
-      const right = e.key === 'ArrowRight'
-
-      const findSkipTarget = (): { node: Node; offset: number } | null => {
-        const sel = window.getSelection()
-        if (!sel || !sel.isCollapsed || sel.rangeCount === 0) return null
-        const range = sel.getRangeAt(0)
-        const node = range.startContainer
-        const off = range.startOffset
-
-        // Helper: given a ZWS node, find the real text node past the badge group
-        const skipFromZws = (zwsNode: Node): { node: Node; offset: number } | null => {
-          const sib = right ? zwsNode.nextSibling : zwsNode.previousSibling
-          if (!sib) return null
-          if (sib.nodeType === Node.TEXT_NODE && sib.textContent !== ZWS) {
-            return { node: sib, offset: right ? 0 : (sib.textContent?.length ?? 0) }
-          }
-          if (sib instanceof HTMLElement && sib.dataset.mention) {
-            const far = right ? sib.nextSibling : sib.previousSibling
-            if (far?.nodeType === Node.TEXT_NODE && far.textContent === ZWS) {
-              const real = right ? far.nextSibling : far.previousSibling
-              if (real?.nodeType === Node.TEXT_NODE) {
-                return { node: real, offset: right ? 0 : (real.textContent?.length ?? 0) }
-              }
-              const idx = Array.from(inputRef.childNodes).indexOf(far as ChildNode)
-              return { node: inputRef, offset: right ? idx + 1 : idx }
-            }
-          }
-          if (sib.nodeType === Node.TEXT_NODE && sib.textContent === ZWS) {
-            return skipFromZws(sib)
-          }
-          return null
-        }
-
-        // Case 1: cursor is on a ZWS
-        if (node.nodeType === Node.TEXT_NODE && node.textContent === ZWS) {
-          return skipFromZws(node)
-        }
-        // Case 2: cursor at edge of a text node, about to enter ZWS
-        if (node.nodeType === Node.TEXT_NODE) {
-          const atEdge = right ? off === (node.textContent?.length ?? 0) : off === 0
-          if (atEdge) {
-            const sib = right ? node.nextSibling : node.previousSibling
-            if (sib?.nodeType === Node.TEXT_NODE && sib.textContent === ZWS) {
-              return skipFromZws(sib)
-            }
-          }
-        }
-        // Case 3: cursor at container level
-        if (node === inputRef) {
-          const child = right ? inputRef.childNodes[off] : inputRef.childNodes[off - 1]
-          if (child?.nodeType === Node.TEXT_NODE && child.textContent === ZWS) {
-            return skipFromZws(child)
-          }
-        }
-        return null
-      }
-
-      if (e.altKey) {
-        // Option+Arrow: let browser handle word jump natively, then fix up
-        // if the cursor landed on or crossed a ZWS/badge zone.
-        requestAnimationFrame(() => {
-          const sel = window.getSelection()
-          if (!sel || !sel.isCollapsed || sel.rangeCount === 0) return
-          const range = sel.getRangeAt(0)
-          const node = range.startContainer
-          // If landed on a ZWS, skip past the badge group
-          if (node.nodeType === Node.TEXT_NODE && node.textContent === ZWS) {
-            const target = findSkipTarget()
-            if (target) {
-              const newRange = document.createRange()
-              newRange.setStart(target.node, target.offset)
-              newRange.collapse(true)
-              sel.removeAllRanges()
-              sel.addRange(newRange)
-            }
-          }
-        })
-      } else {
-        // Plain arrow: intercept synchronously
-        const target = findSkipTarget()
-        if (target) {
-          e.preventDefault()
-          const sel = window.getSelection()!
-          const newRange = document.createRange()
-          newRange.setStart(target.node, target.offset)
-          newRange.collapse(true)
-          sel.removeAllRanges()
-          sel.addRange(newRange)
-        }
-      }
-    }
-
-    // Backspace/Delete adjacent to a badge — remove the badge + its ZWS wrappers
-    if ((e.key === 'Backspace' || e.key === 'Delete') && inputRef) {
-      const sel = window.getSelection()
-      if (sel && sel.isCollapsed && sel.rangeCount > 0) {
-        const range = sel.getRangeAt(0)
-        const node = range.startContainer
-        const offset = range.startOffset
-
-        // Helper: remove a badge and all its surrounding ZWS nodes
-        const removeBadge = (badge: HTMLElement) => {
-          e.preventDefault()
-          // Collect all ZWS siblings around the badge
-          const toRemove: Node[] = [badge]
-          let sib = badge.previousSibling
-          while (sib?.nodeType === Node.TEXT_NODE && sib.textContent === ZWS) {
-            toRemove.push(sib)
-            sib = sib.previousSibling
-          }
-          sib = badge.nextSibling
-          while (sib?.nodeType === Node.TEXT_NODE && sib.textContent === ZWS) {
-            toRemove.push(sib)
-            sib = sib.nextSibling
-          }
-          // Also remove the current node if it's a ZWS
-          if (node !== badge && node.nodeType === Node.TEXT_NODE && node.textContent === ZWS) {
-            toRemove.push(node)
-          }
-          for (const n of toRemove) n.parentNode?.removeChild(n)
-          setMessageRaw(serializeInput())
-          autoResizeInput()
-        }
-
-        // Check if we're in a ZWS text node next to a badge
-        if (node.nodeType === Node.TEXT_NODE && node.textContent === ZWS) {
-          const sibling = e.key === 'Backspace' ? node.previousSibling : node.nextSibling
-          if (sibling instanceof HTMLElement && sibling.dataset.mention) {
-            removeBadge(sibling)
-          }
-        }
-        // Check if cursor is at a position in the parent where sibling is a badge
-        else if (node === inputRef || node.nodeType === Node.ELEMENT_NODE) {
-          const children = Array.from((node === inputRef ? inputRef : node).childNodes)
-          const idx = e.key === 'Backspace' ? offset - 1 : offset
-          const target = children[idx]
-          if (target instanceof HTMLElement && target.dataset.mention) {
-            removeBadge(target)
-          }
-        }
-      }
-    }
-
     // Cmd+Enter (without Shift)
     if (e.key === 'Enter' && e.metaKey && !e.shiftKey) {
       e.preventDefault()
@@ -1472,7 +1159,7 @@ export const MessageInput: Component<Props> = (props) => {
       return
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.altKey && !e.ctrlKey) {
       e.preventDefault()
       // Check if it's a slash command (app or claude)
       const msg = message().trim()
@@ -1495,7 +1182,7 @@ export const MessageInput: Component<Props> = (props) => {
 
     // ArrowUp with empty input — edit last step or last unsent user message
     if (e.key === 'ArrowUp' && editingMessageIdx() === null && editingStepId() === null) {
-      if (!message().trim() && inputRef && getCursorOffset() === 0) {
+      if (!message().trim() && editorRef && editorRef.isAtStart()) {
         const sid = props.sessionId
         if (!sid) return
 
@@ -1510,12 +1197,6 @@ export const MessageInput: Component<Props> = (props) => {
           setMessage(last.message)
           const stepAtts: AttachmentRef[] = last.attachmentsJson ? deserializeAttachments(last.attachmentsJson) : []
           setAttachments(stepAtts)
-          requestAnimationFrame(() => {
-            if (inputRef) {
-              setInputContent(last.message)
-              setCursorToEnd()
-            }
-          })
           return
         }
 
@@ -1530,12 +1211,6 @@ export const MessageInput: Component<Props> = (props) => {
             setEditingMessageIdx(items.length - 1)
             const text = (lastItem as { text: string }).text
             setMessage(text)
-            requestAnimationFrame(() => {
-              if (inputRef) {
-                setInputContent(text)
-                setCursorToEnd()
-              }
-            })
           }
         }
       }
@@ -1552,19 +1227,12 @@ export const MessageInput: Component<Props> = (props) => {
   let dictating = false
   /**
    * The text and caret a focused take left. The popovers stay closed while both
-   * are unchanged (the selectionchange and focus after a take re-check them), and
-   * follow the caret again once the user types or moves it.
+   * are unchanged, and follow the caret again once the user types or moves it.
    */
   let overlaysHeldFor: { value: string; caret: number } | null = null
 
-  const handleInput = () => {
-    const val = serializeInput()
+  const handleEditorChange = (val: string) => {
     setMessageRaw(val)
-    autoResizeInput()
-    // Clean up stale browser artifacts when empty
-    if (val.length === 0 && inputRef && inputRef.childNodes.length > 0) {
-      inputRef.textContent = ''
-    }
 
     if (dictating) {
       setShowPalette(false)
@@ -1575,9 +1243,8 @@ export const MessageInput: Component<Props> = (props) => {
     // /plan + space → toggle plan mode and clear
     if (val === '/plan ') {
       setPlanMode(!planMode())
-      setMessageRaw('')
+      setMessage('')
       setShowPalette(false)
-      if (inputRef) inputRef.textContent = ''
       return
     }
 
@@ -1585,11 +1252,12 @@ export const MessageInput: Component<Props> = (props) => {
   }
 
   /** Check cursor position and show/hide command palette + file mention overlay */
-  const updateOverlays = (val?: string) => {
+  const updateOverlays = (val?: string, explicitCursor?: number) => {
     if (val === undefined) val = message()
+    const cursorPos = explicitCursor ?? getCursorOffset()
 
     if (overlaysHeldFor) {
-      if (overlaysHeldFor.value === val && overlaysHeldFor.caret === getCursorOffset()) {
+      if (overlaysHeldFor.value === val && overlaysHeldFor.caret === cursorPos) {
         setShowPalette(false)
         setShowFileMention(false)
         return
@@ -1605,7 +1273,6 @@ export const MessageInput: Component<Props> = (props) => {
     }
 
     // Detect @ file mentions
-    const cursorPos = getCursorOffset()
     const textBeforeCursor = val.slice(0, cursorPos)
     // Find the last @ that's either at start or after a space
     const atMatch = textBeforeCursor.match(/(?:^|[\s])@([^\s]*)$/)
@@ -1656,35 +1323,8 @@ export const MessageInput: Component<Props> = (props) => {
       await addFiles(files)
       return
     }
-    const text = e.clipboardData?.getData('text/plain')
-    if (text) {
-      e.preventDefault()
-      insertTextAtSelection(text)
-      if (inputRef) inputRef.scrollTop = inputRef.scrollHeight
-    }
-  }
-
-  /**
-   * Puts plain text at the focused input's selection as typing would: through
-   * `insertText`, so it is one Cmd+Z step and fires `input` (which runs
-   * `handleInput`). Past 10k characters, or when the webview refuses to type it,
-   * it goes in by Range instead, outside the undo history. Shared by paste and
-   * dictation. `false` when there was no selection to put it at.
-   */
-  function insertTextAtSelection(text: string): boolean {
-    if (text.length <= 10_000 && typeText(text)) return true
-    const sel = window.getSelection()
-    if (!sel || sel.rangeCount === 0) return false
-    const range = sel.getRangeAt(0)
-    range.deleteContents()
-    const textNode = document.createTextNode(text)
-    range.insertNode(textNode)
-    range.setStartAfter(textNode)
-    range.collapse(true)
-    sel.removeAllRanges()
-    sel.addRange(range)
-    handleInput()
-    return true
+    // Plain-text paste is handled natively by ComposerEditor (preserves scroll,
+    // cursor position, exact whitespace/newlines, and full Cmd+Z undo history).
   }
 
   // Files dropped anywhere on the chat land here: from Finder as native Tauri
@@ -1745,13 +1385,15 @@ export const MessageInput: Component<Props> = (props) => {
   }
 
 
+  const isEditableFocused = (el: Element | null): boolean =>
+    !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || (el as HTMLElement).isContentEditable || !!el.closest('.cm-editor'))
+
   // Keyboard shortcuts for approval/question UI
   onMount(() => {
     const approvalKeyHandler = (e: KeyboardEvent) => {
-      // Plan response: Enter to approve (only when feedback input isn't focused)
+      // Plan response: Enter to approve (only when feedback input or composer isn't focused)
       if (showPlanResponse() && !currentApproval()) {
-        const active = document.activeElement
-        const isInputFocused = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')
+        const isInputFocused = isEditableFocused(document.activeElement)
         if (e.key === 'Enter' && !e.shiftKey && !isInputFocused && !planActionPending()) {
           e.preventDefault()
           handleApprovePlan()
@@ -1785,8 +1427,7 @@ export const MessageInput: Component<Props> = (props) => {
       if (isQuestion()) {
         const q = currentQuestion()
         if (!q) return
-        const active = document.activeElement
-        const isInputFocused = !!(active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA'))
+        const isInputFocused = isEditableFocused(document.activeElement)
         const action = decideQuestionKeyAction({
           key: e.key,
           shiftKey: e.shiftKey,
@@ -1825,8 +1466,7 @@ export const MessageInput: Component<Props> = (props) => {
       if (showPlanViewer()) return
 
       // Skip y/n shortcuts when an input is focused
-      const active = document.activeElement
-      const isInputFocused = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')
+      const isInputFocused = isEditableFocused(document.activeElement)
 
       // Tool approval: Enter = Allow, Escape = Deny, y/n only when not typing.
       // Default-to-no approvals can only be allowed by clicking.
@@ -2458,10 +2098,10 @@ export const MessageInput: Component<Props> = (props) => {
           }}
         />
 
-        {/* Contenteditable input — text + inline mention badges */}
+        {/* CodeMirror 6 composer — native macOS editing, undo/redo, inline mention chips */}
         <div class="relative">
           <Show when={!message()}>
-            <div class="absolute inset-0 text-sm text-text-dim leading-normal px-3.5 pt-3 pb-2 pointer-events-none select-none">
+            <div class="absolute inset-0 text-sm text-text-dim leading-normal px-3.5 pt-3 pb-2 pointer-events-none select-none z-10">
               {showDropTarget()
                 ? 'Drop files here...'
                 : props.sessionId
@@ -2469,21 +2109,24 @@ export const MessageInput: Component<Props> = (props) => {
                   : 'Select a session first'}
             </div>
           </Show>
-          <div
-            ref={inputRef}
-            class="w-full bg-transparent text-sm text-text-primary outline-none leading-normal px-3.5 pt-3 pb-2 whitespace-pre-wrap break-words"
-            style={{ 'min-height': '4.5em', 'max-height': '200px', 'overflow-y': 'auto', outline: 'none' }}
-            contentEditable={!!props.sessionId}
-            spellcheck={false}
-            autocorrect="off"
-            autocapitalize="off"
-            onInput={handleInput}
+          <ComposerEditor
+            ref={(h) => { editorRef = h }}
+            sessionId={props.sessionId}
+            value={message()}
+            editable={!!props.sessionId}
+            onChange={handleEditorChange}
+            onSelectionChange={(pos) => { if (!dictating) updateOverlays(undefined, pos) }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             onFocus={() => updateOverlays()}
             onBlur={() => {
               setShowPalette(false)
               setShowFileMention(false)
+            }}
+            onMentionClick={(filePath) => {
+              const tid = selectedTaskId()
+              const name = filePath.split('/').pop() ?? filePath
+              if (tid) openFile(tid, filePath, name)
             }}
           />
         </div>

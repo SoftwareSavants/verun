@@ -65,8 +65,9 @@ fn is_blank_or_single_url(text: &str) -> bool {
 }
 
 /// Read file URLs, the string flavor and any image (PNG, or TIFF converted to
-/// PNG, written to `out`) from `pb`, in-process. Spawning `osascript` for this
-/// cost 100-300 ms per paste, more under load.
+/// PNG, written to `out`) from `pb`, in-process. Short-circuits via `pb.types()`
+/// and skips image materialization whenever files or non-URL text already win,
+/// avoiding cross-process XPC/Continuity stalls and CPU TIFF→PNG encoding.
 #[cfg(target_os = "macos")]
 pub(crate) fn probe_pasteboard(
     pb: &objc2_app_kit::NSPasteboard,
@@ -76,46 +77,88 @@ pub(crate) fn probe_pasteboard(
     use objc2::runtime::AnyObject;
     use objc2::ClassType;
     use objc2_app_kit::{
-        NSBitmapImageFileType, NSBitmapImageRep, NSPasteboardTypePNG, NSPasteboardTypeString,
-        NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey,
+        NSBitmapImageFileType, NSBitmapImageRep, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+        NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey,
     };
     use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSURL};
 
     autoreleasepool(|_| {
         let mut res = ClipboardProbe::default();
-        let classes = NSArray::from_slice(&[NSURL::class()]);
-        let yes = NSNumber::new_bool(true);
-        let options: objc2::rc::Retained<NSDictionary<_, AnyObject>> = NSDictionary::from_slices(
-            &[unsafe { NSPasteboardURLReadingFileURLsOnlyKey }],
-            &[&*yes as &AnyObject],
-        );
-        if let Some(urls) = unsafe { pb.readObjectsForClasses_options(&classes, Some(&options)) } {
-            for obj in urls.iter() {
-                if let Ok(url) = obj.downcast::<NSURL>() {
-                    if let Some(path) = url.path() {
-                        res.files.push(path.to_string());
+        let types = pb.types();
+        let has_type = |t: &objc2_foundation::NSString| -> bool {
+            types
+                .as_ref()
+                .map(|arr| arr.iter().any(|item| &*item == t))
+                .unwrap_or(false)
+        };
+
+        if has_type(unsafe { NSPasteboardTypeFileURL }) {
+            let classes = NSArray::from_slice(&[NSURL::class()]);
+            let yes = NSNumber::new_bool(true);
+            let options: objc2::rc::Retained<NSDictionary<_, AnyObject>> = NSDictionary::from_slices(
+                &[unsafe { NSPasteboardURLReadingFileURLsOnlyKey }],
+                &[&*yes as &AnyObject],
+            );
+            if let Some(urls) = unsafe { pb.readObjectsForClasses_options(&classes, Some(&options)) }
+            {
+                for obj in urls.iter() {
+                    if let Ok(url) = obj.downcast::<NSURL>() {
+                        if let Some(path) = url.path() {
+                            res.files.push(path.to_string());
+                        }
                     }
                 }
             }
+            if !res.files.is_empty() {
+                return res;
+            }
         }
-        res.text = pb
-            .stringForType(unsafe { NSPasteboardTypeString })
-            .map(|s| s.to_string());
-        if res.files.is_empty() {
-            let png = pb.dataForType(unsafe { NSPasteboardTypePNG }).or_else(|| {
-                let tiff = pb.dataForType(unsafe { NSPasteboardTypeTIFF })?;
-                let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
-                unsafe {
-                    rep.representationUsingType_properties(
-                        NSBitmapImageFileType::PNG,
-                        &NSDictionary::new(),
-                    )
-                }
-            });
-            if let Some(data) = png {
-                if std::fs::write(out, data.to_vec()).is_ok() {
-                    res.image_path = Some(out.to_string_lossy().into_owned());
-                }
+
+        if has_type(unsafe { NSPasteboardTypeString }) {
+            res.text = pb
+                .stringForType(unsafe { NSPasteboardTypeString })
+                .map(|s| s.to_string());
+        }
+
+        // `decide()` always picks Text when non-blank and not a single URL,
+        // so skip reading/encoding PNG/TIFF flavors (which can trigger slow
+        // lazy data providers or Universal Clipboard fetches).
+        if !is_blank_or_single_url(res.text.as_deref().unwrap_or("")) {
+            return res;
+        }
+
+        let has_png = has_type(unsafe { NSPasteboardTypePNG });
+        let has_tiff = has_type(unsafe { NSPasteboardTypeTIFF });
+        if !has_png && !has_tiff {
+            return res;
+        }
+
+        let png = if has_png {
+            pb.dataForType(unsafe { NSPasteboardTypePNG })
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !has_tiff {
+                return None;
+            }
+            let tiff = pb.dataForType(unsafe { NSPasteboardTypeTIFF })?;
+            let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+            unsafe {
+                rep.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &NSDictionary::new(),
+                )
+            }
+        });
+
+        if let Some(data) = png {
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let bytes = unsafe { data.as_bytes_unchecked() };
+            if std::fs::write(out, bytes).is_ok() {
+                res.image_path = Some(out.to_string_lossy().into_owned());
             }
         }
         res
@@ -123,32 +166,44 @@ pub(crate) fn probe_pasteboard(
 }
 
 #[cfg(target_os = "macos")]
+static IMAGE_PASTE_CACHE: std::sync::Mutex<Option<(isize, String)>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
 async fn probe_macos() -> Result<ClipboardProbe, String> {
     let dir = std::env::temp_dir().join("verun-paste");
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| format!("Failed to create paste dir: {e}"))?;
     let out = dir.join(format!("paste-{}.png", uuid::Uuid::new_v4()));
     tokio::task::spawn_blocking(move || {
-        probe_pasteboard(&objc2_app_kit::NSPasteboard::generalPasteboard(), &out)
+        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+        let change_count = pb.changeCount();
+        if let Ok(guard) = IMAGE_PASTE_CACHE.lock() {
+            if let Some((cached_count, cached_path)) = guard.as_ref() {
+                if *cached_count == change_count && std::path::Path::new(cached_path).exists() {
+                    return ClipboardProbe {
+                        files: Vec::new(),
+                        image_path: Some(cached_path.clone()),
+                        text: None,
+                    };
+                }
+            }
+        }
+        let probe = probe_pasteboard(&pb, &out);
+        if let Some(ref path) = probe.image_path {
+            if let Ok(mut guard) = IMAGE_PASTE_CACHE.lock() {
+                *guard = Some((change_count, path.clone()));
+            }
+        }
+        probe
     })
     .await
     .map_err(|e| format!("Clipboard read failed: {e}"))
 }
 
 /// Read the clipboard as a paste payload. Falls back to plain text when the
-/// rich probe is unavailable (non-macOS, or osascript failed).
+/// rich probe is unavailable (non-macOS, or native probe failed).
 pub async fn read_paste() -> Result<ClipboardPaste, String> {
     #[cfg(target_os = "macos")]
     if let Ok(probe) = probe_macos().await {
-        let written = probe.image_path.clone();
-        let paste = decide(probe);
-        if let Some(path) = written {
-            if !matches!(&paste, ClipboardPaste::Image { path: p } if *p == path) {
-                let _ = tokio::fs::remove_file(&path).await;
-            }
-        }
-        return Ok(paste);
+        return Ok(decide(probe));
     }
     let text = crate::ipc::read_clipboard().await?;
     Ok(ClipboardPaste::Text { text })
@@ -306,6 +361,23 @@ mod tests {
             let probe = probe_pasteboard(&pb, &out);
             assert_eq!(probe.text.as_deref(), Some("héllo\nworld"));
             assert!(probe.files.is_empty());
+            assert!(probe.image_path.is_none());
+            assert!(!out.exists());
+        }
+
+        #[test]
+        fn text_with_preview_image_skips_image_materialization_and_disk_write() {
+            let pb = board();
+            pb.setString_forType(&NSString::from_str("a\tb\n1\t2"), unsafe {
+                NSPasteboardTypeString
+            });
+            pb.setData_forType(Some(&NSData::with_bytes(PNG)), unsafe {
+                NSPasteboardTypePNG
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("p.png");
+            let probe = probe_pasteboard(&pb, &out);
+            assert_eq!(probe.text.as_deref(), Some("a\tb\n1\t2"));
             assert!(probe.image_path.is_none());
             assert!(!out.exists());
         }

@@ -84,4 +84,63 @@ describe('Cmd+V in terminals', () => {
     expect(e.defaultPrevented).toBe(true)
     expect(paste).toHaveBeenCalledWith(expected)
   })
+
+  test('Cmd+V works with CapsLock (uppercase V)', async () => {
+    ipcMocks.readClipboardPaste.mockResolvedValueOnce({ kind: 'text', text: 'CAPS' })
+    const container = document.createElement('div')
+    const paste = vi.fn()
+    const term = { getSelection: () => '', paste } as unknown as XTerm
+    setupCaptureKeyHandler(container, term, 'term-1')
+
+    const e = keydown({ key: 'V', metaKey: true })
+    container.dispatchEvent(e)
+    await flush()
+
+    expect(e.defaultPrevented).toBe(true)
+    expect(paste).toHaveBeenCalledWith('CAPS')
+  })
+
+  test('DOM paste event fast-paths plain text synchronously without Rust clipboard IPC', () => {
+    ipcMocks.readClipboardPaste.mockClear()
+    const container = document.createElement('div')
+    const paste = vi.fn()
+    const term = { getSelection: () => '', paste } as unknown as XTerm
+    setupCaptureKeyHandler(container, term, 'term-1')
+
+    const ev = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent
+    Object.defineProperty(ev, 'clipboardData', {
+      value: {
+        items: [{ kind: 'string', type: 'text/plain' }],
+        getData: (t: string) => (t === 'text/plain' ? 'fast paste text' : ''),
+      },
+    })
+    container.dispatchEvent(ev)
+
+    expect(ev.defaultPrevented).toBe(true)
+    expect(paste).toHaveBeenCalledWith('fast paste text')
+    expect(ipcMocks.readClipboardPaste).not.toHaveBeenCalled()
+  })
+
+  test('DOM paste event with file items falls back to Rust readClipboardPaste', async () => {
+    ipcMocks.readClipboardPaste.mockClear()
+    ipcMocks.readClipboardPaste.mockResolvedValueOnce({ kind: 'image', path: '/tmp/verun-paste/shot.png' })
+    const container = document.createElement('div')
+    const paste = vi.fn()
+    const term = { getSelection: () => '', paste } as unknown as XTerm
+    setupCaptureKeyHandler(container, term, 'term-1')
+
+    const ev = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent
+    Object.defineProperty(ev, 'clipboardData', {
+      value: {
+        items: [{ kind: 'file', type: 'image/png' }],
+        getData: () => '',
+      },
+    })
+    container.dispatchEvent(ev)
+    await flush()
+
+    expect(ev.defaultPrevented).toBe(true)
+    expect(ipcMocks.readClipboardPaste).toHaveBeenCalledTimes(1)
+    expect(paste).toHaveBeenCalledWith("'/tmp/verun-paste/shot.png' ")
+  })
 })

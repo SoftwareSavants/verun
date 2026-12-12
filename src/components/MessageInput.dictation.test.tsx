@@ -1,10 +1,12 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createSignal } from 'solid-js'
 import { render, cleanup, fireEvent, screen } from '@solidjs/testing-library'
+import { EditorView } from '@codemirror/view'
+import { undo } from '@codemirror/commands'
 import type { DictationTarget } from '../store/voice'
 
 // The session composer is a dictation target while it is the one on screen,
-// and dictated text goes in through the same text -> DOM path as everything else.
+// and dictated text goes in through the CodeMirror composer cleanly.
 const mocks = vi.hoisted(() => ({
   targets: [] as DictationTarget[],
   register: vi.fn(),
@@ -49,47 +51,39 @@ vi.mock('./ImageViewer', () => ({ ImageViewer: () => null }))
 vi.mock('./BlobImage', () => ({ BlobImage: () => null }))
 
 import { MessageInput } from './MessageInput'
+import { clearComposerState } from './ComposerEditor'
 import { appendToDraft, loadDraftMessage, saveDraftMessage } from '../store/sessionDrafts'
 import { setShowTaskBoard } from '../store/ui'
 import { outputItems } from '../store/sessions'
 
-const ZWS = '​'
 const editor = (container: HTMLElement) => container.querySelector('[contenteditable="true"]') as HTMLElement
+const cmView = (el: HTMLElement) => EditorView.findFromDOM(el)!
+const docText = (el: HTMLElement) => cmView(el).state.doc.toString()
 const target = () => mocks.targets[mocks.targets.length - 1]
 const badges = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>('[data-mention]')].map(b => b.dataset.mention)
 
-/** Puts a collapsed caret at `offset` characters into `node`. */
-function caret(node: Node, offset: number) {
-  const range = document.createRange()
-  range.setStart(node, offset)
-  range.collapse(true)
-  const sel = window.getSelection()!
-  sel.removeAllRanges()
-  sel.addRange(range)
+function setCmSelection(el: HTMLElement, anchor: number, head = anchor) {
+  cmView(el).dispatch({ selection: { anchor, head } })
 }
 
-/** jsdom has no execCommand: `insertText` as WebKit does it (replaces the selection, caret after, input event). */
-const execCommand = vi.fn((command: string, _ui?: boolean, text?: string): boolean => {
-  const sel = window.getSelection()
-  if (command !== 'insertText' || text === undefined || !sel || sel.rangeCount === 0) return false
-  const range = sel.getRangeAt(0)
-  range.deleteContents()
-  const node = document.createTextNode(text)
-  range.insertNode(node)
-  range.setStartAfter(node)
-  range.collapse(true)
-  sel.removeAllRanges()
-  sel.addRange(range)
-  node.parentElement?.closest('[contenteditable="true"]')?.dispatchEvent(new Event('input', { bubbles: true }))
-  return true
-})
-Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true, writable: true })
+/** Replaces the document text as user typing would, caret at `cursorPos` (defaults to end). */
+function typeIn(el: HTMLElement, text: string, cursorPos = text.length) {
+  const view = cmView(el)
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length, insert: text },
+    selection: { anchor: cursorPos },
+    userEvent: 'input.type',
+  })
+}
+
+const saved = () => { vi.advanceTimersByTime(600); return loadDraftMessage('s1') }
 
 beforeEach(() => {
-  execCommand.mockClear()
   mocks.withTask = false
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   localStorage.clear()
+  clearComposerState('s1')
+  clearComposerState('s2')
   mocks.targets = []
   mocks.register.mockClear()
   setShowTaskBoard(false)
@@ -138,56 +132,39 @@ describe('MessageInput as a dictation target', () => {
     saveDraftMessage('s1', 'hello')
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
-    expect(el.textContent).toBe('hello')
+    expect(docText(el)).toBe('hello')
     target().insert('world')
-    expect(el.textContent).toBe('hello world')
+    expect(docText(el)).toBe('hello world')
     expect(document.activeElement).not.toBe(el)
-    vi.advanceTimersByTime(600)
-    expect(loadDraftMessage('s1')).toBe('hello world')
+    expect(saved()).toBe('hello world')
   })
 
   test('badges survive an append, in place and in order', () => {
-    saveDraftMessage('s1', 'see @src/a.ts and @src/b.ts')
+    saveDraftMessage('s1', 'see @src/a.ts and @src/b.ts ')
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     expect(badges(el)).toEqual(['src/a.ts', 'src/b.ts'])
     target().insert('please')
     expect(badges(el)).toEqual(['src/a.ts', 'src/b.ts'])
-    vi.advanceTimersByTime(600)
-    expect(loadDraftMessage('s1')).toBe('see @src/a.ts and @src/b.ts please')
+    expect(saved()).toBe('see @src/a.ts and @src/b.ts please')
   })
 
   test('focused with a caret between two badges: text goes in at the caret, both badges stay, caret after it', () => {
-    saveDraftMessage('s1', '@src/a.ts fix @src/b.ts')
+    saveDraftMessage('s1', '@src/a.ts fix @src/b.ts ')
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    // Nodes: ZWS, badge a, ZWS, ' fix ', ZWS, badge b, ZWS. Caret after ' fix'.
-    const middle = [...el.childNodes].find(n => n.nodeType === Node.TEXT_NODE && n.textContent === ' fix ')!
-    caret(middle, 4)
+    // Caret right after "@src/a.ts fix" (offset 13)
+    setCmSelection(el, 13)
     target().insert('this now')
     expect(badges(el)).toEqual(['src/a.ts', 'src/b.ts'])
-    vi.advanceTimersByTime(600)
-    expect(loadDraftMessage('s1')).toBe('@src/a.ts fix this now @src/b.ts')
+    expect(saved()).toBe('@src/a.ts fix this now @src/b.ts ')
     expect(document.activeElement).toBe(el)
-    // The caret sits right after the dictated text.
-    const sel = window.getSelection()!
-    const pre = document.createRange()
-    pre.setStart(el, 0)
-    pre.setEnd(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset)
-    expect(sel.isCollapsed).toBe(true)
-    expect(pre.toString().split(ZWS).join('')).toBe('a.ts fix this now')
+    const sel = cmView(el).state.selection.main
+    expect(sel.empty).toBe(true)
+    expect(sel.head).toBe('@src/a.ts fix this now'.length)
   })
 })
-
-/** Types `text` as the whole content of the composer, caret at the end, as the browser would. */
-function typeIn(el: HTMLElement, text: string) {
-  el.textContent = text
-  if (el.firstChild) caret(el.firstChild, text.length)
-  else caret(el, 0)
-  fireEvent.input(el)
-}
-const saved = () => { vi.advanceTimersByTime(600); return loadDraftMessage('s1') }
 
 describe('dictated text is plain text, inserted in place', () => {
   test('a typed email stays text: no badge appears and the take is appended', () => {
@@ -197,7 +174,7 @@ describe('dictated text is plain text, inserted in place', () => {
     el.blur()
     target().insert('later')
     expect(badges(el)).toEqual([])
-    expect(el.textContent).toBe('ping me@x.com later')
+    expect(docText(el)).toBe('ping me@x.com later')
     expect(saved()).toBe('ping me@x.com later')
   })
 
@@ -206,17 +183,16 @@ describe('dictated text is plain text, inserted in place', () => {
     const el = editor(container)
     target().insert('ask @john about it')
     expect(badges(el)).toEqual([])
-    expect(el.textContent).toBe('ask @john about it')
+    expect(docText(el)).toBe('ask @john about it')
   })
 
-  test('with the mention popover open on a half-typed @sr, the take updates it the way typing would', () => {
+  test('with the mention popover open on a half-typed @sr, the take closes it as typing a space would', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
     typeIn(el, 'fix @sr')
     expect(screen.getByTestId('file-mention').textContent).toBe('sr')
     target().insert('please')
-    // Typing ' please' after '@sr' ends the mention query, so the popover closes.
     expect(screen.queryByTestId('file-mention')).toBeNull()
     expect(badges(el)).toEqual([])
     expect(saved()).toBe('fix @sr please')
@@ -232,9 +208,13 @@ describe('dictated text is plain text, inserted in place', () => {
     const outside = document.createElement('p')
     outside.textContent = 'elsewhere'
     document.body.appendChild(outside)
-    caret(outside.firstChild!, 3)
+    const range = document.createRange()
+    range.setStart(outside.firstChild!, 3)
+    range.collapse(true)
+    window.getSelection()!.removeAllRanges()
+    window.getSelection()!.addRange(range)
     target().insert('world')
-    expect(el.textContent).toBe('hello world')
+    expect(docText(el)).toBe('hello world')
     expect(document.activeElement).toBe(other)
     const sel = window.getSelection()!
     expect([sel.anchorNode, sel.anchorOffset]).toEqual([outside.firstChild, 3])
@@ -246,13 +226,9 @@ describe('dictated text is plain text, inserted in place', () => {
     const el = editor(container)
     el.focus()
     typeIn(el, 'fix the bug')
-    const range = document.createRange()
-    range.setStart(el.firstChild!, 4)
-    range.setEnd(el.firstChild!, 7)
-    window.getSelection()!.removeAllRanges()
-    window.getSelection()!.addRange(range)
+    setCmSelection(el, 4, 7)
     target().insert('a')
-    expect(el.textContent).toBe('fix a bug')
+    expect(docText(el)).toBe('fix a bug')
     expect(saved()).toBe('fix a bug')
   })
 })
@@ -265,7 +241,7 @@ describe('a take saved to the draft of a chat the composer is not showing', () =
     setSid('s2')
     appendToDraft('s1', 'b')
     setSid('s1')
-    expect(editor(container).textContent).toBe('a b')
+    expect(docText(editor(container))).toBe('a b')
     expect(saved()).toBe('a b')
   })
 
@@ -277,7 +253,7 @@ describe('a take saved to the draft of a chat the composer is not showing', () =
     setSid('s2')
     appendToDraft('s1', 'b')
     setSid('s1')
-    expect(editor(container).textContent).toBe('b')
+    expect(docText(editor(container))).toBe('b')
     expect(saved()).toBe('b')
   })
 
@@ -289,23 +265,15 @@ describe('a take saved to the draft of a chat the composer is not showing', () =
   })
 })
 
-/** Sets the composer's DOM to `html` and puts the caret at `offset` into `node(el)`, as the browser would after typing. */
-function typeHtml(el: HTMLElement, html: string, node: (el: HTMLElement) => Node, offset: number) {
-  el.innerHTML = html
-  caret(node(el), offset)
-  fireEvent.input(el)
-}
-
 describe('the caret offset the composer reads', () => {
   test('one line: a half-typed @mention before the caret opens the popover with its query', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    typeHtml(el, 'see @src/ma', e => e.firstChild!, 11)
+    typeIn(el, 'see @src/ma', 11)
     expect(screen.getByTestId('file-mention').textContent).toBe('src/ma')
     // Caret moved back before the @: no mention query.
-    caret(el.firstChild!, 3)
-    fireEvent.input(el)
+    setCmSelection(el, 3)
     expect(screen.queryByTestId('file-mention')).toBeNull()
   })
 
@@ -313,7 +281,7 @@ describe('the caret offset the composer reads', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    typeHtml(el, '<div>first</div><div>fix @sr</div>', e => e.lastChild!.firstChild!, 7)
+    typeIn(el, 'first\nfix @sr')
     expect(screen.getByTestId('file-mention').textContent).toBe('sr')
   })
 
@@ -321,7 +289,7 @@ describe('the caret offset the composer reads', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    typeHtml(el, '<div>a @x</div><div>b</div><div>c</div>', e => e.firstChild!.firstChild!, 4)
+    typeIn(el, 'a @x\nb\nc', 4)
     expect(screen.getByTestId('file-mention').textContent).toBe('x')
   })
 
@@ -331,9 +299,9 @@ describe('the caret offset the composer reads', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    caret(el, 0)
+    setCmSelection(el, 0)
     fireEvent.keyDown(el, { key: 'ArrowUp' })
-    expect(el.textContent).toBe('previous ask')
+    expect(docText(el)).toBe('previous ask')
     delete items.s1
   })
 
@@ -343,110 +311,32 @@ describe('the caret offset the composer reads', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    typeIn(el, 'draft')
-    caret(el.firstChild!, 0)
+    typeIn(el, 'draft', 0)
     fireEvent.keyDown(el, { key: 'ArrowUp' })
-    expect(el.textContent).toBe('draft')
+    expect(docText(el)).toBe('draft')
     delete items.s1
   })
 })
 
-describe('focused insert next to a badge', () => {
-  const badge = (el: HTMLElement) => el.querySelector<HTMLElement>('[data-mention]')!
-
-  test('a caret inside a badge puts the take just after the badge, not into it', () => {
-    saveDraftMessage('s1', 'see @src/a.ts')
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    el.focus()
-    caret(badge(el).firstChild!, 2)
-    target().insert('now')
-    expect(badge(el).textContent).toBe('a.ts')
-    expect(badges(el)).toEqual(['src/a.ts'])
-    expect(saved()).toBe('see @src/a.ts now')
-    expect(badge(el).nextSibling?.textContent).toBe(' now')
-  })
-
-  test('a selection ending inside a badge ends after it', () => {
-    saveDraftMessage('s1', 'fix @src/a.ts please')
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    el.focus()
-    const range = document.createRange()
-    range.setStart(el.firstChild!, 0)
-    range.setEnd(badge(el).firstChild!, 1)
-    window.getSelection()!.removeAllRanges()
-    window.getSelection()!.addRange(range)
-    target().insert('check')
-    expect(badges(el)).toEqual([])
-    expect(saved()).toBe('check please')
-  })
-
-  test('a selection starting inside a badge starts after it', () => {
-    saveDraftMessage('s1', 'fix @src/a.ts please')
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    el.focus()
-    const text = [...el.childNodes].find(n => n.textContent === ' please')!
-    const range = document.createRange()
-    range.setStart(badge(el).firstChild!, 2)
-    range.setEnd(text, 7)
-    window.getSelection()!.removeAllRanges()
-    window.getSelection()!.addRange(range)
-    target().insert('now')
-    expect(badges(el)).toEqual(['src/a.ts'])
-    expect(badge(el).textContent).toBe('a.ts')
-    expect(saved()).toBe('fix @src/a.ts now')
-  })
-})
-
 describe('unfocused insert lands at the end of what is shown', () => {
-  const blurred = (el: HTMLElement) => { el.blur(); window.getSelection()?.removeAllRanges() }
-
-  test('after a last line in its own block, the take joins that line', () => {
+  test('after a second line, the take joins that line', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
-    typeHtml(el, 'line1<div>line2</div>', e => e.lastChild!.firstChild!, 5)
-    blurred(el)
+    typeIn(el, 'line1\nline2')
+    el.blur()
     target().insert('take')
-    const last = el.lastChild as HTMLElement
-    expect(last.tagName).toBe('DIV')
-    expect(last.textContent).toBe('line2 take')
+    expect(docText(el)).toBe('line1\nline2 take')
     expect(saved()).toBe('line1\nline2 take')
   })
 
-  test('nested blocks: the deepest last one', () => {
+  test('an empty last line: the take fills that line with no leading space', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
-    typeHtml(el, '<div>a<div>b</div></div>', e => e.firstChild!.lastChild!.firstChild!, 1)
-    blurred(el)
-    target().insert('c')
-    expect((el.firstChild!.lastChild as HTMLElement).textContent).toBe('b c')
-    expect(saved()).toBe('a\nb c')
-  })
-
-  test('an empty last line (placeholder <br> in a block): the take fills that line', () => {
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    typeHtml(el, 'line1<div><br></div>', e => e.lastChild!, 0)
-    blurred(el)
+    typeIn(el, 'line1\n')
+    el.blur()
     target().insert('take')
-    const last = el.lastChild as HTMLElement
-    expect(last.firstChild?.textContent).toBe('take')
-    expect((last.lastChild as HTMLElement).tagName).toBe('BR')
-    // As typing on that line would: no space after the line break.
-    expect(saved()).toBe('line1\ntake\n')
-  })
-
-  test('hello<br><br>: the take goes on the empty last line, before its placeholder <br>', () => {
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    typeHtml(el, 'hello<br><br>', e => e, 2)
-    blurred(el)
-    target().insert('take')
-    const nodes = [...el.childNodes].map(n => n.nodeName === 'BR' ? 'BR' : n.textContent)
-    expect(nodes).toEqual(['hello', 'BR', 'take', 'BR'])
-    expect(saved()).toBe('hello\ntake\n')
+    expect(docText(el)).toBe('line1\ntake')
+    expect(saved()).toBe('line1\ntake')
   })
 
   test('a trailing badge: the take follows it with a space', () => {
@@ -457,66 +347,28 @@ describe('unfocused insert lands at the end of what is shown', () => {
     expect(badges(el)).toEqual(['src/a.ts'])
     expect(saved()).toBe('see @src/a.ts now')
   })
-
-  test('a trailing zero-width space: the take follows it', () => {
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    typeHtml(el, `hi ${ZWS}`, e => e.firstChild!, 4)
-    blurred(el)
-    target().insert('there')
-    expect(saved()).toBe('hi there')
-    expect(el.textContent!.split(ZWS).join('')).toBe('hi there')
-  })
 })
 
 describe('a focused take is one undo step, like a paste', () => {
-  test('it goes in through insertText, the path the browser records for Cmd+Z', () => {
+  test('Cmd+Z undoes the dictated take in one step', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
     typeIn(el, 'fix')
     target().insert('it')
-    expect(execCommand).toHaveBeenCalledWith('insertText', false, ' it')
-    expect(el.textContent).toBe('fix it')
+    expect(docText(el)).toBe('fix it')
     expect(saved()).toBe('fix it')
+    expect(undo(cmView(el))).toBe(true)
+    expect(docText(el)).toBe('fix')
   })
 
-  test('an empty composer: the take replaces the placeholder <br> and goes in through insertText', () => {
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    el.focus()
-    typeHtml(el, '<br>', e => e, 0)
-    target().insert('hello')
-    expect(execCommand).toHaveBeenCalledWith('insertText', false, 'hello')
-    expect([...el.childNodes].map(n => n.nodeName)).toEqual(['#text'])
-    expect(saved()).toBe('hello')
-  })
-
-  test('a focused take the webview refuses to type still goes in at the caret, by Range', () => {
-    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
-    const el = editor(container)
-    el.focus()
-    typeIn(el, 'fix')
-    execCommand.mockImplementationOnce(() => false)
-    target().insert('it')
-    expect(execCommand).toHaveBeenCalledWith('insertText', false, ' it')
-    expect(el.textContent).toBe('fix it')
-    expect(saved()).toBe('fix it')
-    // The caret sits right after the take.
-    const sel = window.getSelection()!
-    const pre = document.createRange()
-    pre.setStart(el, 0)
-    pre.setEnd(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset)
-    expect(pre.toString()).toBe('fix it')
-  })
-
-  test('unfocused it is not typed: that would need focus, which a take must not steal', () => {
+  test('unfocused insert does not steal focus', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     typeIn(el, 'fix')
     el.blur()
     target().insert('it')
-    expect(execCommand).not.toHaveBeenCalled()
+    expect(document.activeElement).not.toBe(el)
     expect(saved()).toBe('fix it')
   })
 })
@@ -524,13 +376,7 @@ describe('a focused take is one undo step, like a paste', () => {
 describe('a take never opens the mention or command popover', () => {
   beforeEach(() => {
     mocks.withTask = true
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] })
   })
-  /** What the webview does after an insertion moved the caret: a selectionchange, handled on the next frame. */
-  const selectionSettles = () => {
-    document.dispatchEvent(new Event('selectionchange'))
-    vi.advanceTimersToNextFrame()
-  }
 
   test('typing / does open the command palette these tests watch', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
@@ -544,9 +390,8 @@ describe('a take never opens the mention or command popover', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    caret(el, 0)
+    setCmSelection(el, 0)
     target().insert('/review')
-    selectionSettles()
     expect(screen.queryByTestId('command-palette')).toBeNull()
     expect(saved()).toBe('/review')
   })
@@ -555,9 +400,8 @@ describe('a take never opens the mention or command popover', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    caret(el, 0)
+    setCmSelection(el, 0)
     target().insert('ask @john')
-    selectionSettles()
     expect(screen.queryByTestId('file-mention')).toBeNull()
     expect(saved()).toBe('ask @john')
   })
@@ -566,11 +410,9 @@ describe('a take never opens the mention or command popover', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    caret(el, 0)
+    setCmSelection(el, 0)
     target().insert('ask @john')
-    selectionSettles()
-    caret(el.firstChild!, 8)
-    selectionSettles()
+    setCmSelection(el, 8)
     expect(screen.getByTestId('file-mention').textContent).toBe('joh')
   })
 
@@ -578,9 +420,8 @@ describe('a take never opens the mention or command popover', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    caret(el, 0)
+    setCmSelection(el, 0)
     target().insert('/review')
-    selectionSettles()
     typeIn(el, '/reviewx')
     expect(screen.getByTestId('command-palette').textContent).toBe('/reviewx')
   })
@@ -592,7 +433,6 @@ describe('a take never opens the mention or command popover', () => {
     typeIn(el, 'fix @sr')
     expect(screen.getByTestId('file-mention')).toBeTruthy()
     target().insert('@john')
-    selectionSettles()
     expect(screen.queryByTestId('file-mention')).toBeNull()
     expect(saved()).toBe('fix @sr @john')
   })
@@ -601,11 +441,9 @@ describe('a take never opens the mention or command popover', () => {
     const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
     const el = editor(container)
     el.focus()
-    typeIn(el, ' ')
-    caret(el.firstChild!, 0)
+    typeIn(el, ' ', 0)
     target().insert('/plan')
-    // Typed, /plan + space toggles plan mode and empties the input.
-    expect(el.textContent).toBe('/plan ')
+    expect(docText(el)).toBe('/plan ')
     expect(saved()).toBe('/plan ')
   })
 })
