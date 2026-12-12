@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.0 - 2026-12-12
 
 - Terminal paste speed fixed: short-circuited macOS pasteboard image materialization/TIFF→PNG conversion when files or text win, cached repeated screenshot conversions by pasteboard change count, fast-pathed plain-text DOM pastes with zero IPC, decoupled PTY writes onto a dedicated FIFO writer thread (no DashMap lock hold or large-paste stall), and eliminated the 30 ms pre-emit sleep on idle PTY echoes (4 ms trailing coalesce)
 - UI chat composer upgraded from `contenteditable` to CodeMirror 6 (`ComposerEditor`): preserves scroll and caret position on paste (no jump-to-bottom or `&nbsp;` corruption), restores full native macOS editing/undo/redo (`Cmd+Z`/`Cmd+Shift+Z`, `Opt/Cmd+Arrow`, `Opt/Cmd+Backspace`, `Ctrl+A/E/K`, IME composition, right-click menu), preserves per-session undo history across tab switches, and renders `@file` mentions as atomic chips that copy cleanly as `@path` without zero-width spaces
