@@ -101,7 +101,8 @@ async function pasteImage(container: HTMLElement) {
   await flush()
 }
 
-const previews = (container: HTMLElement) => container.querySelectorAll('button[title="Open image"]').length
+const previews = (container: HTMLElement) =>
+  container.querySelectorAll('[data-image-ref], button[title="Open image"]').length
 
 /** The plan viewer's Approve / Send button, which sits next to its "Request changes..." field. */
 const viewerButton = () => screen.getByPlaceholderText('Request changes...').parentElement!.querySelector('button') as HTMLButtonElement
@@ -174,8 +175,8 @@ describe('MessageInput send', () => {
     enter(container)
     await flush()
 
-    expect(mocks.sendMessage).toHaveBeenCalledWith('s1', 'See this', [{ hash: 'h-1', mimeType: 'image/png', name: 'shot.png', size: 3 }], undefined, false, true, false)
-    expect(editor(container).textContent).toBe('See this')
+    expect(mocks.sendMessage).toHaveBeenCalledWith('s1', 'See this [Image #1]', [{ hash: 'h-1', mimeType: 'image/png', name: 'shot.png', size: 3 }], undefined, false, true, false)
+    expect(editor(container).textContent).toContain('See this')
     expect(previews(container)).toBe(1)
   })
 

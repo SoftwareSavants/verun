@@ -180,21 +180,7 @@ impl Agent for Claude {
         message: &str,
         attachments: &[crate::task::Attachment],
     ) -> Result<Vec<u8>, String> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let mut content_blocks: Vec<serde_json::Value> = Vec::new();
-        for attachment in attachments {
-            content_blocks.push(serde_json::json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": attachment.mime_type,
-                    "data": STANDARD.encode(&attachment.data),
-                }
-            }));
-        }
-        if !message.is_empty() {
-            content_blocks.push(serde_json::json!({ "type": "text", "text": message }));
-        }
+        let content_blocks = build_user_content_blocks(message, attachments);
 
         let user_msg = serde_json::json!({
             "type": "user",
@@ -508,6 +494,101 @@ fn scan_installed_plugins(agent_home: &Path) -> Vec<AgentSkill> {
         }
     }
     skills
+}
+
+/// Parse 1-based `[Image #N]` tokens in `message` and build Anthropic `content`
+/// blocks with each image interleaved immediately after its first inline
+/// reference, so Claude sees every image at the exact position the user
+/// referred to it. Any image attachment not referenced inline is included first
+/// (matching legacy behavior when no inline markers exist).
+fn build_user_content_blocks(
+    message: &str,
+    attachments: &[crate::task::Attachment],
+) -> Vec<serde_json::Value> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let make_image = |attachment: &crate::task::Attachment| {
+        serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": attachment.mime_type,
+                "data": STANDARD.encode(&attachment.data),
+            }
+        })
+    };
+
+    if attachments.is_empty() {
+        return if message.is_empty() {
+            Vec::new()
+        } else {
+            vec![serde_json::json!({ "type": "text", "text": message })]
+        };
+    }
+
+    // Find all valid 1-based `[Image #N]` spans where `1 <= N <= attachments.len()`.
+    const PREFIX: &str = "[Image #";
+    let mut refs: Vec<(usize, usize, usize)> = Vec::new(); // (start, end, 0-based idx)
+    let mut search_from = 0;
+    while let Some(rel) = message[search_from..].find(PREFIX) {
+        let start = search_from + rel;
+        let digits_start = start + PREFIX.len();
+        let rest = &message[digits_start..];
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && rest.as_bytes().get(digit_len) == Some(&b']') {
+            if let Ok(num) = rest[..digit_len].parse::<usize>() {
+                if num >= 1 && num <= attachments.len() {
+                    let end = digits_start + digit_len + 1;
+                    refs.push((start, end, num - 1));
+                    search_from = end;
+                    continue;
+                }
+            }
+        }
+        search_from = digits_start;
+    }
+
+    if refs.is_empty() {
+        let mut blocks: Vec<serde_json::Value> = attachments.iter().map(make_image).collect();
+        if !message.is_empty() {
+            blocks.push(serde_json::json!({ "type": "text", "text": message }));
+        }
+        return blocks;
+    }
+
+    let mut referenced = vec![false; attachments.len()];
+    for &(_, _, idx) in &refs {
+        referenced[idx] = true;
+    }
+
+    let mut blocks: Vec<serde_json::Value> = Vec::new();
+    // Prepend any unreferenced images so no attached image is ever dropped.
+    for (idx, att) in attachments.iter().enumerate() {
+        if !referenced[idx] {
+            blocks.push(make_image(att));
+        }
+    }
+
+    let mut emitted = vec![false; attachments.len()];
+    let mut cursor = 0;
+    for (_, end, idx) in refs {
+        if !emitted[idx] {
+            let chunk = &message[cursor..end];
+            if !chunk.is_empty() {
+                blocks.push(serde_json::json!({ "type": "text", "text": chunk }));
+            }
+            blocks.push(make_image(&attachments[idx]));
+            emitted[idx] = true;
+            cursor = end;
+        }
+    }
+    if cursor < message.len() {
+        let tail = &message[cursor..];
+        if !tail.is_empty() {
+            blocks.push(serde_json::json!({ "type": "text", "text": tail }));
+        }
+    }
+    blocks
 }
 
 #[cfg(test)]
@@ -1170,6 +1251,46 @@ mod tests {
         );
         let identity = claude_identity(AccountHome::Dir(dir.path()), Some(inherited.path().into()));
         assert_eq!(identity.email.as_deref(), Some("acme@x.dev"));
+    }
+
+    #[test]
+    fn build_user_content_blocks_interleaves_images_at_inline_reference_positions() {
+        let img1 = crate::task::Attachment {
+            hash: "h1".into(),
+            mime_type: "image/png".into(),
+            name: "first.png".into(),
+            size: 3,
+            data: vec![1, 2, 3],
+        };
+        let img2 = crate::task::Attachment {
+            hash: "h2".into(),
+            mime_type: "image/jpeg".into(),
+            name: "second.jpg".into(),
+            size: 3,
+            data: vec![4, 5, 6],
+        };
+        let blocks = build_user_content_blocks(
+            "Compare [Image #1] with [Image #2] please",
+            &[img1.clone(), img2.clone()],
+        );
+        let types: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(types, vec!["text", "image", "text", "image", "text"]);
+        assert_eq!(blocks[0]["text"], "Compare [Image #1]");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[2]["text"], " with [Image #2]");
+        assert_eq!(blocks[3]["source"]["media_type"], "image/jpeg");
+        assert_eq!(blocks[4]["text"], " please");
+
+        // Plain message without inline refs preserves legacy image-first order.
+        let legacy = build_user_content_blocks("check this", &[img1.clone()]);
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0]["type"], "image");
+        assert_eq!(legacy[1]["type"], "text");
+
+        // Unreferenced images are still included and duplicates aren't sent twice.
+        let partial = build_user_content_blocks("Only [Image #2] and [Image #2] again", &[img1, img2]);
+        let img_count = partial.iter().filter(|b| b["type"] == "image").count();
+        assert_eq!(img_count, 2);
     }
 
     #[test]

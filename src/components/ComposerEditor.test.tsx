@@ -97,7 +97,8 @@ describe('<ComposerEditor />', () => {
 
     const chips = [...container.querySelectorAll<HTMLElement>('[data-mention]')]
     expect(chips.map(c => c.dataset.mention)).toEqual(['src/App.tsx', 'My Doc.pdf'])
-    expect(chips.map(c => c.textContent)).toEqual(['App.tsx', 'My Doc.pdf'])
+    expect(chips.map(c => c.querySelector('.cm-verun-chip-name')?.textContent)).toEqual(['App.tsx', 'My Doc.pdf'])
+    expect(chips[0].querySelector('.cm-verun-chip-dir')?.textContent).toBe('src/')
     expect(handle.getValue()).toBe('see @src/App.tsx and @"My Doc.pdf" ')
     expect(handle.getValue()).not.toContain('\u200B')
   })
@@ -115,5 +116,64 @@ describe('<ComposerEditor />', () => {
     const cmContent = container.querySelector('.cm-content') as HTMLElement
     fireEvent.keyDown(cmContent, { key: 'Enter', isComposing: true })
     expect(onKeyDown).not.toHaveBeenCalled()
+  })
+
+  test('after unmount and remount with cached session state, typing still fires the new onChange (prevents stuck placeholder)', () => {
+    const onChange1 = vi.fn()
+    const first = render(() => (
+      <ComposerEditor
+        sessionId="s-remount-a"
+        value=""
+        onChange={onChange1}
+      />
+    ))
+    // Unmounting saves "s-remount-a" (empty doc) into the module-level sessionStateCache
+    first.unmount()
+
+    let handle2!: ComposerEditorHandle
+    const onChange2 = vi.fn()
+    render(() => (
+      <ComposerEditor
+        sessionId="s-remount-b"
+        value="other"
+        onChange={onChange2}
+        ref={h => { handle2 = h }}
+      />
+    ))
+    // Switching from another session into the cached "s-remount-a" restores from sessionStateCache;
+    // the restored EditorState must bind updateListener to onChange2, NOT stale onChange1.
+    handle2.switchSession('s-remount-a', '')
+    handle2.insertText('dkaiwdka')
+    expect(onChange2).toHaveBeenCalledWith('dkaiwdka')
+    expect(onChange1).not.toHaveBeenCalled()
+  })
+
+  test('renders inline [data-image-ref] badges with thumbnails and remove button while keeping canonical [Image #N] text', () => {
+    let handle!: ComposerEditorHandle
+    const onRemoveImage = vi.fn()
+    const { container } = render(() => (
+      <ComposerEditor
+        sessionId="s-img"
+        value="Look at [Image #1] and [Image #2]"
+        images={[
+          { hash: 'h1', mimeType: 'image/png', name: 'before.png', size: 100 },
+          { hash: 'h2', mimeType: 'image/png', name: 'after.png', size: 200 },
+        ]}
+        onChange={() => {}}
+        onRemoveImage={onRemoveImage}
+        ref={h => { handle = h }}
+      />
+    ))
+
+    const badges = [...container.querySelectorAll<HTMLElement>('[data-image-ref]')]
+    expect(badges.map(b => b.dataset.imageRef)).toEqual(['1', '2'])
+    expect(badges[0].textContent).toContain('Image #1')
+    expect(badges[1].textContent).toContain('Image #2')
+    expect(handle.getValue()).toBe('Look at [Image #1] and [Image #2]')
+
+    const removeBtn = badges[0].querySelector('.cm-verun-chip-remove') as HTMLButtonElement
+    expect(removeBtn).toBeTruthy()
+    fireEvent.click(removeBtn)
+    expect(onRemoveImage).toHaveBeenCalledWith(1)
   })
 })

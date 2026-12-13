@@ -23,7 +23,9 @@ import * as ipc from '../lib/ipc'
 import { Popover } from './Popover'
 import { ImageViewer } from './ImageViewer'
 import { BlobImage } from './BlobImage'
+import { ImageHoverPreview } from './InlineImageBadge'
 import { FileChip } from './FileChip'
+import { formatImageRef, referencedImageIndices, removeImageRefAndRenumber } from '../lib/imageRefs'
 import { openSideQuestion } from '../store/sideQuestion'
 import { serializeAttachments, deserializeAttachments, uploadAttachments } from '../lib/binary'
 import { clearDraft, loadDraftAttachments, loadDraftMessage, onDraftAppended, saveDraftAttachments, saveDraftMessage } from '../store/sessionDrafts'
@@ -297,6 +299,7 @@ export const MessageInput: Component<Props> = (props) => {
   const [sessionMessages, setSessionMessages] = createSignal<Record<string, string>>({})
   const [sessionAttachments, setSessionAttachments] = createSignal<Record<string, AttachmentRef[]>>({})
   const [viewerAttachment, setViewerAttachment] = createSignal<AttachmentRef | null>(null)
+  const [hoveredImage, setHoveredImage] = createSignal<{ att: AttachmentRef; index: number; rect: DOMRect } | null>(null)
   const message = () => sessionMessages()[props.sessionId ?? ''] ?? ''
 
   // Debounced localStorage persistence for drafts
@@ -845,12 +848,31 @@ export const MessageInput: Component<Props> = (props) => {
     onCleanup(() => window.removeEventListener('focus', handler))
   })
 
+  const imageAttachments = () => attachments().filter(a => a.mimeType.startsWith('image/'))
+
+  const appendImagesWithInlineRefs = (valid: AttachmentRef[]) => {
+    if (valid.length === 0) return
+    const existingImages = valid.filter(a => a.mimeType.startsWith('image/'))
+    const startIdx = imageAttachments().length + 1
+    setAttachments(prev => [...prev, ...valid])
+    if (existingImages.length === 0 || !editorRef) return
+
+    const cur = editorRef.getValue()
+    const focused = editorRef.hasFocus()
+    const range = focused
+      ? editorRef.getSelection()
+      : { from: cur.length, to: cur.length }
+    const needsLeadSpace = range.from > 0 && !/\s$/.test(cur.slice(0, range.from))
+    const tokens = existingImages.map((_, i) => formatImageRef(startIdx + i)).join(' ')
+    const insert = `${needsLeadSpace ? ' ' : ''}${tokens} `
+    editorRef.replaceRange(range.from, range.to, insert)
+    editorRef.focus()
+  }
+
   const addFiles = async (files: FileList | File[]) => {
     const results = await Promise.all(Array.from(files).map(fileToAttachmentRef))
     const valid = results.filter((a): a is AttachmentRef => a !== null)
-    if (valid.length > 0) {
-      setAttachments(prev => [...prev, ...valid])
-    }
+    appendImagesWithInlineRefs(valid)
   }
 
   /** Insert @-mention tokens at the caret (or at the end if the input isn't focused). */
@@ -880,11 +902,44 @@ export const MessageInput: Component<Props> = (props) => {
       }
     }))
     const valid = refs.filter((a): a is AttachmentRef => a !== null)
-    if (valid.length > 0) setAttachments(prev => [...prev, ...valid])
+    appendImagesWithInlineRefs(valid)
   }
 
   const removeAttachment = (index: number) => {
+    const list = attachments()
+    const target = list[index]
+    if (target?.mimeType.startsWith('image/')) {
+      let imgNum = 0
+      for (let i = 0; i <= index; i++) {
+        if (list[i].mimeType.startsWith('image/')) imgNum++
+      }
+      removeImageByNumber(imgNum)
+      return
+    }
     setAttachments(prev => prev.filter((_, i) => i !== index))
+  }
+
+  const removeImageByNumber = (imageNum: number) => {
+    setHoveredImage(null)
+    const list = attachments()
+    let seen = 0
+    let removeAt = -1
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].mimeType.startsWith('image/')) {
+        seen++
+        if (seen === imageNum) {
+          removeAt = i
+          break
+        }
+      }
+    }
+    if (removeAt >= 0) {
+      setAttachments(prev => prev.filter((_, i) => i !== removeAt))
+    }
+    const nextText = removeImageRefAndRenumber(message(), imageNum)
+    if (nextText !== message()) {
+      setMessage(nextText)
+    }
   }
 
   /**
@@ -2053,41 +2108,56 @@ export const MessageInput: Component<Props> = (props) => {
           </div>
         </Show>
 
-        {/* Attachment previews */}
-        <Show when={attachments().length > 0}>
-          <div class="flex gap-2 px-3 pt-2 pb-1 overflow-x-auto">
-            <For each={attachments()}>
-              {(att, i) => (
-                <Show
-                  when={att.mimeType.startsWith('image/')}
-                  fallback={<div class="shrink-0 self-end"><FileChip file={att} onRemove={() => removeAttachment(i())} /></div>}
-                >
-                  <div class="relative shrink-0 group">
-                    <button
-                      type="button"
-                      class="block cursor-pointer"
-                      onClick={() => setViewerAttachment(att)}
-                      title="Open image"
+        {/* Non-inline attachments (non-image files + any unreferenced image attachments) */}
+        {(() => {
+          const stripItems = () => {
+            const refs = referencedImageIndices(message())
+            let imgNum = 0
+            return attachments()
+              .map((att, idx) => {
+                const isImg = att.mimeType.startsWith('image/')
+                const num = isImg ? ++imgNum : 0
+                return { att, idx, isImg, num }
+              })
+              .filter(item => !item.isImg || !refs.has(item.num))
+          }
+          return (
+            <Show when={stripItems().length > 0}>
+              <div class="flex gap-2 px-3 pt-2 pb-1 overflow-x-auto">
+                <For each={stripItems()}>
+                  {(item) => (
+                    <Show
+                      when={item.isImg}
+                      fallback={<div class="shrink-0 self-end"><FileChip file={item.att} onRemove={() => removeAttachment(item.idx)} /></div>}
                     >
-                      <BlobImage
-                        hash={att.hash}
-                        mimeType={att.mimeType}
-                        alt={att.name}
-                        class="w-16 h-16 object-cover rounded-xl border border-border transition-all duration-150 hover:border-border-active hover:brightness-110 hover:scale-[1.03]"
-                      />
-                    </button>
-                    <button
-                      class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-surface-3 border border-border flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                      onClick={() => removeAttachment(i())}
-                    >
-                      <X size={10} class="text-text-muted" />
-                    </button>
-                  </div>
-                </Show>
-              )}
-            </For>
-          </div>
-        </Show>
+                      <div class="relative shrink-0 group">
+                        <button
+                          type="button"
+                          class="block cursor-pointer"
+                          onClick={() => setViewerAttachment(item.att)}
+                          title="Open image"
+                        >
+                          <BlobImage
+                            hash={item.att.hash}
+                            mimeType={item.att.mimeType}
+                            alt={item.att.name}
+                            class="w-16 h-16 object-cover rounded-xl border border-border transition-all duration-150 hover:border-border-active hover:brightness-110 hover:scale-[1.03]"
+                          />
+                        </button>
+                        <button
+                          class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-surface-3 border border-border flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                          onClick={() => removeAttachment(item.idx)}
+                        >
+                          <X size={10} class="text-text-muted" />
+                        </button>
+                      </div>
+                    </Show>
+                  )}
+                </For>
+              </div>
+            </Show>
+          )
+        })()}
 
         <input
           type="file"
@@ -2117,6 +2187,7 @@ export const MessageInput: Component<Props> = (props) => {
             ref={(h) => { editorRef = h }}
             sessionId={props.sessionId}
             value={message()}
+            images={imageAttachments()}
             editable={!!props.sessionId}
             onChange={handleEditorChange}
             onSelectionChange={(pos) => { if (!dictating) updateOverlays(undefined, pos) }}
@@ -2126,13 +2197,21 @@ export const MessageInput: Component<Props> = (props) => {
             onBlur={() => {
               setShowPalette(false)
               setShowFileMention(false)
+              setHoveredImage(null)
             }}
             onMentionClick={(filePath) => {
               const tid = selectedTaskId()
               const name = filePath.split('/').pop() ?? filePath
               if (tid) openFile(tid, filePath, name)
             }}
+            onImageClick={(_idx, att) => setViewerAttachment(att)}
+            onRemoveImage={(idx) => removeImageByNumber(idx)}
+            onImageHover={(att, index, rect) => setHoveredImage({ att, index, rect })}
+            onImageHoverEnd={() => setHoveredImage(null)}
           />
+          <Show when={hoveredImage()}>
+            {(h) => <ImageHoverPreview attachment={h().att} index={h().index} rect={h().rect} />}
+          </Show>
         </div>
 
         {/* Bottom toolbar */}

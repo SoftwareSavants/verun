@@ -15,11 +15,12 @@ import { UnseenDivider, UnseenJump, TurnOutline } from './ChatCatchUp'
 import { turnOutline, unseenAnchor, loadSeen, markSeen } from '../lib/chatCatchUp'
 import { ChevronDown, ChevronRight, AlertTriangle, Copy, Check, ArrowUp, ArrowDown, X, GitBranch, RotateCw, Plus, ChevronUp, MessageCircleQuestion, Loader2, Sparkles, ChevronLeft } from 'lucide-solid'
 import { FileMentionBadge } from './FileMentionBadge'
+import { InlineImageBadge } from './InlineImageBadge'
 import { ImageViewer } from './ImageViewer'
 import { BlobImage } from './BlobImage'
 import { FileChip } from './FileChip'
 import { Popover } from './Popover'
-import { parseMentions } from '../lib/mentions'
+import { parseRichMessageSegments, referencedImageIndices, formatImageRef } from '../lib/imageRefs'
 import {
   dismissSideQuestionUnread,
   openSideQuestion,
@@ -1971,11 +1972,13 @@ export const ChatView: Component<Props> = (props) => {
               <Match when={block.type === 'user'}>
                 {(() => {
                   const b = block as UserBlock
+                  const inlineImageRefs = referencedImageIndices(b.text)
+                  const detachedImages = (b.images || []).filter((_, i) => !inlineImageRefs.has(i + 1))
                   return (
                     <div data-turn={index()} class="flex flex-col items-end px-5 py-1 gap-1">
-                      <Show when={b.images && b.images.length > 0}>
+                      <Show when={detachedImages.length > 0}>
                         <div class="flex flex-wrap justify-end gap-1 max-w-[75%]">
-                          <For each={b.images || []}>
+                          <For each={detachedImages}>
                             {(img) => (
                               <button
                                 type="button"
@@ -2001,11 +2004,22 @@ export const ChatView: Component<Props> = (props) => {
                       <Show when={b.text}>
                         <div class="max-w-[75%] min-w-0 bg-accent/15 rounded-2xl rounded-br-lg ring-1 ring-accent/10 overflow-hidden">
                           <div class="px-4 py-2.5 text-sm text-text-primary whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed select-text">
-                            <For each={parseMentions(b.text)}>
+                            <For each={parseRichMessageSegments(b.text)}>
                               {(seg) => (
-                                <Show when={seg.type === 'mention'} fallback={seg.value}>
-                                  <FileMentionBadge filePath={seg.value} taskId={props.taskId} size="sm" />
-                                </Show>
+                                <Switch fallback={seg.type === 'text' ? seg.value : ''}>
+                                  <Match when={seg.type === 'mention'}>
+                                    <FileMentionBadge filePath={(seg as { type: 'mention'; value: string }).value} taskId={props.taskId} size="sm" />
+                                  </Match>
+                                  <Match when={seg.type === 'image'}>
+                                    {(() => {
+                                      const idx = (seg as { type: 'image'; index: number }).index
+                                      const img = b.images?.[idx - 1]
+                                      return img
+                                        ? <InlineImageBadge attachment={img} index={idx} onClick={() => setViewerImage(img)} />
+                                        : formatImageRef(idx)
+                                    })()}
+                                  </Match>
+                                </Switch>
                               )}
                             </For>
                           </div>
