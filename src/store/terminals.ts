@@ -362,6 +362,7 @@ export async function hydrateTerminalsForTask(taskId: string): Promise<void> {
     }
     if (e.isStartCommand || hookType) {
       setTerminals(produce(t => t.unshift(instance)))
+      if (e.bufferedOutput) recordTerminalOutput(e.terminalId, e.bufferedOutput)
     } else {
       setTerminals(produce(t => t.push(instance)))
     }

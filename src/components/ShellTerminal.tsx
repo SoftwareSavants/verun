@@ -278,10 +278,33 @@ export const ShellTerminal: Component<Props> = (props) => {
 
     const existing = getXtermEntry(props.terminalId)
 
+    const attachVoicePaste = (el: HTMLElement, term: XTerm) => {
+      let unregisterPaste: (() => void) | undefined
+      const onTermFocusIn = () => {
+        unregisterPaste?.()
+        unregisterPaste = registerActiveTerminalPaste((text) => {
+          if (!props.isStopped?.()) term.paste(text)
+        })
+      }
+      const onTermFocusOut = () => {
+        unregisterPaste?.()
+        unregisterPaste = undefined
+      }
+      el.addEventListener('focusin', onTermFocusIn)
+      el.addEventListener('focusout', onTermFocusOut)
+      onCleanup(() => {
+        el.removeEventListener('focusin', onTermFocusIn)
+        el.removeEventListener('focusout', onTermFocusOut)
+        unregisterPaste?.()
+        unregisterPaste = undefined
+      })
+    }
+
     if (existing) {
       rejoinXterm(props.terminalId)
       const el = existing.term.element
       if (el) terminalRef.appendChild(el)
+      attachVoicePaste(terminalRef, existing.term)
       searchAddonRef = existing.searchAddon
       if (searchAddonRef) attachResultsListener(searchAddonRef)
       setupCaptureKeyHandler(containerRef, existing.term, props.terminalId, props.isStopped, toggleSearch)
@@ -355,28 +378,7 @@ export const ShellTerminal: Component<Props> = (props) => {
     })
 
     term.open(terminalRef)
-
-    // Register terminal paste target while this terminal has keyboard focus
-    // so voice dictation inserts cleanly into the active shell.
-    const onTermFocusIn = () => {
-      unregisterPaste?.()
-      unregisterPaste = registerActiveTerminalPaste((text) => {
-        if (!props.isStopped?.()) term.paste(text)
-      })
-    }
-    const onTermFocusOut = () => {
-      unregisterPaste?.()
-      unregisterPaste = undefined
-    }
-    let unregisterPaste: (() => void) | undefined
-    terminalRef.addEventListener('focusin', onTermFocusIn)
-    terminalRef.addEventListener('focusout', onTermFocusOut)
-    onCleanup(() => {
-      terminalRef?.removeEventListener('focusin', onTermFocusIn)
-      terminalRef?.removeEventListener('focusout', onTermFocusOut)
-      unregisterPaste?.()
-      unregisterPaste = undefined
-    })
+    attachVoicePaste(terminalRef, term)
 
     // Replay any buffered scrollback BEFORE registering xterm. registerXterm
     // subscribes from this replay checkpoint, catching up output produced

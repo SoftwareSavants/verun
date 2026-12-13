@@ -257,7 +257,10 @@ export function openDictationSetup(request: DictationSetupRequest = { reason: 'e
 // Registered targets, oldest first; the last one is the visible composer.
 let targets: DictationTarget[] = []
 const [hasRegisteredTarget, setHasRegisteredTarget] = createSignal(false)
+const [recordingOutsideComposer, setRecordingOutsideComposer] = createSignal(false)
 export { hasRegisteredTarget }
+export const showVoiceFloatingPill: Accessor<boolean> = () =>
+  voiceState() !== 'idle' && (recordingOutsideComposer() || !hasRegisteredTarget())
 
 // Focused terminal paste handler (registered by ShellTerminal on focus/blur).
 let activeTerminalPaste: ((text: string) => void) | null = null
@@ -399,6 +402,7 @@ function release(take: number) {
   const next = new Set(takesOut())
   next.delete(take)
   setTakesOut(next)
+  if (next.size === 0 && recordingTake() === null) setRecordingOutsideComposer(false)
 }
 
 function handleError(error: VoiceError) {
@@ -418,9 +422,13 @@ function handleError(error: VoiceError) {
 function onState({ state, window, take }: VoiceStateEvent) {
   // Any state event supersedes a recording this window had; only a recording event for us restarts it.
   setRecordingTake(null)
-  if (state === 'idle' && window === null) setTakesOut(new Set<number>())
+  if (state === 'idle' && window === null) {
+    setTakesOut(new Set<number>())
+    setRecordingOutsideComposer(false)
+  }
   if (state !== 'recording' || window !== label() || take === null) return
   setTakesOut(new Set(takesOut()).add(take))
+  setRecordingOutsideComposer(targets.length === 0 || isNonComposerEditableFocused())
   // The meter starts from silence, not from the last take's final level.
   setLevel(0)
   setRecordingTake(take)
@@ -532,6 +540,7 @@ export function __resetVoiceForTests(): void {
   statusEventSeen = false
   targets = []
   setHasRegisteredTarget(false)
+  setRecordingOutsideComposer(false)
   activeTerminalPaste = null
   reportedDraft = undefined
   reportQueued = false

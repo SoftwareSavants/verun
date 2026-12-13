@@ -1,7 +1,8 @@
 import { Component, Show, createSignal, onCleanup, onMount } from 'solid-js'
 import { listen } from '@tauri-apps/api/event'
 import { Loader2, Mic } from 'lucide-solid'
-import { voiceState, voiceLevel, hasRegisteredTarget } from '../store/voice'
+import { voiceState, voiceLevel, showVoiceFloatingPill } from '../store/voice'
+import * as ipc from '../lib/ipc'
 import type { VoiceLevelEvent, VoiceState, VoiceStateEvent } from '../types/voice'
 
 const PillContent: Component<{ state: VoiceState; level: number; external?: boolean }> = (props) => {
@@ -38,16 +39,13 @@ const PillContent: Component<{ state: VoiceState; level: number; external?: bool
  * Floating pill mounted inside Verun windows when dictating outside a chat
  * composer (e.g. inside a terminal, Settings, DiffEditor comment, or dialog).
  */
-export const VoiceFloatingPill: Component = () => {
-  const show = () => voiceState() !== 'idle' && !hasRegisteredTarget()
-  return (
-    <Show when={show()}>
-      <div class="fixed bottom-6 left-1/2 -translate-x-1/2 z-[120] pointer-events-none">
-        <PillContent state={voiceState()} level={voiceLevel()} />
-      </div>
-    </Show>
-  )
-}
+export const VoiceFloatingPill: Component = () => (
+  <Show when={showVoiceFloatingPill()}>
+    <div class="fixed bottom-6 left-1/2 -translate-x-1/2 z-[120] pointer-events-none">
+      <PillContent state={voiceState()} level={voiceLevel()} />
+    </div>
+  </Show>
+)
 
 /**
  * Standalone transparent window (`index.html?windowType=voice-hud`) shown by
@@ -63,14 +61,22 @@ export const VoiceHudWindow: Component = () => {
     const splash = document.getElementById('splash')
     if (splash) splash.remove()
 
+    let sawEvent = false
     const unlisteners: Array<() => void> = []
     void listen<VoiceStateEvent>('voice-state', (e) => {
+      sawEvent = true
       setState(e.payload.state)
       if (e.payload.state !== 'recording') setLevel(0)
     }).then(fn => unlisteners.push(fn))
     void listen<VoiceLevelEvent>('voice-level', (e) => {
       setLevel(e.payload.level)
     }).then(fn => unlisteners.push(fn))
+
+    // Sync initial state in case the first voice-state event fired while the
+    // HUD webview was still booting.
+    void ipc.voiceStatus().then((s) => {
+      if (!sawEvent) setState(s.state)
+    }).catch(() => {})
 
     onCleanup(() => {
       for (const u of unlisteners) u()

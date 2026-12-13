@@ -36,6 +36,7 @@ import {
   modelDownloads, downloadDictationModel, deleteDictationModel, refreshVoiceStatus, setDictationEnabled,
   requestMicrophone, dictationAvailable, watchVoiceStatusOnFocus, chooseDictationLanguage, pendingDictationLanguage,
   setDictationLanguage, cancelDictationDownload, setDictationGlobalEnabled, registerActiveTerminalPaste,
+  showVoiceFloatingPill,
 } from './voice'
 import type { VoiceStatus } from '../types/voice'
 
@@ -277,6 +278,22 @@ describe('delivery', () => {
     await setDictationGlobalEnabled(false)
     expect(ipc.voiceSetGlobalEnabled).toHaveBeenCalledWith(false)
     expect(voiceStatus()?.globalEnabled).toBe(false)
+  })
+
+  test('showVoiceFloatingPill is true when dictating into a non-composer input even if a composer is mounted', () => {
+    const composer = makeTarget('a')
+    registerDictationTarget(composer)
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.focus()
+    try {
+      rec(1)
+      expect(showVoiceFloatingPill()).toBe(true)
+      transcript('ok', 1, 'main', 'a')
+      expect(showVoiceFloatingPill()).toBe(false)
+    } finally {
+      input.remove()
+    }
   })
 
   test('a transcript with no draft and no focused input shows the dropped toast', () => {

@@ -5,6 +5,7 @@ import * as ipc from '../lib/ipc'
 import { closeTerminalsForTask } from './terminals'
 import { clearTaskGitState } from './git'
 import { clearProblemsForTask } from './problems'
+import { clearReviewComments } from './diffReview'
 import { fireTaskCleanup } from './editorView'
 import { sessionsForTask, cleanupSessionStorage, clearSessionContextsForTask } from './sessions'
 import { clearTaskContext } from './taskContext'
@@ -263,6 +264,7 @@ export async function deleteTask(id: string, deleteBranch = true, skipDestroyHoo
   closeTerminalsForTask(id)
   clearTaskGitState(id)
   clearProblemsForTask(id)
+  clearReviewComments(id)
   clearSessionContextsForTask(id)
   fireTaskCleanup(id)
   clearTaskContext(id)
@@ -287,6 +289,7 @@ export async function archiveTask(id: string, skipDestroyHook = false) {
     closeTerminalsForTask(id)
     clearTaskGitState(id)
     clearProblemsForTask(id)
+    clearReviewComments(id)
     clearSessionContextsForTask(id)
     fireTaskCleanup(id)
     clearTaskContext(id)

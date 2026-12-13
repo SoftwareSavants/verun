@@ -652,4 +652,19 @@ describe('MCP start-command sync & error surfacing', () => {
     expect(terminalRecentOutput('dev-err')).toContain('TypeError: Cannot read properties of undefined')
     expect(terminalRecentOutput('dev-err')).not.toContain('\x1b[')
   })
+
+  test('hydrateTerminalsForTask seeds error detection and recent output from buffered replay', async () => {
+    vi.mocked(ipc.ptyListForTask).mockResolvedValueOnce([
+      makeEntry({
+        terminalId: 'dev-hydrated-err',
+        name: 'Dev Server',
+        isStartCommand: true,
+        bufferedOutput: '\x1b[31mSyntaxError: Unexpected token\x1b[0m\r\n',
+        seq: 42,
+      }),
+    ])
+    await hydrateTerminalsForTask('t-1')
+    expect(terminalHasError('dev-hydrated-err')).toBe(true)
+    expect(terminalRecentOutput('dev-hydrated-err')).toContain('SyntaxError: Unexpected token')
+  })
 })

@@ -560,6 +560,9 @@ async function startLspClient(taskId: string, worktreePath: string): Promise<LSP
 
   await client.initializing
 
+  // Evicted, stopped, or crashed while initializing — do not rebind or run tsgo check.
+  if (clients.get(taskId) !== client) return client
+
   // Notify mounted CodeEditors so they can rebind their LSP Compartment.
   notifyClientReady(taskId, client)
 

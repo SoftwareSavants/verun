@@ -8,7 +8,15 @@ import '@fontsource-variable/jetbrains-mono/wght.css'
 import '@fontsource-variable/fira-code/wght.css'
 import '@fontsource-variable/cascadia-code/wght.css'
 import { render } from 'solid-js/web'
-import App from './App'
 
 const root = document.getElementById('root')!
-render(() => <App />, root)
+const windowType = new URLSearchParams(window.location.search).get('windowType')
+if (windowType === 'voice-hud') {
+  void import('./components/VoiceHud').then(({ VoiceHudWindow }) => {
+    render(() => <VoiceHudWindow />, root)
+  })
+} else {
+  void import('./App').then(({ default: App }) => {
+    render(() => <App />, root)
+  })
+}

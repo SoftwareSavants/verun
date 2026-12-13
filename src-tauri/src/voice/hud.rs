@@ -49,6 +49,7 @@ fn show_non_activating(win: &WebviewWindow) {
     unsafe {
         let _: () = msg_send![ns_win, setLevel: NS_STATUS_WINDOW_LEVEL];
         let _: () = msg_send![ns_win, setCollectionBehavior: COLLECTION_BEHAVIOR];
+        let _: () = msg_send![ns_win, setHidesOnDeactivate: false];
         let _: () = msg_send![ns_win, setHasShadow: false];
         let _: () = msg_send![ns_win, orderFrontRegardless];
     }
