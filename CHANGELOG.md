@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.21.0 - 2026-12-13
 
 - Composer placeholder, inline `@file` badges, and positional `[Image #N]` badges: fixed composer placeholder overlapping typed text after view/session switches (serialized CodeMirror history instead of caching stale `EditorState` listeners), redesigned inline `@file` chips with file icon, muted directory hint, and hover remove button, added inline `[Image #N]` badges with live thumbnails, hover preview popover, and click-to-inspect in both composer and sent chat bubbles, and interleaved Claude user content blocks so Claude receives each image at the exact position referenced in the message
 - Idle LSP eviction: automatically stops `tsgo` servers for inactive tasks after 5 minutes (skipping the focused task and detached task windows), restarts them transparently on focus, rebinds mounted `CodeEditor` views via a CodeMirror `Compartment`, and cleans up crashed clients on `lsp-exit`
