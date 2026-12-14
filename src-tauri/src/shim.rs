@@ -18,7 +18,6 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -128,6 +127,8 @@ pub struct ClaudeTerminalMeta {
     pub projects_dir: String,
     pub activity_port: Option<u16>,
     pub activity_token: Option<String>,
+    #[serde(default)]
+    pub jsonl_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1289,6 +1290,11 @@ impl ClientCore {
 
 /// Spawn a detached `verun-shim` sidecar for `spec` and wait until its socket
 /// accepts our initial connection.
+///
+/// Spawned via `tokio::process::Command` with `kill_on_drop(false)` and a
+/// lightweight `wait().await` reaper task so exited shims are reaped on
+/// tokio's shared `SIGCHLD` driver (no `<defunct>` zombies while Verun runs),
+/// while live shims continue running detached after Verun exits.
 pub async fn spawn_detached_shim(
     shim_bin: &Path,
     dir: &Path,
@@ -1302,12 +1308,13 @@ pub async fn spawn_detached_shim(
     let _ = std::fs::set_permissions(&spec_path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::remove_file(&spec.socket_path);
 
-    let mut cmd = Command::new(shim_bin);
+    let mut cmd = tokio::process::Command::new(shim_bin);
     cmd.arg("--spec")
         .arg(&spec_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(false)
         .process_group(0);
 
     let mut child = cmd
@@ -1322,17 +1329,20 @@ pub async fn spawn_detached_shim(
             return Err(format!("verun-shim exited early ({status})"));
         }
         if tokio::time::Instant::now() >= deadline {
-            let _ = child.kill();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             let _ = std::fs::remove_file(&spec_path);
             return Err("Timed out waiting for verun-shim socket".to_string());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Reap our direct handle in a background waiter? No — `verun-shim` must
-    // outlive us; dropping `std::process::Child` on Unix does NOT kill it.
-    // On macOS/Linux, once Verun exits, init/launchd adopts it cleanly.
-    std::mem::forget(child);
+    // Reap the shim via tokio's shared SIGCHLD driver if it exits while Verun
+    // is still running; if Verun exits first, `kill_on_drop(false)` + `setsid`
+    // lets init/launchd adopt the live shim cleanly.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
     Ok(())
 }
 
@@ -1344,41 +1354,7 @@ pub fn spawn_detached_shim_blocking(
     id: &str,
     spec: &ShimSpec,
 ) -> Result<(), String> {
-    ensure_shim_dir(dir).map_err(|e| format!("Failed to prepare shim dir: {e}"))?;
-    let spec_path = dir.join(format!("{id}.spec.json"));
-    let spec_bytes = serde_json::to_vec(spec).map_err(|e| format!("Spec encode: {e}"))?;
-    std::fs::write(&spec_path, spec_bytes).map_err(|e| format!("Spec write: {e}"))?;
-    let _ = std::fs::set_permissions(&spec_path, std::fs::Permissions::from_mode(0o600));
-    let _ = std::fs::remove_file(&spec.socket_path);
-
-    let mut cmd = Command::new(shim_bin);
-    cmd.arg("--spec")
-        .arg(&spec_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn verun-shim: {e}"))?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !spec.socket_path.exists() {
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = std::fs::remove_file(&spec_path);
-            return Err(format!("verun-shim exited early ({status})"));
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = std::fs::remove_file(&spec_path);
-            return Err("Timed out waiting for verun-shim socket".to_string());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    std::mem::forget(child);
-    Ok(())
+    tauri::async_runtime::block_on(spawn_detached_shim(shim_bin, dir, id, spec))
 }
 
 struct ConnectedShim {

@@ -1836,6 +1836,7 @@ pub async fn stream_and_capture(
     claude_home: ClaudeHome,
     account_key: String,
     ack_offset_out: Arc<AtomicU64>,
+    detached: Arc<AtomicBool>,
 ) -> StreamResult {
     let claims = (agent.kind() == crate::agent::AgentKind::Claude)
         .then(|| crate::transcript_source::for_session(&app, &session_id)).flatten();
@@ -1890,6 +1891,9 @@ pub async fn stream_and_capture(
     };
 
     loop {
+        if detached.load(Ordering::SeqCst) {
+            break;
+        }
         // Flush on a fixed cadence from the last flush, so a steady stream of
         // lines that skip the post-line flush check cannot starve it.
         let deadline = tokio::time::sleep_until((last_flush + FLUSH_INTERVAL).into());
@@ -1898,6 +1902,9 @@ pub async fn stream_and_capture(
         raw_line.clear();
         tokio::select! {
             read_res = reader.read_until(b'\n', &mut raw_line) => {
+                if detached.load(Ordering::SeqCst) {
+                    break;
+                }
                 match read_res {
                     Ok(n) if n > 0 => {
                         #[cfg(unix)]
@@ -1994,10 +2001,13 @@ pub async fn stream_and_capture(
                         }
 
                         // Intercept control_request for tool approval. Flush first so
-                        // the text leading up to the tool call lands before the prompt.
+                        // the text leading up to the tool call lands before the prompt,
+                        // and ack everything strictly before the control_request so an
+                        // update while waiting for the user replays only the prompt.
                         if msg_type == "control_request" {
                             flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
                             last_flush = Instant::now();
+                            report_ack(bytes_consumed, &mut approval_hold_offset);
                         }
                         if let Some(cr) = handle_control_request(
                             &app, &session_id, &task_id, &v, &stdin,
@@ -2008,7 +2018,11 @@ pub async fn stream_and_capture(
                             if cr.handled {
                                 if let Some(tool_start) = cr.tool_start {
                                     buffer.push(tool_start);
+                                    flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                                    last_flush = Instant::now();
                                 }
+                                // Approval resolved: clear hold & ack past this control_request immediately.
+                                report_ack(bytes_consumed, &mut approval_hold_offset);
                                 continue;
                             }
                         }
@@ -2199,6 +2213,9 @@ pub async fn stream_and_capture(
                 }
             }
             _ = &mut deadline, if !buffer.is_empty() => {
+                if detached.load(Ordering::SeqCst) {
+                    break;
+                }
                 flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
                 last_flush = Instant::now();
                 report_ack(bytes_consumed, &mut approval_hold_offset);
@@ -2206,8 +2223,13 @@ pub async fn stream_and_capture(
         }
     }
 
-    flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
-    report_ack(bytes_consumed, &mut approval_hold_offset);
+    // When detached for a live update, leave any unflushed tail in `buffer`
+    // unpersisted because its bytes (>= ack_offset) will be replayed by the
+    // newly launched Verun process from the shim.
+    if !detached.load(Ordering::SeqCst) {
+        flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+        report_ack(bytes_consumed, &mut approval_hold_offset);
+    }
     StreamResult { error: last_error }
 }
 

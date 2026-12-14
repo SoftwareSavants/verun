@@ -23,7 +23,7 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
@@ -241,7 +241,7 @@ pub fn spawn_reader<R>(
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    spawn_reader_tracked(stdout, pending, events, None, None)
+    spawn_reader_tracked(stdout, pending, events, None, None, None)
 }
 
 /// Variant of [`spawn_reader`] that tracks exact stdout byte offsets and
@@ -253,6 +253,7 @@ pub fn spawn_reader_tracked<R>(
     bytes_read: Option<Arc<AtomicU64>>,
     #[cfg(unix)] ack: Option<crate::shim::ShimAckHandle>,
     #[cfg(not(unix))] _ack: Option<()>,
+    detached: Option<Arc<AtomicBool>>,
 ) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -262,6 +263,9 @@ where
         let mut raw = Vec::new();
         let mut consumed: u64 = 0;
         loop {
+            if detached.as_ref().is_some_and(|d| d.load(Ordering::SeqCst)) {
+                break;
+            }
             raw.clear();
             match reader.read_until(b'\n', &mut raw).await {
                 Ok(0) => {
@@ -270,6 +274,9 @@ where
                     break;
                 }
                 Ok(n) => {
+                    if detached.as_ref().is_some_and(|d| d.load(Ordering::SeqCst)) {
+                        break;
+                    }
                     consumed += n as u64;
                     #[cfg(unix)]
                     let abs_offset = ack

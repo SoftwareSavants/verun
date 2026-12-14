@@ -2925,6 +2925,7 @@ pub async fn reattach_agent_session(
             events_tx.clone(),
             Some(ack_offset.clone()),
             ack_handle,
+            Some(detached.clone()),
         );
 
         active.insert(
@@ -3073,6 +3074,7 @@ pub async fn reattach_agent_session(
             claude_home,
             monitor_account_key,
             ack_offset,
+            monitor_detached.clone(),
         ))
         .await;
         if monitor_detached.load(Ordering::SeqCst) {
@@ -3508,6 +3510,7 @@ async fn spawn_rpc_session(
     let next_id = Arc::new(AtomicI64::new(1));
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<rpc::RpcEvent>();
     let ack_offset = Arc::new(AtomicU64::new(0));
+    let detached = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let ack_handle = stdout.ack_handle();
     #[cfg(not(unix))]
@@ -3518,6 +3521,7 @@ async fn spawn_rpc_session(
         events_tx.clone(),
         Some(ack_offset.clone()),
         ack_handle,
+        Some(detached.clone()),
     );
 
     // -- 1. initialize + optional initialized + optional authenticate --
@@ -3700,7 +3704,6 @@ async fn spawn_rpc_session(
 
     let kind = AgentKind::parse(&agent_type);
     let trust_level_atom = Arc::new(AtomicU8::new(trust_level.to_u8()));
-    let detached = Arc::new(AtomicBool::new(false));
     let active_proc = ActiveProcess {
         child,
         task_id: task_id.clone(),
@@ -4356,6 +4359,7 @@ pub async fn spawn_session_process(
             claude_home,
             monitor_account_key,
             ack_offset,
+            monitor_detached.clone(),
         ))
         .await;
         if monitor_detached.load(Ordering::SeqCst) {
