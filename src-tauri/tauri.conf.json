@@ -42,7 +42,8 @@
       "resources/lsp/node_modules/**/*"
     ],
     "externalBin": [
-      "binaries/verun-mcp-relay"
+      "binaries/verun-mcp-relay",
+      "binaries/verun-shim"
     ],
     "createUpdaterArtifacts": true,
     "macOS": {

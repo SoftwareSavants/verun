@@ -18,6 +18,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "verun-mcp-relay"
 path = "src/bin/verun_mcp_relay.rs"
 
+# Detached per-session / per-PTY process shim so Verun updates and restarts
+# never interrupt ongoing agent turns, Claude TUIs, shells, or dev servers.
+[[bin]]
+name = "verun-shim"
+path = "src/bin/verun_shim.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -11,12 +11,14 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{oneshot, Mutex as TokioMutex};
 use uuid::Uuid;
 
@@ -524,18 +526,203 @@ pub fn generate_branch_name(repo_path: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Managed child process abstraction (direct subprocess OR detached verun-shim)
+// ---------------------------------------------------------------------------
+
+pub enum ManagedChild {
+    Direct(Child),
+    #[cfg(unix)]
+    Shim {
+        process: crate::shim::ShimProcess,
+        shim_dir: std::path::PathBuf,
+        session_id: String,
+    },
+}
+
+impl ManagedChild {
+    pub fn id(&self) -> Option<u32> {
+        match self {
+            ManagedChild::Direct(c) => c.id(),
+            #[cfg(unix)]
+            ManagedChild::Shim { process, .. } => process.id(),
+        }
+    }
+
+    pub fn is_shimmed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(self, ManagedChild::Shim { .. })
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        match self {
+            ManagedChild::Direct(c) => matches!(c.try_wait(), Ok(None)),
+            #[cfg(unix)]
+            ManagedChild::Shim { process, .. } => process.try_wait().is_none(),
+        }
+    }
+
+    pub async fn wait_exit_code(&mut self) -> Option<i32> {
+        match self {
+            ManagedChild::Direct(c) => c.wait().await.ok().and_then(|s| s.code()),
+            #[cfg(unix)]
+            ManagedChild::Shim { process, .. } => process.wait().await,
+        }
+    }
+
+    pub fn start_kill(&mut self) {
+        match self {
+            ManagedChild::Direct(c) => {
+                let _ = c.start_kill();
+            }
+            #[cfg(unix)]
+            ManagedChild::Shim { process, .. } => process.start_kill(),
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn send_sigterm(&self) {
+        match self {
+            ManagedChild::Direct(c) => {
+                if let Some(pid) = c.id() {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    }
+                }
+            }
+            ManagedChild::Shim { process, .. } => process.signal(libc::SIGTERM),
+        }
+    }
+
+    pub fn remove_meta(&self) {
+        #[cfg(unix)]
+        if let ManagedChild::Shim {
+            shim_dir,
+            session_id,
+            ..
+        } = self
+        {
+            crate::shim::remove_meta_files(shim_dir, session_id);
+        }
+    }
+
+    #[cfg(unix)]
+    pub async fn detach(&self, ack_offset: Option<u64>) -> bool {
+        match self {
+            ManagedChild::Direct(_) => false,
+            ManagedChild::Shim { process, .. } => process.detach(ack_offset).await,
+        }
+    }
+}
+
+pub enum AgentStdin {
+    Direct(ChildStdin),
+    #[cfg(unix)]
+    Shim(crate::shim::ShimStdin),
+}
+
+impl AgentStdin {
+    pub fn mark_detached(&self) {
+        #[cfg(unix)]
+        if let AgentStdin::Shim(s) = self {
+            s.mark_detached();
+        }
+    }
+}
+
+impl AsyncWrite for AgentStdin {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            AgentStdin::Direct(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            AgentStdin::Shim(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            AgentStdin::Direct(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            AgentStdin::Shim(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            AgentStdin::Direct(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            AgentStdin::Shim(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub enum AgentStdout {
+    Direct(ChildStdout),
+    #[cfg(unix)]
+    Shim(crate::shim::ShimStdout),
+}
+
+impl AgentStdout {
+    #[cfg(unix)]
+    pub fn ack_handle(&self) -> Option<crate::shim::ShimAckHandle> {
+        match self {
+            AgentStdout::Direct(_) => None,
+            AgentStdout::Shim(s) => Some(s.ack_handle()),
+        }
+    }
+}
+
+impl AsyncRead for AgentStdout {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            AgentStdout::Direct(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            AgentStdout::Shim(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+/// Static spawn metadata retained on a shimmed `ActiveProcess` so
+/// `detach_all_sessions` can write an up-to-the-moment `<session_id>.meta.json`
+/// right before a live-update restart.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct ShimSessionContext {
+    pub shim_dir: std::path::PathBuf,
+    pub socket_path: std::path::PathBuf,
+    pub project_id: String,
+    pub worktree_path: String,
+    pub agent_type: String,
+    pub account_id: Option<String>,
+    pub claude_home_path: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Active process tracking — only sessions currently processing a message
 // ---------------------------------------------------------------------------
 
 pub struct ActiveProcess {
-    pub child: Child,
+    pub child: ManagedChild,
     /// Task this session belongs to. Lets `set_trust_level` find the right
     /// active processes to notify without a DB roundtrip.
     pub task_id: String,
     /// Kept alive so `stream_and_capture` can write control_response messages via the Arc clone.
     /// For persistent agents this stays Some across turns; for one-shot agents it's
     /// `take()`n on `turn_end` to close the fd and let the process exit.
-    pub stdin: Arc<TokioMutex<Option<ChildStdin>>>,
+    pub stdin: Arc<TokioMutex<Option<AgentStdin>>>,
     /// True while a turn is in flight. For persistent agents the stream loop
     /// flips this to false on `turn_end` so the next `send_message` can take
     /// the fast path instead of erroring as "already processing".
@@ -563,6 +750,13 @@ pub struct ActiveProcess {
     /// request — so any change forces a respawn.
     pub current_thinking_mode: bool,
     pub current_fast_mode: bool,
+    /// Latest stdout byte offset durably flushed to SQLite (used on live-update detach).
+    pub ack_offset: Arc<AtomicU64>,
+    /// Set true by `detach_all_sessions` so monitor tasks exit cleanly without
+    /// killing the shimmed child or marking the session idle.
+    pub detached: Arc<AtomicBool>,
+    #[cfg(unix)]
+    pub shim_context: Option<ShimSessionContext>,
     /// RPC session/thread id (Codex app-server thread, Antigravity/Grok ACP session).
     /// `None` for non-RPC agents. Captured from the start-session response.
     pub rpc_session_id: Option<String>,
@@ -913,7 +1107,10 @@ pub fn new_pending_control_responses() -> PendingControlResponses {
 ///
 /// Why: hard SIGKILL interrupts the CLI mid-write of its session JSONL file,
 /// causing the last assistant message to be lost on `--resume` (python-sdk #625/#729).
-pub async fn graceful_shutdown(child: &mut Child, stdin: &Arc<TokioMutex<Option<ChildStdin>>>) {
+pub async fn graceful_shutdown(
+    child: &mut ManagedChild,
+    stdin: &Arc<TokioMutex<Option<AgentStdin>>>,
+) {
     // 1. Drop stdin to send EOF — lets the CLI flush its transcript and exit cleanly.
     {
         let mut guard = stdin.lock().await;
@@ -921,33 +1118,31 @@ pub async fn graceful_shutdown(child: &mut Child, stdin: &Arc<TokioMutex<Option<
     }
 
     // 2. Wait up to 5s for natural exit.
-    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+    if tokio::time::timeout(Duration::from_secs(5), child.wait_exit_code())
         .await
         .is_ok()
     {
+        child.remove_meta();
         return;
     }
 
-    // 3. SIGTERM. tokio::process::Child only exposes SIGKILL directly; send SIGTERM via libc.
-    //    libc::kill is Unix-only; on Windows we fall through to SIGKILL.
+    // 3. SIGTERM.
     #[cfg(unix)]
     {
-        if let Some(pid) = child.id() {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-        }
-        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        child.send_sigterm();
+        if tokio::time::timeout(Duration::from_secs(5), child.wait_exit_code())
             .await
             .is_ok()
         {
+            child.remove_meta();
             return;
         }
     }
 
-    // 4. SIGKILL as last resort.
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    // 4. SIGKILL / Shim shutdown as last resort.
+    child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait_exit_code()).await;
+    child.remove_meta();
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,13 +1802,13 @@ pub async fn send_message(
     if agent.persists_across_turns() {
         enum FastPath {
             Go {
-                stdin: Arc<TokioMutex<Option<ChildStdin>>>,
+                stdin: Arc<TokioMutex<Option<AgentStdin>>>,
                 busy: Arc<AtomicBool>,
                 set_permission_mode: Option<&'static str>,
                 send_set_model: bool,
             },
             GoRpc {
-                stdin: Arc<TokioMutex<Option<ChildStdin>>>,
+                stdin: Arc<TokioMutex<Option<AgentStdin>>>,
                 busy: Arc<AtomicBool>,
                 thread_id: String,
                 pending: crate::agent::rpc::PendingRpcResponses,
@@ -1630,7 +1825,7 @@ pub async fn send_message(
 
         let decision = {
             if let Some(mut entry) = active.get_mut(&session_id) {
-                let alive = matches!(entry.child.try_wait(), Ok(None));
+                let alive = entry.child.is_alive();
                 let busy_now = entry.busy.load(Ordering::SeqCst);
                 // The live tier: `set_trust_level` updates it at once, the
                 // DB this turn's `trust_level` was read from a moment later.
@@ -2098,8 +2293,8 @@ fn spawn_session_title_generation(
 /// `control_response` arrives. Use this when the next stdin write depends on
 /// the CLI having fully applied the request (e.g. a `set_permission_mode`
 /// before the user message, so Claude runs in the new mode).
-async fn await_control_ack(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+async fn await_control_ack<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &PendingControlResponses,
     request_id: &str,
     bytes: &[u8],
@@ -2112,8 +2307,8 @@ async fn await_control_ack(
 
 /// `await_control_ack`, keeping a refusal apart: the outer error is a request
 /// that never got an answer, the inner one the CLI's reason for refusing it.
-async fn await_control_answer(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+async fn await_control_answer<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &PendingControlResponses,
     request_id: &str,
     bytes: &[u8],
@@ -2187,8 +2382,8 @@ pub(crate) enum ModeApplied {
 /// Switch a live process to `mode` and wait for the CLI to apply it. A
 /// refused `auto` settles on the default mode instead: the CLI keeps the mode
 /// it was in, which could be Plan.
-async fn apply_permission_mode(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+async fn apply_permission_mode<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &PendingControlResponses,
     agent: &dyn crate::agent::Agent,
     mode: &str,
@@ -2211,8 +2406,8 @@ async fn apply_permission_mode(
 /// Ask a live process to switch to `mode` without waiting for the CLI's
 /// answer. For the stream reader, which reads that answer itself and so
 /// can't wait on it. Returns the request id and the answer to come.
-pub(crate) async fn send_permission_mode(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+pub(crate) async fn send_permission_mode<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &PendingControlResponses,
     agent: &dyn crate::agent::Agent,
     mode: &str,
@@ -2353,8 +2548,8 @@ pub(crate) async fn auto_mode_refusal(
 
 /// Write a payload to the session's stdin, keeping the fd open afterwards.
 /// Used both by the send-message fast path (user message) and abort (interrupt frame).
-async fn write_to_stdin(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+async fn write_to_stdin<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     bytes: &[u8],
 ) -> Result<(), String> {
     let mut guard = stdin.lock().await;
@@ -2365,7 +2560,10 @@ async fn write_to_stdin(
 }
 
 /// `write_to_stdin` for a caller already holding the stdin lock.
-async fn write_and_flush(writer: &mut ChildStdin, bytes: &[u8]) -> Result<(), String> {
+async fn write_and_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), String> {
     writer
         .write_all(bytes)
         .await
@@ -2407,6 +2605,508 @@ pub(crate) fn build_agent_command(
         .stderr(std::process::Stdio::piped())
         .current_dir(worktree_path);
     cmd
+}
+
+struct SpawnedAgentPipes {
+    child: ManagedChild,
+    stdin: Option<AgentStdin>,
+    stdout: AgentStdout,
+    #[cfg(unix)]
+    shim_context: Option<ShimSessionContext>,
+}
+
+/// Spawn an agent CLI process via the detached `verun-shim` sidecar on Unix
+/// (falling back to a direct `tokio::process::Child` if the sidecar binary is
+/// unavailable, e.g. in unit tests or on Windows).
+#[allow(clippy::too_many_arguments)]
+async fn spawn_agent_pipes(
+    app: &AppHandle,
+    session_id: &str,
+    project_id: &str,
+    agent_type: &str,
+    agent_name: &str,
+    binary: &str,
+    args: &[String],
+    worktree_path: &str,
+    verun_vars: Vec<(String, String)>,
+    account_id: Option<&str>,
+    account_env: &EnvPatch,
+    claude_home_path: Option<String>,
+    keep_stdin: bool,
+) -> Result<SpawnedAgentPipes, String> {
+    #[cfg(unix)]
+    if let (Some(shim_bin), Some(app_data)) = (
+        crate::shim::shim_binary_path(),
+        app.try_state::<crate::blob::AppDataDir>(),
+    ) {
+        let sdir = crate::shim::shim_dir(&app_data.0);
+        let sock = crate::shim::socket_path_for(&sdir, session_id);
+        let mut spec_env = verun_vars.clone();
+        spec_env.extend(account_env.set.clone());
+        spec_env.push(("CLAUDE_CODE_ENTRYPOINT".to_string(), "verun".to_string()));
+        let mut env_remove = account_env.remove.clone();
+        if !env_remove.iter().any(|k| k == "CLAUDECODE") {
+            env_remove.push("CLAUDECODE".to_string());
+        }
+        let spec = crate::shim::ShimSpec {
+            socket_path: sock.clone(),
+            program: binary.to_string(),
+            args: args.to_vec(),
+            cwd: worktree_path.to_string(),
+            env: spec_env,
+            env_remove,
+            kind: crate::shim::ShimSpawnKind::Pipe {
+                close_stdin: !keep_stdin,
+            },
+        };
+        match crate::shim::spawn_pipe_shim(&shim_bin, &sdir, session_id, &spec, keep_stdin).await {
+            Ok(bundle) => {
+                let mut stderr_rx = bundle.stderr;
+                let name_owned = agent_name.to_string();
+                let sid_owned = session_id.to_string();
+                tokio::spawn(async move {
+                    let mut buf = String::new();
+                    while let Some(chunk) = stderr_rx.recv().await {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(pos) = buf.find('\n') {
+                            let line = buf[..pos].trim_end();
+                            if !line.is_empty() {
+                                eprintln!("[verun][{name_owned}][stderr][{sid_owned}] {line}");
+                            }
+                            buf.drain(..=pos);
+                        }
+                    }
+                    let tail = buf.trim_end();
+                    if !tail.is_empty() {
+                        eprintln!("[verun][{name_owned}][stderr][{sid_owned}] {tail}");
+                    }
+                });
+
+                return Ok(SpawnedAgentPipes {
+                    child: ManagedChild::Shim {
+                        process: bundle.process,
+                        shim_dir: sdir.clone(),
+                        session_id: session_id.to_string(),
+                    },
+                    stdin: bundle.stdin.map(AgentStdin::Shim),
+                    stdout: AgentStdout::Shim(bundle.stdout),
+                    shim_context: Some(ShimSessionContext {
+                        shim_dir: sdir,
+                        socket_path: sock,
+                        project_id: project_id.to_string(),
+                        worktree_path: worktree_path.to_string(),
+                        agent_type: agent_type.to_string(),
+                        account_id: account_id.map(|s| s.to_string()),
+                        claude_home_path,
+                    }),
+                });
+            }
+            Err(e) => {
+                eprintln!("[verun][{agent_name}] shim spawn failed, falling back to direct: {e}");
+            }
+        }
+    }
+
+    let mut cmd = build_agent_command(binary, args, worktree_path, verun_vars, account_env);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {agent_name}: {e}"))?;
+
+    let stdin = if keep_stdin {
+        Some(AgentStdin::Direct(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| "Failed to capture stdin".to_string())?,
+        ))
+    } else {
+        drop(child.stdin.take());
+        None
+    };
+    let stdout = AgentStdout::Direct(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to capture stdout".to_string())?,
+    );
+    if let Some(stderr) = child.stderr.take() {
+        let name_owned = agent_name.to_string();
+        let sid_owned = session_id.to_string();
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    eprintln!("[verun][{name_owned}][stderr][{sid_owned}] {trimmed}");
+                }
+                line.clear();
+            }
+        });
+    }
+
+    Ok(SpawnedAgentPipes {
+        child: ManagedChild::Direct(child),
+        stdin,
+        stdout,
+        #[cfg(unix)]
+        shim_context: None,
+    })
+}
+
+#[cfg(unix)]
+async fn write_agent_shim_meta(session_id: &str, proc: &ActiveProcess) {
+    let Some(ctx) = &proc.shim_context else {
+        return;
+    };
+    let rpc_current_turn_id = match &proc.rpc_current_turn_id {
+        Some(slot) => slot.lock().await.clone(),
+        None => None,
+    };
+    let rpc_session_meta = match &proc.rpc_session_meta {
+        Some(slot) => Some(slot.lock().await.clone()),
+        None => None,
+    };
+    let meta = crate::shim::ShimMeta::Agent(crate::shim::AgentMeta {
+        session_id: session_id.to_string(),
+        task_id: proc.task_id.clone(),
+        project_id: ctx.project_id.clone(),
+        worktree_path: ctx.worktree_path.clone(),
+        agent_type: ctx.agent_type.clone(),
+        account_id: ctx.account_id.clone(),
+        claude_home_path: ctx.claude_home_path.clone(),
+        trust_level: TrustLevel::from_atomic(&proc.trust_level)
+            .as_str()
+            .to_string(),
+        current_permission_mode: proc.current_permission_mode.clone(),
+        current_model: proc.current_model.clone(),
+        current_thinking_mode: proc.current_thinking_mode,
+        current_fast_mode: proc.current_fast_mode,
+        busy: proc.busy.load(Ordering::SeqCst),
+        socket_path: ctx.socket_path.clone(),
+        rpc_session_id: proc.rpc_session_id.clone(),
+        rpc_next_id: proc.rpc_next_id.as_ref().map(|a| a.load(Ordering::SeqCst)),
+        rpc_current_turn_id,
+        rpc_session_meta,
+    });
+    let _ = crate::shim::write_meta(&ctx.shim_dir, &meta);
+}
+
+/// Whether any live chat session process is un-shimmed (so restarting would stop it).
+pub fn has_unshimmed_running(active: &ActiveMap) -> bool {
+    active
+        .iter()
+        .any(|e| e.value().busy.load(Ordering::SeqCst) && !e.value().child.is_shimmed())
+}
+
+/// Detach every shimmed agent session cleanly before a live-update restart so
+/// mid-turn Claude/Codex/Antigravity processes continue uninterrupted.
+/// Non-shimmed fallback processes are shut down gracefully as before.
+pub async fn detach_all_sessions(active: &ActiveMap) {
+    let session_ids: Vec<String> = active.iter().map(|e| e.key().clone()).collect();
+    let mut direct_shutdowns = tokio::task::JoinSet::new();
+    for sid in session_ids {
+        let Some((_, mut proc)) = active.remove(&sid) else {
+            continue;
+        };
+        #[cfg(unix)]
+        if proc.child.is_shimmed() {
+            write_agent_shim_meta(&sid, &proc).await;
+            proc.detached.store(true, Ordering::SeqCst);
+            if let Some(stdin) = proc.stdin.lock().await.as_ref() {
+                stdin.mark_detached();
+            }
+            let ack = proc.ack_offset.load(Ordering::SeqCst);
+            proc.child.detach(Some(ack)).await;
+            continue;
+        }
+        direct_shutdowns.spawn(async move {
+            graceful_shutdown(&mut proc.child, &proc.stdin).await;
+        });
+    }
+    direct_shutdowns.join_all().await;
+}
+
+/// Reattach a surviving shimmed chat session discovered on startup after a
+/// live update restart. Returns `Ok(true)` if reattached (still alive or had
+/// buffered output to replay), or `Ok(false)` if the session was stale/gone.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn reattach_agent_session(
+    app: AppHandle,
+    pool: &SqlitePool,
+    db_tx: DbWriteTx,
+    active: ActiveMap,
+    pending_approvals: PendingApprovals,
+    pending_approval_meta: PendingApprovalMeta,
+    pending_control_responses: PendingControlResponses,
+    shim_dir: std::path::PathBuf,
+    meta: crate::shim::AgentMeta,
+) -> Result<bool, String> {
+    // Verify the session still exists in SQLite (skip if task/session was deleted).
+    let Some(session) = db::get_session(pool, &meta.session_id).await? else {
+        if let Ok(bundle) = crate::shim::attach_pipe_shim(&meta.socket_path, Some(0), false).await {
+            bundle.process.start_kill();
+        }
+        crate::shim::remove_meta_files(&shim_dir, &meta.session_id);
+        return Ok(false);
+    };
+    if session.closed_at.is_some() {
+        if let Ok(bundle) = crate::shim::attach_pipe_shim(&meta.socket_path, Some(0), false).await {
+            bundle.process.start_kill();
+        }
+        crate::shim::remove_meta_files(&shim_dir, &meta.session_id);
+        return Ok(false);
+    }
+
+    let agent = AgentKind::parse(&meta.agent_type).implementation();
+    let keep_stdin = !matches!(agent.input_mode(), crate::agent::InputMode::PositionalOrStdin);
+    let bundle = crate::shim::attach_pipe_shim(&meta.socket_path, None, keep_stdin).await?;
+
+    // If the child already exited AND there are zero unread bytes buffered,
+    // nothing remains to replay.
+    if bundle.hello.exited && bundle.hello.ack_offset >= bundle.hello.current_offset {
+        crate::shim::remove_meta_files(&shim_dir, &meta.session_id);
+        return Ok(false);
+    }
+
+    // Forward stderr from the reattached shim to logs.
+    let mut stderr_rx = bundle.stderr;
+    let err_agent = agent.display_name().to_string();
+    let err_sid = meta.session_id.clone();
+    tokio::spawn(async move {
+        while let Some(chunk) = stderr_rx.recv().await {
+            let text = String::from_utf8_lossy(&chunk);
+            for line in text.lines() {
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    eprintln!("[verun][{err_agent}][stderr][{err_sid}] {trimmed}");
+                }
+            }
+        }
+    });
+
+    let child = ManagedChild::Shim {
+        process: bundle.process,
+        shim_dir: shim_dir.clone(),
+        session_id: meta.session_id.clone(),
+    };
+    let stdin = Arc::new(TokioMutex::new(bundle.stdin.map(AgentStdin::Shim)));
+    let stdout = AgentStdout::Shim(bundle.stdout);
+    let busy = Arc::new(AtomicBool::new(meta.busy));
+    let trust_level_enum = TrustLevel::from_str(&meta.trust_level);
+    let trust_level_atom = Arc::new(AtomicU8::new(trust_level_enum.to_u8()));
+    let ack_offset = Arc::new(AtomicU64::new(bundle.hello.ack_offset));
+    let detached = Arc::new(AtomicBool::new(false));
+    let kind = AgentKind::parse(&meta.agent_type);
+    let shim_context = Some(ShimSessionContext {
+        shim_dir: shim_dir.clone(),
+        socket_path: meta.socket_path.clone(),
+        project_id: meta.project_id.clone(),
+        worktree_path: meta.worktree_path.clone(),
+        agent_type: meta.agent_type.clone(),
+        account_id: meta.account_id.clone(),
+        claude_home_path: meta.claude_home_path.clone(),
+    });
+
+    if agent.uses_rpc() {
+        use crate::agent::rpc;
+        let pending = rpc::new_pending_rpc_responses();
+        let next_id = Arc::new(AtomicI64::new(meta.rpc_next_id.unwrap_or(100)));
+        let current_turn_id = Arc::new(TokioMutex::new(meta.rpc_current_turn_id.clone()));
+        let session_meta = Arc::new(TokioMutex::new(
+            meta.rpc_session_meta.clone().unwrap_or(serde_json::Value::Null),
+        ));
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<rpc::RpcEvent>();
+        let ack_handle = stdout.ack_handle();
+        rpc::spawn_reader_tracked(
+            stdout,
+            pending.clone(),
+            events_tx.clone(),
+            Some(ack_offset.clone()),
+            ack_handle,
+        );
+
+        active.insert(
+            meta.session_id.clone(),
+            ActiveProcess {
+                child,
+                task_id: meta.task_id.clone(),
+                stdin: stdin.clone(),
+                busy: busy.clone(),
+                trust_level: trust_level_atom.clone(),
+                kind,
+                current_permission_mode: meta.current_permission_mode.clone(),
+                current_model: meta.current_model.clone(),
+                current_thinking_mode: meta.current_thinking_mode,
+                current_fast_mode: meta.current_fast_mode,
+                ack_offset,
+                detached: detached.clone(),
+                shim_context,
+                rpc_session_id: meta.rpc_session_id.clone(),
+                rpc_pending: Some(pending),
+                rpc_next_id: Some(next_id),
+                rpc_current_turn_id: Some(current_turn_id.clone()),
+                rpc_events_tx: Some(events_tx),
+                rpc_session_meta: Some(session_meta),
+            },
+        );
+
+        let monitor_app = app.clone();
+        let monitor_db_tx = db_tx.clone();
+        let monitor_sid = meta.session_id.clone();
+        let monitor_tid = meta.task_id.clone();
+        let monitor_active = active.clone();
+        let monitor_wt = meta.worktree_path.clone();
+        let monitor_agent = AgentKind::parse(&meta.agent_type).implementation();
+        let monitor_detached = detached;
+        tokio::spawn(async move {
+            let guarded = stream::run_stream_guarded(async move {
+                stream::stream_and_capture_rpc(
+                    monitor_app.clone(),
+                    monitor_sid.clone(),
+                    monitor_tid,
+                    events_rx,
+                    stdin,
+                    busy,
+                    pending_approvals,
+                    pending_approval_meta,
+                    monitor_db_tx.clone(),
+                    &*monitor_agent,
+                    current_turn_id,
+                    trust_level_atom,
+                    monitor_wt.into(),
+                )
+                .await
+            })
+            .await;
+            if monitor_detached.load(Ordering::SeqCst) {
+                return;
+            }
+            let stream_result = guarded.result;
+            let status = if let Some((_, mut proc)) = monitor_active.remove(&meta.session_id) {
+                if guarded.panicked {
+                    proc.child.start_kill();
+                }
+                let exit_code = proc.child.wait_exit_code().await;
+                proc.child.remove_meta();
+                stream::map_exit_status(exit_code)
+            } else {
+                return;
+            };
+            let final_status = if status == "error" { "error" } else { "idle" };
+            let _ = db_tx
+                .send(db::DbWrite::UpdateSessionStatus {
+                    id: meta.session_id.clone(),
+                    status: final_status.to_string(),
+                })
+                .await;
+            let _ = app.emit(
+                "session-status",
+                stream::SessionStatusEvent {
+                    session_id: meta.session_id,
+                    status: final_status.to_string(),
+                    error: stream_result.error,
+                },
+            );
+        });
+        return Ok(true);
+    }
+
+    let claude_home = session_claude_home(
+        pool,
+        kind,
+        meta.account_id.as_deref(),
+        claude_home::process_default(),
+    )
+    .await?;
+
+    active.insert(
+        meta.session_id.clone(),
+        ActiveProcess {
+            child,
+            task_id: meta.task_id.clone(),
+            stdin: stdin.clone(),
+            busy: busy.clone(),
+            trust_level: trust_level_atom.clone(),
+            kind,
+            current_permission_mode: meta.current_permission_mode.clone(),
+            current_model: meta.current_model.clone(),
+            current_thinking_mode: meta.current_thinking_mode,
+            current_fast_mode: meta.current_fast_mode,
+            ack_offset: ack_offset.clone(),
+            detached: detached.clone(),
+            shim_context,
+            rpc_session_id: None,
+            rpc_pending: None,
+            rpc_next_id: None,
+            rpc_current_turn_id: None,
+            rpc_events_tx: None,
+            rpc_session_meta: None,
+        },
+    );
+
+    let monitor_app = app.clone();
+    let monitor_db_tx = db_tx.clone();
+    let monitor_sid = meta.session_id.clone();
+    let monitor_tid = meta.task_id.clone();
+    let monitor_active = active.clone();
+    let monitor_wt = meta.worktree_path.clone();
+    let monitor_agent = AgentKind::parse(&meta.agent_type).implementation();
+    let monitor_account_key = accounts::account_key(&meta.agent_type, meta.account_id.as_deref());
+    let monitor_detached = detached;
+    tokio::spawn(async move {
+        let guarded = stream::run_stream_guarded(stream::stream_and_capture(
+            monitor_app.clone(),
+            monitor_sid.clone(),
+            monitor_tid,
+            stdout,
+            stdin,
+            busy,
+            pending_approvals,
+            pending_approval_meta,
+            pending_control_responses,
+            monitor_db_tx.clone(),
+            monitor_wt,
+            trust_level_atom,
+            monitor_agent,
+            claude_home,
+            monitor_account_key,
+            ack_offset,
+        ))
+        .await;
+        if monitor_detached.load(Ordering::SeqCst) {
+            return;
+        }
+        let stream_result = guarded.result;
+        let status = if let Some((_, mut proc)) = monitor_active.remove(&monitor_sid) {
+            if guarded.panicked {
+                proc.child.start_kill();
+            }
+            let exit_code = proc.child.wait_exit_code().await;
+            proc.child.remove_meta();
+            stream::map_exit_status(exit_code)
+        } else {
+            return;
+        };
+        let final_status = if status == "error" { "error" } else { "idle" };
+        let _ = monitor_db_tx
+            .send(db::DbWrite::UpdateSessionStatus {
+                id: monitor_sid.clone(),
+                status: final_status.to_string(),
+            })
+            .await;
+        let _ = monitor_app.emit(
+            "session-status",
+            stream::SessionStatusEvent {
+                session_id: monitor_sid,
+                status: final_status.to_string(),
+                error: stream_result.error,
+            },
+        );
+    });
+
+    Ok(true)
 }
 
 /// Stops the live process of each session in `session_ids`, gracefully.
@@ -2776,54 +3476,49 @@ async fn spawn_rpc_session(
     );
     eprintln!("[verun][{}] cwd: {}", agent.display_name(), worktree_path);
 
-    let mut cmd = build_agent_command(
+    let spawned = spawn_agent_pipes(
+        &app,
+        &session_id,
+        &project_id,
+        &agent_type,
+        agent.display_name(),
         agent.cli_binary(),
         &args_list,
         &worktree_path,
         worktree::verun_env_vars(port_offset, &repo_path),
+        account_id.as_deref(),
         &account_env,
-    );
+        None,
+        /* keep_stdin = */ true,
+    )
+    .await?;
+    let child = spawned.child;
+    let stdin = Arc::new(TokioMutex::new(spawned.stdin));
+    let stdout = spawned.stdout;
+    #[cfg(unix)]
+    let shim_context = spawned.shim_context;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn {}: {e}", agent.display_name()))?;
     eprintln!(
         "[verun][{}] spawned pid={:?}",
         agent.display_name(),
         child.id()
     );
 
-    let stdin_handle = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to capture stdin".to_string())?;
-    let stdin = Arc::new(TokioMutex::new(Some(stdin_handle)));
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture stdout".to_string())?;
-
-    if let Some(stderr) = child.stderr.take() {
-        let agent_name = agent.display_name().to_string();
-        let sid = session_id.clone();
-        tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            let mut line = String::new();
-            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                let trimmed = line.trim_end();
-                if !trimmed.is_empty() {
-                    eprintln!("[verun][{agent_name}][stderr][{sid}] {trimmed}");
-                }
-                line.clear();
-            }
-        });
-    }
-
     let pending = rpc::new_pending_rpc_responses();
     let next_id = Arc::new(AtomicI64::new(1));
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<rpc::RpcEvent>();
-    rpc::spawn_reader(stdout, pending.clone(), events_tx.clone());
+    let ack_offset = Arc::new(AtomicU64::new(0));
+    #[cfg(unix)]
+    let ack_handle = stdout.ack_handle();
+    #[cfg(not(unix))]
+    let ack_handle = None;
+    rpc::spawn_reader_tracked(
+        stdout,
+        pending.clone(),
+        events_tx.clone(),
+        Some(ack_offset.clone()),
+        ack_handle,
+    );
 
     // -- 1. initialize + optional initialized + optional authenticate --
     let init_id = rpc::next_request_id(&next_id);
@@ -3005,28 +3700,32 @@ async fn spawn_rpc_session(
 
     let kind = AgentKind::parse(&agent_type);
     let trust_level_atom = Arc::new(AtomicU8::new(trust_level.to_u8()));
-    active.insert(
-        session_id.clone(),
-        ActiveProcess {
-            child,
-            task_id: task_id.clone(),
-            stdin: stdin.clone(),
-            busy: busy.clone(),
-            trust_level: trust_level_atom.clone(),
-            kind,
-            current_permission_mode: want_permission_mode(&*agent, trust_level, plan_mode)
-                .to_string(),
-            current_model: model.clone(),
-            current_thinking_mode: thinking_mode,
-            current_fast_mode: fast_mode,
-            rpc_session_id: Some(thread_id),
-            rpc_pending: Some(pending),
-            rpc_next_id: Some(next_id),
-            rpc_current_turn_id: Some(current_turn_id.clone()),
-            rpc_events_tx: Some(events_tx),
-            rpc_session_meta: Some(session_meta),
-        },
-    );
+    let detached = Arc::new(AtomicBool::new(false));
+    let active_proc = ActiveProcess {
+        child,
+        task_id: task_id.clone(),
+        stdin: stdin.clone(),
+        busy: busy.clone(),
+        trust_level: trust_level_atom.clone(),
+        kind,
+        current_permission_mode: want_permission_mode(&*agent, trust_level, plan_mode).to_string(),
+        current_model: model.clone(),
+        current_thinking_mode: thinking_mode,
+        current_fast_mode: fast_mode,
+        ack_offset,
+        detached: detached.clone(),
+        #[cfg(unix)]
+        shim_context,
+        rpc_session_id: Some(thread_id),
+        rpc_pending: Some(pending),
+        rpc_next_id: Some(next_id),
+        rpc_current_turn_id: Some(current_turn_id.clone()),
+        rpc_events_tx: Some(events_tx),
+        rpc_session_meta: Some(session_meta),
+    };
+    #[cfg(unix)]
+    write_agent_shim_meta(&session_id, &active_proc).await;
+    active.insert(session_id.clone(), active_proc);
 
     // -- 4. Monitor: drive the RPC event stream, then clean up on reader close --
     let monitor_app = app.clone();
@@ -3043,6 +3742,7 @@ async fn spawn_rpc_session(
     let monitor_stdin = stdin;
     let monitor_current_turn_id = current_turn_id;
     let monitor_trust = trust_level_atom;
+    let monitor_detached = detached;
     tokio::spawn(async move {
         let wt_for_hooks = monitor_wt.clone();
         let (rpc_app, rpc_sid, rpc_tid, rpc_db_tx, rpc_wt) = (
@@ -3071,14 +3771,17 @@ async fn spawn_rpc_session(
             .await
         })
         .await;
+        if monitor_detached.load(Ordering::SeqCst) {
+            return;
+        }
         let stream_result = guarded.result;
 
         let status = if let Some((_, mut proc)) = monitor_active.remove(&monitor_sid) {
             if guarded.panicked {
-                let _ = proc.child.start_kill();
+                proc.child.start_kill();
             }
-            let exit_status = proc.child.wait().await.ok();
-            let exit_code = exit_status.as_ref().and_then(|s| s.code());
+            let exit_code = proc.child.wait_exit_code().await;
+            proc.child.remove_meta();
             eprintln!("[verun][rpc][{monitor_sid}] exited code={exit_code:?}");
             stream::map_exit_status(exit_code)
         } else {
@@ -3184,9 +3887,9 @@ fn child_env_has_api_key(
     })
 }
 
-async fn start_new_rpc_session(
+async fn start_new_rpc_session<W: AsyncWrite + Unpin>(
     agent: &dyn crate::agent::Agent,
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &crate::agent::rpc::PendingRpcResponses,
     next_id: &AtomicI64,
     worktree_path: &str,
@@ -3213,9 +3916,9 @@ async fn start_new_rpc_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn apply_rpc_session_config(
+async fn apply_rpc_session_config<W: AsyncWrite + Unpin>(
     agent: &dyn crate::agent::Agent,
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &crate::agent::rpc::PendingRpcResponses,
     next_id: &AtomicI64,
     rpc_session_id: &str,
@@ -3495,17 +4198,27 @@ pub async fn spawn_session_process(
         agent.input_mode()
     );
 
-    let mut cmd = build_agent_command(
+    let keep_stdin = !matches!(agent.input_mode(), crate::agent::InputMode::PositionalOrStdin);
+    let spawned = spawn_agent_pipes(
+        &app,
+        &session_id,
+        &project_id,
+        &agent_type,
+        agent.display_name(),
         agent.cli_binary(),
         &args_list,
         &worktree_path,
         worktree::verun_env_vars(port_offset, &repo_path),
+        account_id.as_deref(),
         &account_env,
-    );
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn {}: {e}", agent.display_name()))?;
+        None,
+        keep_stdin,
+    )
+    .await?;
+    let child = spawned.child;
+    let stdout = spawned.stdout;
+    #[cfg(unix)]
+    let shim_context = spawned.shim_context;
 
     eprintln!(
         "[verun][{}] spawned pid={:?}",
@@ -3515,9 +4228,8 @@ pub async fn spawn_session_process(
 
     let stdin = match agent.input_mode() {
         crate::agent::InputMode::StreamJsonStdin => {
-            let mut stdin_handle = child
+            let mut stdin_handle = spawned
                 .stdin
-                .take()
                 .ok_or_else(|| "Failed to capture stdin".to_string())?;
 
             if !prewarm {
@@ -3542,45 +4254,17 @@ pub async fn spawn_session_process(
         }
         crate::agent::InputMode::PositionalOrStdin => {
             // Non-stream agents take the prompt as a positional arg (already in args_list).
-            // Close stdin so the process doesn't wait for input.
-            let stdin_handle = child.stdin.take();
-            drop(stdin_handle);
-            Arc::new(TokioMutex::new(None::<tokio::process::ChildStdin>))
+            // Stdin was already closed on spawn.
+            drop(spawned.stdin);
+            Arc::new(TokioMutex::new(None::<AgentStdin>))
         }
         crate::agent::InputMode::JsonRpcStdio => {
-            // Codex `app-server`: keep stdin open; the RPC client drives
-            // `initialize` → `thread/start` → `turn/start` itself. The full
-            // branch lives in the Codex-specific spawn path (Phase 4); this
-            // arm is the transitional default so the legacy flow compiles.
-            let stdin_handle = child
+            let stdin_handle = spawned
                 .stdin
-                .take()
                 .ok_or_else(|| "Failed to capture stdin".to_string())?;
             Arc::new(TokioMutex::new(Some(stdin_handle)))
         }
     };
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture stdout".to_string())?;
-
-    // Forward stderr to logs (previously silently discarded — critical for debugging non-Claude agents).
-    if let Some(stderr) = child.stderr.take() {
-        let agent_name = agent.display_name().to_string();
-        let sid = session_id.clone();
-        tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            let mut line = String::new();
-            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                let trimmed = line.trim_end();
-                if !trimmed.is_empty() {
-                    eprintln!("[verun][{agent_name}][stderr][{sid}] {trimmed}");
-                }
-                line.clear();
-            }
-        });
-    }
 
     // Busy flag: prewarm = idle, real send = in-flight. Stream loop will flip
     // it to false on turn_end (only meaningful for persistent agents).
@@ -3608,28 +4292,33 @@ pub async fn spawn_session_process(
     // Track the active process
     let kind = AgentKind::parse(&agent_type);
     let trust_level_atom = Arc::new(AtomicU8::new(trust_level.to_u8()));
-    active.insert(
-        session_id.clone(),
-        ActiveProcess {
-            child,
-            task_id: task_id.clone(),
-            stdin: stdin.clone(),
-            busy: busy.clone(),
-            trust_level: trust_level_atom.clone(),
-            kind,
-            current_permission_mode: want_permission_mode(&*agent, trust_level, plan_mode)
-                .to_string(),
-            current_model: model.clone(),
-            current_thinking_mode: thinking_mode,
-            current_fast_mode: fast_mode,
-            rpc_session_id: None,
-            rpc_pending: None,
-            rpc_next_id: None,
-            rpc_current_turn_id: None,
-            rpc_events_tx: None,
-            rpc_session_meta: None,
-        },
-    );
+    let ack_offset = Arc::new(AtomicU64::new(0));
+    let detached = Arc::new(AtomicBool::new(false));
+    let active_proc = ActiveProcess {
+        child,
+        task_id: task_id.clone(),
+        stdin: stdin.clone(),
+        busy: busy.clone(),
+        trust_level: trust_level_atom.clone(),
+        kind,
+        current_permission_mode: want_permission_mode(&*agent, trust_level, plan_mode).to_string(),
+        current_model: model.clone(),
+        current_thinking_mode: thinking_mode,
+        current_fast_mode: fast_mode,
+        ack_offset: ack_offset.clone(),
+        detached: detached.clone(),
+        #[cfg(unix)]
+        shim_context,
+        rpc_session_id: None,
+        rpc_pending: None,
+        rpc_next_id: None,
+        rpc_current_turn_id: None,
+        rpc_events_tx: None,
+        rpc_session_meta: None,
+    };
+    #[cfg(unix)]
+    write_agent_shim_meta(&session_id, &active_proc).await;
+    active.insert(session_id.clone(), active_proc);
 
     // Spawn monitor: stream output, detect exit, update DB
     let monitor_app = app.clone();
@@ -3646,6 +4335,7 @@ pub async fn spawn_session_process(
     let monitor_agent = AgentKind::parse(&agent_type).implementation();
     let monitor_busy = busy.clone();
     let monitor_account_key = accounts::account_key(&agent_type, account_id.as_deref());
+    let monitor_detached = detached;
     tokio::spawn(async move {
         // Stream stdout lines to frontend + DB
         let wt_for_hooks = monitor_wt.clone();
@@ -3665,18 +4355,22 @@ pub async fn spawn_session_process(
             monitor_agent,
             claude_home,
             monitor_account_key,
+            ack_offset,
         ))
         .await;
+        if monitor_detached.load(Ordering::SeqCst) {
+            return;
+        }
         let stream_result = guarded.result;
 
         // Process exited, or its reader failed and nothing can read it again:
         // stop it rather than wait on a process that never ends.
         let status = if let Some((_, mut proc)) = monitor_active.remove(&monitor_sid) {
             if guarded.panicked {
-                let _ = proc.child.start_kill();
+                proc.child.start_kill();
             }
-            let exit_status = proc.child.wait().await.ok();
-            let exit_code = exit_status.as_ref().and_then(|s| s.code());
+            let exit_code = proc.child.wait_exit_code().await;
+            proc.child.remove_meta();
             eprintln!("[verun][{}] exited code={:?}", monitor_sid, exit_code);
             stream::map_exit_status(exit_code)
         } else {
@@ -3947,8 +4641,8 @@ fn getrandom_bytes(buf: &mut [u8]) {
 
 /// Write a `control_request` JSON line to the given stdin and optionally register
 /// a oneshot to await the matching `control_response`. Returns the request id.
-async fn send_control_request(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+async fn send_control_request<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: Option<&PendingControlResponses>,
     request: serde_json::Value,
 ) -> Result<
@@ -6211,9 +6905,9 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take();
+        let stdin = child.stdin.take().map(AgentStdin::Direct);
         ActiveProcess {
-            child,
+            child: ManagedChild::Direct(child),
             task_id: task_id.to_string(),
             stdin: Arc::new(TokioMutex::new(stdin)),
             busy: Arc::new(AtomicBool::new(false)),
@@ -6223,6 +6917,10 @@ mod tests {
             current_model: None,
             current_thinking_mode: false,
             current_fast_mode: false,
+            ack_offset: Arc::new(AtomicU64::new(0)),
+            detached: Arc::new(AtomicBool::new(false)),
+            #[cfg(unix)]
+            shim_context: None,
             rpc_session_id: None,
             rpc_pending: None,
             rpc_next_id: None,
@@ -6369,7 +7067,7 @@ mod tests {
     /// it is sent, so a test can read each one and answer it as the CLI would.
     fn echo_cli() -> (
         Child,
-        Arc<TokioMutex<Option<ChildStdin>>>,
+        Arc<TokioMutex<Option<AgentStdin>>>,
         tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     ) {
         let mut child = tokio::process::Command::new("cat")
@@ -6378,7 +7076,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take().map(AgentStdin::Direct)));
         let lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         (child, stdin, lines)
     }
@@ -6462,7 +7160,11 @@ mod tests {
     }
 
     /// A live Claude process of `task_id` in `mode`, talking to `stdin`.
-    fn live_claude(task_id: &str, stdin: Arc<TokioMutex<Option<ChildStdin>>>, mode: &str) -> ActiveProcess {
+    fn live_claude(
+        task_id: &str,
+        stdin: Arc<TokioMutex<Option<AgentStdin>>>,
+        mode: &str,
+    ) -> ActiveProcess {
         let mut process = live_process(task_id);
         process.stdin = stdin;
         process.current_permission_mode = mode.to_string();

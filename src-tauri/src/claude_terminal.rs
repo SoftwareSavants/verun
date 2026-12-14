@@ -233,6 +233,31 @@ pub async fn open_claude_terminal(
     if let Some(bridge) = &activity {
         bridge.attach(&spawn.terminal_id);
     }
+    #[cfg(unix)]
+    {
+        let sdir = crate::shim::shim_dir(&app_data_dir);
+        let meta_path = crate::shim::meta_path_for(&sdir, &spawn.terminal_id);
+        if let Ok(raw) = std::fs::read(&meta_path) {
+            if let Ok(crate::shim::ShimMeta::Pty(mut pty_meta)) =
+                serde_json::from_slice::<crate::shim::ShimMeta>(&raw)
+            {
+                let (activity_port, activity_token) = activity
+                    .as_ref()
+                    .and_then(|b| b.rebind_info())
+                    .map(|(p, t)| (Some(p), Some(t)))
+                    .unwrap_or((None, None));
+                pty_meta.claude_terminal = Some(crate::shim::ClaudeTerminalMeta {
+                    session_id: session_id.clone(),
+                    resume_id: resume_id_opt.clone(),
+                    claude_home_path: None,
+                    projects_dir: projects_dir.to_string_lossy().into_owned(),
+                    activity_port,
+                    activity_token,
+                });
+                let _ = crate::shim::write_meta(&sdir, &crate::shim::ShimMeta::Pty(pty_meta));
+            }
+        }
+    }
     if let Some(handle) = pty_map.get(&spawn.terminal_id) {
         // Claude repaints on resize, so output it printed unseen is redrawn,
         // never noted in the middle of its screen.
@@ -300,6 +325,121 @@ pub async fn open_claude_terminal(
         terminal_id: spawn.terminal_id,
         session_id,
     })
+}
+
+/// Reattach a surviving Claude terminal PTY discovered on startup after a
+/// live update restart: rebinds its activity hook listener and resumes
+/// JSONL transcript tailing without restarting Claude.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn reattach_claude_terminal(
+    app: AppHandle,
+    pool: &SqlitePool,
+    app_data_dir: std::path::PathBuf,
+    db_tx: DbWriteTx,
+    pty_map: ActivePtyMap,
+    ct_map: ClaudeTerminalMap,
+    task_id: String,
+    terminal_id: String,
+    meta: crate::shim::ClaudeTerminalMeta,
+) -> Result<(), String> {
+    let session_id = meta.session_id.clone();
+    // Fetch the latest resume_session_id from DB in case a fresh terminal
+    // discovered its UUID after initial spawn.
+    let db_resume_id = db::get_session(pool, &session_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.resume_session_id)
+        .filter(|s| !s.is_empty());
+    let resume_id = db_resume_id.or(meta.resume_id.filter(|s| !s.is_empty()));
+    let projects_dir = PathBuf::from(&meta.projects_dir);
+
+    let activity = match (meta.activity_port, meta.activity_token) {
+        (Some(port), Some(token)) => Some(
+            crate::activity::ActivityBridge::rebind(app.clone(), &session_id, port, token)
+                .await
+                .unwrap_or_else(|_| {
+                    crate::activity::ActivityBridge::unavailable(app.clone(), &session_id)
+                }),
+        ),
+        _ => Some(crate::activity::ActivityBridge::unavailable(
+            app.clone(),
+            &session_id,
+        )),
+    };
+
+    if let Some(bridge) = &activity {
+        bridge.attach(&terminal_id);
+    }
+    if let Some(handle) = pty_map.get(&terminal_id) {
+        handle.output.set_redraws_itself();
+        if let Some(code) = handle.output.exit_status() {
+            crate::activity::terminal_exit(&app, &terminal_id, code);
+        }
+    }
+
+    let (item_tx, item_rx) = mpsc::unbounded_channel::<OutputItem>();
+    let (tail, watcher) = match resume_id {
+        Some(rid) => {
+            let path = claude_home::transcript_in(&projects_dir, &rid);
+            let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            (
+                Some(spawn_transcript_tail_with_claims(
+                    &path,
+                    offset,
+                    item_tx,
+                    crate::transcript_source::for_session(&app, &session_id),
+                )),
+                None,
+            )
+        }
+        None => {
+            let baseline = list_session_ids(&projects_dir).await;
+            let w = spawn_fresh_session_watcher_and_tail(
+                projects_dir,
+                baseline,
+                item_tx,
+                FreshDiscoverySink {
+                    app: app.clone(),
+                    db_tx: db_tx.clone(),
+                    session_id: session_id.clone(),
+                },
+            );
+            (None, Some(w))
+        }
+    };
+
+    let driver_session_id = session_id.clone();
+    let driver_app = app.clone();
+    let driver_db_tx = db_tx.clone();
+    let driver_pool = pool.clone();
+    let driver_data_dir = app_data_dir.clone();
+    let driver = tokio::spawn(async move {
+        run_tail_driver(
+            driver_app,
+            driver_pool,
+            driver_data_dir,
+            driver_db_tx,
+            driver_session_id,
+            item_rx,
+        )
+        .await;
+    });
+
+    ct_map.insert(
+        session_id.clone(),
+        ClaudeTerminalHandle {
+            task_id,
+            session_id,
+            terminal_id,
+            _tail: tail,
+            _watcher: watcher,
+            driver: Some(driver),
+            _activity: activity,
+        },
+    );
+    Ok(())
 }
 
 /// Close the Claude terminal for a session: kill the PTY child and stop the

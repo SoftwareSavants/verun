@@ -439,17 +439,45 @@ pub struct ActivityBridge {
     session: String,
     launch: String,
     listener: Option<tokio::task::JoinHandle<()>>,
+    port: Option<u16>,
+    token: Option<String>,
     pub settings: String,
 }
 impl ActivityBridge {
     pub async fn start(app: tauri::AppHandle, session: &str) -> Result<Self, String> {
+        let token = uuid::Uuid::new_v4().to_string();
+        Self::start_on(app, session, 0, token).await
+    }
+
+    /// Rebind an existing Claude terminal's hook listener after a Verun live
+    /// update restart using the same localhost port and auth token.
+    #[cfg(unix)]
+    pub async fn rebind(
+        app: tauri::AppHandle,
+        session: &str,
+        port: u16,
+        token: String,
+    ) -> Result<Self, String> {
+        Self::start_on(app, session, port, token).await
+    }
+
+    pub fn rebind_info(&self) -> Option<(u16, String)> {
+        Some((self.port?, self.token.clone()?))
+    }
+
+    async fn start_on(
+        app: tauri::AppHandle,
+        session: &str,
+        port: u16,
+        token: String,
+    ) -> Result<Self, String> {
         use tokio::io::AsyncWriteExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .map_err(|e| e.to_string())?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let bound_port = address.port();
         let launch = uuid::Uuid::new_v4().to_string();
-        let token = uuid::Uuid::new_v4().to_string();
         let relay = std::env::current_exe().map_err(|e| e.to_string())?;
         let command = format!(
             "{} --verun-activity {} {}",
@@ -463,12 +491,13 @@ impl ActivityBridge {
         let listener_app = app.clone();
         let listener_session = session.to_owned();
         let listener_launch = launch.clone();
+        let listener_token = token.clone();
         let listener = tokio::spawn(async move {
             // Command hooks wait for an acknowledgement, retaining event order.
             while let Ok((mut socket, _)) = listener.accept().await {
                 let event = tokio::time::timeout(
                     std::time::Duration::from_millis(300),
-                    read_frame(&mut socket, &token),
+                    read_frame(&mut socket, &listener_token),
                 )
                 .await;
                 if let Ok(Some(event)) = event {
@@ -495,6 +524,8 @@ impl ActivityBridge {
             session: session.into(),
             launch,
             listener: Some(listener),
+            port: Some(bound_port),
+            token: Some(token),
             settings,
         })
     }
@@ -511,6 +542,8 @@ impl ActivityBridge {
             session: session.into(),
             launch,
             listener: None,
+            port: None,
+            token: None,
             settings: String::new(),
         }
     }

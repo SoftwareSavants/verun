@@ -2440,42 +2440,164 @@ pub fn relay_binary_path() -> std::io::Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+async fn connect_and_identify(
+    socket_path: &Path,
+    identity_frame: &[u8],
+) -> std::io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(socket_path).await?;
+    stream.write_all(identity_frame).await?;
+    stream.flush().await?;
+    Ok(stream)
+}
+
+async fn reconnect_and_identify(
+    socket_path: &Path,
+    identity_frame: &[u8],
+    max_wait: std::time::Duration,
+) -> std::io::Result<UnixStream> {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        match connect_and_identify(socket_path, identity_frame).await {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            }
+        }
+    }
+}
+
+fn jsonrpc_id(line: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(line.trim())
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .filter(|id| !id.is_null())
+}
+
 /// stdio<->Unix-socket relay launched per Claude Code session.
 /// Connects to `socket_path`, writes the identity frame derived from
 /// `task_id`, then bidirectionally pipes ndjson between the caller's
-/// `stdin`/`stdout` and the host. Returns once either direction closes.
+/// `stdin`/`stdout` and the host.
+///
+/// Resilient across Verun live-update restarts: if the host closes its socket
+/// while the caller's `stdin` is still open, the relay retries connecting to
+/// the same deterministic `socket_path` for up to 15s, re-sends the identity
+/// frame, and replays any unanswered in-flight JSON-RPC requests.
 pub async fn run_relay<R, W>(
     socket_path: PathBuf,
     task_id: Option<String>,
-    mut stdin: R,
+    stdin: R,
     mut stdout: W,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let stream = UnixStream::connect(&socket_path).await?;
-    let (mut sock_rx, mut sock_tx) = stream.into_split();
-
     let identity = json!({ "task_id": task_id });
-    let mut frame = serde_json::to_vec(&identity).map_err(std::io::Error::other)?;
-    frame.push(b'\n');
-    sock_tx.write_all(&frame).await?;
+    let mut identity_frame = serde_json::to_vec(&identity).map_err(std::io::Error::other)?;
+    identity_frame.push(b'\n');
 
-    // When stdin EOFs we half-close the socket's write side; the server then
-    // sees EOF on its read half, finishes any in-flight response, and closes
-    // its side. That closes our `sock_rx` and the reader future returns.
-    // Using `join!` (not `select!`) ensures we drain late responses instead
-    // of cancelling them when stdin happens to EOF first.
-    let writer = async move {
-        let _ = tokio::io::copy(&mut stdin, &mut sock_tx).await;
-        let _ = sock_tx.shutdown().await;
-    };
-    let reader = async move {
-        let _ = tokio::io::copy(&mut sock_rx, &mut stdout).await;
-    };
-    tokio::join!(writer, reader);
-    Ok(())
+    let stream = connect_and_identify(&socket_path, &identity_frame).await?;
+    let (sock_rx, mut sock_tx) = stream.into_split();
+    let mut sock_reader = BufReader::new(sock_rx);
+    let mut stdin_reader = BufReader::new(stdin);
+
+    let mut stdin_eof = false;
+    let mut stdin_line = String::new();
+    let mut sock_line = String::new();
+    // Requests sent to host that have not yet received a matching response id.
+    let mut in_flight: Vec<(Option<serde_json::Value>, String)> = Vec::new();
+
+    loop {
+        if stdin_eof {
+            // Stdin closed: drain any remaining responses from the host.
+            sock_line.clear();
+            match sock_reader.read_line(&mut sock_line).await {
+                Ok(0) | Err(_) => return Ok(()),
+                Ok(_) => {
+                    stdout.write_all(sock_line.as_bytes()).await?;
+                    stdout.flush().await?;
+                }
+            }
+            continue;
+        }
+
+        tokio::select! {
+            res = stdin_reader.read_line(&mut stdin_line) => {
+                match res? {
+                    0 => {
+                        stdin_eof = true;
+                        let _ = sock_tx.shutdown().await;
+                    }
+                    _ => {
+                        let line = std::mem::take(&mut stdin_line);
+                        let id = jsonrpc_id(&line);
+                        if id.is_some() && in_flight.len() < 64 {
+                            in_flight.push((id.clone(), line.clone()));
+                        }
+                        if sock_tx.write_all(line.as_bytes()).await.is_err()
+                            || sock_tx.flush().await.is_err()
+                        {
+                            // Host dropped while writing — reconnect and replay in-flight.
+                            let new_stream = reconnect_and_identify(
+                                &socket_path,
+                                &identity_frame,
+                                std::time::Duration::from_secs(15),
+                            )
+                            .await?;
+                            let (new_rx, new_tx) = new_stream.into_split();
+                            sock_reader = BufReader::new(new_rx);
+                            sock_tx = new_tx;
+                            if id.is_none() {
+                                // Notification/untracked line: write it once on new stream.
+                                sock_tx.write_all(line.as_bytes()).await?;
+                            }
+                            for (_, req_line) in &in_flight {
+                                sock_tx.write_all(req_line.as_bytes()).await?;
+                            }
+                            sock_tx.flush().await?;
+                        }
+                    }
+                }
+            }
+            res = sock_reader.read_line(&mut sock_line) => {
+                match res {
+                    Ok(0) | Err(_) => {
+                        // Host exited (e.g. Verun restarting for an update). Reconnect
+                        // cleanly while keeping Claude's stdio open.
+                        let new_stream = reconnect_and_identify(
+                            &socket_path,
+                            &identity_frame,
+                            std::time::Duration::from_secs(15),
+                        )
+                        .await?;
+                        let (new_rx, new_tx) = new_stream.into_split();
+                        sock_reader = BufReader::new(new_rx);
+                        sock_tx = new_tx;
+                        for (_, req_line) in &in_flight {
+                            sock_tx.write_all(req_line.as_bytes()).await?;
+                        }
+                        sock_tx.flush().await?;
+                    }
+                    Ok(_) => {
+                        let line = std::mem::take(&mut sock_line);
+                        if let Some(resp_id) = jsonrpc_id(&line) {
+                            if let Some(pos) = in_flight
+                                .iter()
+                                .position(|(req_id, _)| req_id.as_ref() == Some(&resp_id))
+                            {
+                                in_flight.remove(pos);
+                            }
+                        }
+                        stdout.write_all(line.as_bytes()).await?;
+                        stdout.flush().await?;
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn handle_connection(
@@ -3811,6 +3933,68 @@ mod tests {
             "unexpected error kind: {:?}",
             err.kind()
         );
+    }
+
+    #[tokio::test]
+    async fn relay_reconnects_transparently_when_host_restarts() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mcp-restart.sock");
+        let pool = pool_with_schema().await;
+
+        // Start host #1 with an explicit connection task so we can drop BOTH
+        // the listener and the live server connection (simulating OS process exit).
+        let listener1 = UnixListener::bind(&sock).unwrap();
+        let pool1 = pool.clone();
+        let host1 = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener1.accept().await {
+                handle_connection(pool1, stream, None).await;
+            }
+        });
+
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(run_relay(sock.clone(), None, stdin_rx, stdout_tx));
+        let mut out_lines = BufReader::new(stdout_rx).lines();
+
+        // 1. Send request #1 to host #1
+        stdin_tx
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let resp1 = tokio::time::timeout(std::time::Duration::from_secs(2), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let v1: Value = serde_json::from_str(&resp1).unwrap();
+        assert_eq!(v1["id"], 1);
+
+        // 2. Simulate Verun OS process exiting: abort host #1 (dropping its live
+        //    UnixStream immediately!), remove socket, wait 150ms, start host #2.
+        host1.abort();
+        let _ = host1.await;
+        let _ = std::fs::remove_file(&sock);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let server2 = tokio::spawn(serve_socket(pool.clone(), sock.clone(), None));
+
+        // 3. Send request #2 while/after host #2 comes back — relay must reconnect seamlessly!
+        stdin_tx
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let resp2 = tokio::time::timeout(std::time::Duration::from_secs(5), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("relay should stay alive across host restart and return response #2");
+        let v2: Value = serde_json::from_str(&resp2).unwrap();
+        assert_eq!(v2["id"], 2);
+
+        drop(stdin_tx);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), relay).await;
+        server2.abort();
     }
 
     fn call_read_task_output(args: Value) -> JsonRpcRequest {

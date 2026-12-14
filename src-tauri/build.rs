@@ -45,9 +45,11 @@ fn ensure_relay_sidecar_placeholder() {
         return;
     };
     let dir = std::path::Path::new(&manifest).join("binaries");
-    let dest = dir.join(format!("verun-mcp-relay-{triple}{exe}"));
-    if !dest.exists() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&dest, b"");
+    for bin in ["verun-mcp-relay", "verun-shim"] {
+        let dest = dir.join(format!("{bin}-{triple}{exe}"));
+        if !dest.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(&dest, b"");
+        }
     }
 }
