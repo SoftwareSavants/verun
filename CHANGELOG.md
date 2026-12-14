@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.0 - 2026-12-14
+
+- Zero-interruption updates via detached `verun-shim` sidecar: chat agent CLI sessions (Claude, Codex, Antigravity), Claude terminal TUIs, shells, and dev servers now run under detached per-process shims with monotonic-offset output ring buffers, exact-once `ack_offset` replay (preserving pending tool approvals), `ActivityBridge` port rebinding, and auto-reconnecting `verun-mcp-relay` so updating Verun leaves ongoing sessions running uninterrupted
+
 ## 0.21.0 - 2026-12-13
 
 - Composer placeholder, inline `@file` badges, and positional `[Image #N]` badges: fixed composer placeholder overlapping typed text after view/session switches (serialized CodeMirror history instead of caching stale `EditorState` listeners), redesigned inline `@file` chips with file icon, muted directory hint, and hover remove button, added inline `[Image #N]` badges with live thumbnails, hover preview popover, and click-to-inspect in both composer and sent chat bubbles, and interleaved Claude user content blocks so Claude receives each image at the exact position referenced in the message

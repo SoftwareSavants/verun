@@ -839,6 +839,10 @@ pub enum DbWrite {
 
     // Startup recovery
     ResetRunningSessions,
+    ResetRunningSessionsExcept(Vec<String>),
+    /// Barrier that resolves once all previously enqueued writes have been
+    /// committed to SQLite (used before live-update restart).
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 pub type DbWriteTx = mpsc::Sender<DbWrite>;
@@ -1689,6 +1693,28 @@ pub(crate) async fn process_write(pool: &SqlitePool, write: DbWrite) -> Result<(
             sqlx::query("UPDATE sessions SET status = 'idle' WHERE status IN ('running', 'background')")
                 .execute(pool)
                 .await?;
+        }
+        DbWrite::ResetRunningSessionsExcept(keep_ids) => {
+            if keep_ids.is_empty() {
+                sqlx::query(
+                    "UPDATE sessions SET status = 'idle' WHERE status IN ('running', 'background')",
+                )
+                .execute(pool)
+                .await?;
+            } else {
+                let placeholders = vec!["?"; keep_ids.len()].join(", ");
+                let sql = format!(
+                    "UPDATE sessions SET status = 'idle' WHERE status IN ('running', 'background') AND id NOT IN ({placeholders})"
+                );
+                let mut q = sqlx::query(&sql);
+                for id in &keep_ids {
+                    q = q.bind(id);
+                }
+                q.execute(pool).await?;
+            }
+        }
+        DbWrite::Flush(done) => {
+            let _ = done.send(());
         }
     }
     Ok(())
@@ -3765,6 +3791,49 @@ pub(crate) mod tests {
         assert_eq!(s.status, "idle");
         let s = get_session(&pool, "s-done").await.unwrap().unwrap();
         assert_eq!(s.status, "done"); // untouched
+    }
+
+    #[tokio::test]
+    async fn reset_running_sessions_except_preserves_reattached_live_sessions() {
+        let pool = test_pool().await;
+        let project = make_project();
+        process_write(&pool, DbWrite::InsertProject(project.clone()))
+            .await
+            .unwrap();
+        let task = make_task(&project.id);
+        process_write(&pool, DbWrite::InsertTask(task.clone()))
+            .await
+            .unwrap();
+
+        let mut s_live = make_session(&task.id);
+        s_live.id = "s-live".into();
+        s_live.status = "running".into();
+        process_write(&pool, DbWrite::CreateSession(s_live))
+            .await
+            .unwrap();
+
+        let mut s_dead = make_session(&task.id);
+        s_dead.id = "s-dead".into();
+        s_dead.status = "running".into();
+        process_write(&pool, DbWrite::CreateSession(s_dead))
+            .await
+            .unwrap();
+
+        process_write(
+            &pool,
+            DbWrite::ResetRunningSessionsExcept(vec!["s-live".into()]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            get_session(&pool, "s-live").await.unwrap().unwrap().status,
+            "running"
+        );
+        assert_eq!(
+            get_session(&pool, "s-dead").await.unwrap().unwrap().status,
+            "idle"
+        );
     }
 
     // -- Serialization --

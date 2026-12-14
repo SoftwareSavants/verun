@@ -17,6 +17,8 @@
 //! it carries `#[allow(dead_code)]` attributes on the public surface.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
@@ -143,7 +145,27 @@ pub fn spawn_transcript_tail_with_claims(
     sender: mpsc::UnboundedSender<OutputItem>,
     claims: Option<crate::transcript_source::SharedClaims>,
 ) -> TranscriptTail {
+    spawn_transcript_tail_tracked(
+        path,
+        start_offset,
+        sender,
+        claims,
+        Arc::new(AtomicU64::new(start_offset)),
+    )
+}
+
+/// Spawn a transcript tail that publishes its current byte offset into
+/// `shared_offset` after every poll so live-update restarts can resume from the
+/// exact offset without skipping lines written during the restart.
+pub fn spawn_transcript_tail_tracked(
+    path: impl AsRef<Path>,
+    start_offset: u64,
+    sender: mpsc::UnboundedSender<OutputItem>,
+    claims: Option<crate::transcript_source::SharedClaims>,
+    shared_offset: Arc<AtomicU64>,
+) -> TranscriptTail {
     let path = path.as_ref().to_path_buf();
+    shared_offset.store(start_offset, Ordering::SeqCst);
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let mut state = TailState::new(start_offset);
@@ -159,6 +181,7 @@ pub fn spawn_transcript_tail_with_claims(
                         // Channel closed - no one is listening. Stop.
                         return;
                     }
+                    shared_offset.store(state.offset, Ordering::SeqCst);
                 }
             }
         }
@@ -640,5 +663,49 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), tail.stop())
             .await
             .expect("tail did not exit after receiver was dropped");
+    }
+
+    #[tokio::test]
+    async fn tracked_offset_resumes_without_losing_lines_written_while_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, b"").unwrap();
+
+        let shared_offset = Arc::new(AtomicU64::new(0));
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let tail1 = spawn_transcript_tail_tracked(&path, 0, tx1, None, Arc::clone(&shared_offset));
+
+        append(&path, &user_line("before-restart"));
+        let item1 = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_user_text(&item1, "before-restart");
+
+        // Wait briefly for shared_offset to reflect the consumed line, then stop tail1 (detach).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let saved_offset = shared_offset.load(Ordering::SeqCst);
+        assert!(saved_offset > 0);
+        tail1.stop().await;
+
+        // Claude appends while Verun is restarting
+        append(&path, &user_line("during-restart"));
+
+        // New Verun resumes tailing from saved_offset
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let tail2 = spawn_transcript_tail_tracked(
+            &path,
+            saved_offset,
+            tx2,
+            None,
+            Arc::new(AtomicU64::new(saved_offset)),
+        );
+        let item2 = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_user_text(&item2, "during-restart");
+        assert!(rx2.try_recv().is_err(), "must not duplicate before-restart");
+        tail2.stop().await;
     }
 }

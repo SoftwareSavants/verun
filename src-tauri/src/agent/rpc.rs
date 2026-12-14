@@ -23,10 +23,9 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::ChildStdin;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
 
 /// JSON-RPC error payload (`{code, message, data?}`).
@@ -242,24 +241,70 @@ pub fn spawn_reader<R>(
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
+    spawn_reader_tracked(stdout, pending, events, None, None, None)
+}
+
+/// Variant of [`spawn_reader`] that tracks exact stdout byte offsets and
+/// acknowledges them to a detached shim so updates replay without duplication.
+pub fn spawn_reader_tracked<R>(
+    stdout: R,
+    pending: PendingRpcResponses,
+    events: mpsc::UnboundedSender<RpcEvent>,
+    bytes_read: Option<Arc<AtomicU64>>,
+    #[cfg(unix)] ack: Option<crate::shim::ShimAckHandle>,
+    #[cfg(not(unix))] _ack: Option<()>,
+    detached: Option<Arc<AtomicBool>>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+{
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
+        let mut raw = Vec::new();
+        let mut consumed: u64 = 0;
         loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => match classify_line(&line) {
-                    Some(Ok(msg)) => route_message(msg, &pending, &events),
-                    Some(Err(err)) => {
-                        let _ = events.send(RpcEvent::ParseError {
-                            line: line.clone(),
-                            detail: format!("{err:?}"),
-                        });
-                    }
-                    None => {}
-                },
-                Ok(None) => {
+            if detached.as_ref().is_some_and(|d| d.load(Ordering::SeqCst)) {
+                break;
+            }
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw).await {
+                Ok(0) => {
                     fail_all_pending(&pending, "rpc transport stdout closed");
                     let _ = events.send(RpcEvent::ReaderClosed { reason: None });
                     break;
+                }
+                Ok(n) => {
+                    if detached.as_ref().is_some_and(|d| d.load(Ordering::SeqCst)) {
+                        break;
+                    }
+                    consumed += n as u64;
+                    #[cfg(unix)]
+                    let abs_offset = ack
+                        .as_ref()
+                        .map(|a| a.start_offset().saturating_add(consumed))
+                        .unwrap_or(consumed);
+                    #[cfg(not(unix))]
+                    let abs_offset = consumed;
+                    if let Some(counter) = &bytes_read {
+                        counter.store(abs_offset, Ordering::SeqCst);
+                    }
+                    let line = String::from_utf8_lossy(&raw)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
+                    match classify_line(&line) {
+                        Some(Ok(msg)) => route_message(msg, &pending, &events),
+                        Some(Err(err)) => {
+                            let _ = events.send(RpcEvent::ParseError {
+                                line,
+                                detail: format!("{err:?}"),
+                            });
+                        }
+                        None => {}
+                    }
+                    #[cfg(unix)]
+                    if let Some(a) = &ack {
+                        a.ack(abs_offset);
+                    }
                 }
                 Err(e) => {
                     let reason = format!("rpc transport stdout error: {e}");
@@ -285,8 +330,8 @@ fn fail_all_pending(pending: &PendingRpcResponses, reason: &str) {
 
 /// Write raw bytes to stdin, best-effort. Returns an error if stdin has
 /// already been closed (e.g. after a graceful shutdown).
-pub async fn write_frame(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     bytes: &[u8],
 ) -> Result<(), String> {
     let mut guard = stdin.lock().await;
@@ -313,8 +358,8 @@ pub fn next_request_id(counter: &AtomicI64) -> i64 {
 /// Register a pending slot for `request_id`, write `bytes` to `stdin`, then
 /// await the matching response. Returns the response payload or the
 /// server's JSON-RPC error.
-pub async fn call(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+pub async fn call<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &PendingRpcResponses,
     request_id: i64,
     bytes: &[u8],

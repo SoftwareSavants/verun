@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 /// Maximum bytes of raw PTY output retained per terminal for scrollback replay
@@ -108,6 +108,70 @@ impl PtyBuffer {
     }
 }
 
+pub enum PtyBackend {
+    Direct {
+        master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
+        child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    },
+    #[cfg(unix)]
+    Shim {
+        control: crate::shim::ShimPtyControl,
+        shim_dir: std::path::PathBuf,
+        terminal_id: String,
+    },
+}
+
+impl PtyBackend {
+    pub fn resize(&self, size: PtySize) -> Result<(), String> {
+        match self {
+            PtyBackend::Direct { master, .. } => {
+                let m = master
+                    .lock()
+                    .map_err(|e| format!("Master lock failed: {e}"))?;
+                m.resize(size)
+                    .map_err(|e| format!("PTY resize failed: {e}"))
+            }
+            #[cfg(unix)]
+            PtyBackend::Shim { control, .. } => control.resize(size.rows, size.cols),
+        }
+    }
+
+    pub fn get_size(&self) -> Option<PtySize> {
+        match self {
+            PtyBackend::Direct { master, .. } => master.lock().ok()?.get_size().ok(),
+            #[cfg(unix)]
+            PtyBackend::Shim { control, .. } => {
+                let (rows, cols) = control.get_size();
+                Some(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+            }
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            PtyBackend::Direct { child, .. } => child.try_lock().ok()?.process_id(),
+            #[cfg(unix)]
+            PtyBackend::Shim { control, .. } => control.pid(),
+        }
+    }
+
+    pub fn is_shimmed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(self, PtyBackend::Shim { .. })
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 pub struct PtyHandle {
     pub cwd: String,
     pub pid: Option<u32>,
@@ -118,11 +182,10 @@ pub struct PtyHandle {
     pub is_start_command: bool,
     /// "setup" or "destroy" when spawned as a lifecycle hook, else None.
     pub hook_type: Option<String>,
-    pub master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
+    pub backend: PtyBackend,
     /// Dedicated FIFO writer queue so large pastes never hold the DashMap shard
     /// lock or reorder concurrent `pty_write` calls.
     pub writer_tx: std::sync::mpsc::Sender<Vec<u8>>,
-    pub child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     pub output: Arc<OutputBuffer>,
 }
 
@@ -237,6 +300,151 @@ fn pty_command(
 /// the shell's basename is used (e.g. "zsh"). `is_start_command` and `hook_type`
 /// are persisted on the handle so `pty_list_for_task` can surface them when a
 /// new window attaches.
+fn start_pty_pump(app: AppHandle, output: Arc<OutputBuffer>, terminal_id: String) {
+    // Coalesce bursts before IPC, and allow only one batch in xterm's parser
+    // queue. No timer runs while the terminal is idle. Output is routed only
+    // to the window that registered the xterm instance.
+    tauri::async_runtime::spawn(async move {
+        loop {
+            output.changed.notified().await;
+            if let Some(pause) = output.coalesce_pause() {
+                tokio::time::sleep(pause).await;
+            }
+            if let Some(batch) = output.next_batch() {
+                let window = batch.window;
+                if app
+                    .emit_to(
+                        window.as_str(),
+                        "pty-output",
+                        PtyOutputEvent {
+                            terminal_id: terminal_id.clone(),
+                            sequence: batch.sequence,
+                            seq: batch.seq,
+                            data: batch.data,
+                        },
+                    )
+                    .is_err()
+                {
+                    output.detach(&window);
+                }
+            }
+            if let Some(exit_code) = output.take_exit() {
+                let _ = app.emit(
+                    "pty-exited",
+                    PtyExitedEvent {
+                        terminal_id: terminal_id.clone(),
+                        exit_code,
+                    },
+                );
+            }
+            if output.is_closed() {
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn start_shimmed_pty_tasks(
+    app: AppHandle,
+    terminal_id: String,
+    shim_dir: std::path::PathBuf,
+    output: Arc<OutputBuffer>,
+    control: crate::shim::ShimPtyControl,
+    mut stdout_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
+) {
+    start_pty_pump(app.clone(), Arc::clone(&output), terminal_id.clone());
+    tauri::async_runtime::spawn(async move {
+        let mut pending: Vec<u8> = Vec::new();
+        let started = std::time::Instant::now();
+        let mut tail = String::new();
+        while let Some((_offset, chunk)) = stdout_rx.recv().await {
+            env_path::record_pty_output();
+            let data = decode_pty_chunk(&mut pending, &chunk);
+            if data.is_empty() {
+                continue;
+            }
+            crate::logfile::keep_tail(&mut tail, &data, crate::logfile::EXIT_TAIL_BYTES);
+            if !output.push(&data) {
+                break;
+            }
+        }
+        // If we detached for a live update, do NOT mark the PTY exited or erase
+        // its metadata — the relaunched Verun process will reattach to it.
+        if control.is_detached() {
+            return;
+        }
+        let exit_code = control.exit_code();
+        eprintln!(
+            "{}",
+            crate::logfile::exit_report(
+                &terminal_id,
+                exit_code,
+                started.elapsed().as_millis(),
+                &tail,
+            )
+        );
+        crate::shim::remove_meta_files(&shim_dir, &terminal_id);
+        output.finish(exit_code);
+        crate::activity::terminal_exit(&app, &terminal_id, exit_code);
+    });
+}
+
+/// Reattach to a live PTY `verun-shim` discovered on startup after an update.
+#[cfg(unix)]
+pub async fn reattach_pty_shim(
+    app: AppHandle,
+    map: ActivePtyMap,
+    shim_dir: std::path::PathBuf,
+    meta: crate::shim::PtyMeta,
+) -> Result<String, String> {
+    let bundle = crate::shim::attach_pty_shim(&meta.socket_path).await?;
+    let terminal_id = meta.terminal_id.clone();
+    let control = bundle.control;
+    let pid = control.pid();
+
+    // Dedicated writer forwarder into the shim's unbounded command channel.
+    let writer_ctl = control.clone();
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Ok(bytes) = writer_rx.recv() {
+            if writer_ctl.write(bytes).is_err() {
+                break;
+            }
+        }
+    });
+
+    let output = Arc::new(OutputBuffer::default());
+    map.insert(
+        terminal_id.clone(),
+        PtyHandle {
+            cwd: meta.cwd,
+            pid,
+            task_id: meta.task_id,
+            name: meta.name,
+            is_start_command: meta.is_start_command,
+            hook_type: meta.hook_type,
+            backend: PtyBackend::Shim {
+                control: control.clone(),
+                shim_dir: shim_dir.clone(),
+                terminal_id: terminal_id.clone(),
+            },
+            writer_tx,
+            output: Arc::clone(&output),
+        },
+    );
+
+    start_shimmed_pty_tasks(
+        app,
+        terminal_id.clone(),
+        shim_dir,
+        output,
+        control,
+        bundle.stdout_rx,
+    );
+    Ok(terminal_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_pty(
     app: AppHandle,
@@ -253,16 +461,6 @@ pub fn spawn_pty(
     hook_type: Option<String>,
 ) -> Result<SpawnResult, String> {
     let terminal_id = Uuid::new_v4().to_string();
-    let pty_system = native_pty_system();
-
-    let pair = pty_system
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| format!("Failed to open PTY: {e}"))?;
 
     // Determine the user's shell
     #[cfg(not(target_os = "windows"))]
@@ -274,6 +472,118 @@ pub fn spawn_pty(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "shell".to_string());
+    let display_name = name_override.unwrap_or_else(|| shell_name.clone());
+
+    // On Unix, prefer spawning through the detached `verun-shim` sidecar so
+    // shells, dev servers, and Claude TUIs survive Verun updates untouched.
+    // Skip shimming short-lived destroy hooks; fall back to direct spawn if
+    // the sidecar binary is not present (e.g. unit tests).
+    #[cfg(unix)]
+    if hook_type.as_deref() != Some("destroy") {
+        if let (Some(shim_bin), Some(app_data)) = (
+            crate::shim::shim_binary_path(),
+            app.try_state::<crate::blob::AppDataDir>(),
+        ) {
+            let sdir = crate::shim::shim_dir(&app_data.0);
+            let sock = crate::shim::socket_path_for(&sdir, &terminal_id);
+            let (args, initial_write) = match initial_command.as_deref() {
+                Some(command) if direct_command => (vec!["-lic".into(), command.into()], None),
+                other => (vec!["-l".into()], other.map(|s| s.to_string())),
+            };
+            let mut spec_env = vec![("TERM".to_string(), "xterm-256color".to_string())];
+            spec_env.extend(env.set.clone());
+            let spec = crate::shim::ShimSpec {
+                socket_path: sock.clone(),
+                program: shell.clone(),
+                args,
+                cwd: cwd.clone(),
+                env: spec_env,
+                env_remove: env.remove.clone(),
+                kind: crate::shim::ShimSpawnKind::Pty {
+                    rows,
+                    cols,
+                    initial_write,
+                },
+            };
+            match crate::shim::spawn_pty_shim_blocking(&shim_bin, &sdir, &terminal_id, &spec) {
+                Ok(bundle) => {
+                    let control = bundle.control;
+                    let pid = control.pid();
+                    let _ = crate::shim::write_meta(
+                        &sdir,
+                        &crate::shim::ShimMeta::Pty(crate::shim::PtyMeta {
+                            terminal_id: terminal_id.clone(),
+                            task_id: task_id.clone(),
+                            cwd: cwd.clone(),
+                            name: display_name.clone(),
+                            is_start_command,
+                            hook_type: hook_type.clone(),
+                            rows,
+                            cols,
+                            socket_path: sock,
+                            claude_terminal: None,
+                        }),
+                    );
+
+                    let writer_ctl = control.clone();
+                    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                    std::thread::spawn(move || {
+                        while let Ok(bytes) = writer_rx.recv() {
+                            if writer_ctl.write(bytes).is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let output = Arc::new(OutputBuffer::default());
+                    map.insert(
+                        terminal_id.clone(),
+                        PtyHandle {
+                            cwd,
+                            pid,
+                            task_id,
+                            name: display_name,
+                            is_start_command,
+                            hook_type,
+                            backend: PtyBackend::Shim {
+                                control: control.clone(),
+                                shim_dir: sdir.clone(),
+                                terminal_id: terminal_id.clone(),
+                            },
+                            writer_tx,
+                            output: Arc::clone(&output),
+                        },
+                    );
+                    start_shimmed_pty_tasks(
+                        app,
+                        terminal_id.clone(),
+                        sdir,
+                        output,
+                        control,
+                        bundle.stdout_rx,
+                    );
+                    return Ok(SpawnResult {
+                        terminal_id,
+                        shell_name,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[verun][pty] shim spawn failed, falling back to direct PTY: {e}");
+                }
+            }
+        }
+    }
+
+    let pty_system = native_pty_system();
+
+    let pair = pty_system
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("Failed to open PTY: {e}"))?;
 
     let (cmd, write_initial) = pty_command(
         &shell,
@@ -313,7 +623,6 @@ pub fn spawn_pty(
         }
     });
 
-    let display_name = name_override.unwrap_or_else(|| shell_name.clone());
     let output = Arc::new(OutputBuffer::default());
 
     // Store the handle (master kept for resize)
@@ -326,9 +635,11 @@ pub fn spawn_pty(
             name: display_name,
             is_start_command,
             hook_type,
-            master: Mutex::new(pair.master),
+            backend: PtyBackend::Direct {
+                master: Mutex::new(pair.master),
+                child: Mutex::new(child),
+            },
             writer_tx: writer_tx.clone(),
-            child: Mutex::new(child),
             output: Arc::clone(&output),
         },
     );
@@ -342,50 +653,7 @@ pub fn spawn_pty(
         }
     }
 
-    // Coalesce bursts before IPC, and allow only one batch in xterm's parser
-    // queue. No timer runs while the terminal is idle. Output is routed only
-    // to the window that registered the xterm instance.
-    let pump_output = Arc::clone(&output);
-    let pump_app = app.clone();
-    let pump_tid = terminal_id.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            pump_output.changed.notified().await;
-            if let Some(pause) = pump_output.coalesce_pause() {
-                tokio::time::sleep(pause).await;
-            }
-            if let Some(batch) = pump_output.next_batch() {
-                let window = batch.window;
-                if pump_app
-                    .emit_to(
-                        window.as_str(),
-                        "pty-output",
-                        PtyOutputEvent {
-                            terminal_id: pump_tid.clone(),
-                            sequence: batch.sequence,
-                            seq: batch.seq,
-                            data: batch.data,
-                        },
-                    )
-                    .is_err()
-                {
-                    pump_output.detach(&window);
-                }
-            }
-            if let Some(exit_code) = pump_output.take_exit() {
-                let _ = pump_app.emit(
-                    "pty-exited",
-                    PtyExitedEvent {
-                        terminal_id: pump_tid.clone(),
-                        exit_code,
-                    },
-                );
-            }
-            if pump_output.is_closed() {
-                break;
-            }
-        }
-    });
+    start_pty_pump(app.clone(), Arc::clone(&output), terminal_id.clone());
 
     // Spawn a dedicated OS thread for blocking read
     let tid = terminal_id.clone();
@@ -419,12 +687,15 @@ pub fn spawn_pty(
         }
         // Capture exit code from the child process before emitting pty-exited
         let exit_code = if let Some(handle) = exit_map.get(&tid) {
-            handle
-                .child
-                .lock()
-                .ok()
-                .and_then(|mut child| child.wait().ok())
-                .map(|status| status.exit_code())
+            match &handle.backend {
+                PtyBackend::Direct { child, .. } => child
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.wait().ok())
+                    .map(|status| status.exit_code()),
+                #[cfg(unix)]
+                PtyBackend::Shim { control, .. } => control.exit_code(),
+            }
         } else {
             None
         };
@@ -472,19 +743,12 @@ pub fn resize_pty(
     let handle = map
         .get(terminal_id)
         .ok_or_else(|| format!("Terminal {terminal_id} not found"))?;
-    let master = handle
-        .master
-        .lock()
-        .map_err(|e| format!("Master lock failed: {e}"))?;
-    master
-        .resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| format!("PTY resize failed: {e}"))?;
-    Ok(())
+    handle.backend.resize(PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    })
 }
 
 /// How long a redraw keeps the terminal one column narrower. Node reads the
@@ -499,11 +763,11 @@ pub struct RedrawNudge {
 }
 
 fn set_size(map: &ActivePtyMap, terminal_id: &str, size: PtySize) -> Option<()> {
-    map.get(terminal_id)?.master.lock().ok()?.resize(size).ok()
+    map.get(terminal_id)?.backend.resize(size).ok()
 }
 
 fn current_size(map: &ActivePtyMap, terminal_id: &str) -> Option<PtySize> {
-    map.get(terminal_id)?.master.lock().ok()?.get_size().ok()
+    map.get(terminal_id)?.backend.get_size()
 }
 
 /// First half of a redraw: one column narrower.
@@ -535,8 +799,21 @@ pub fn request_redraw(map: &ActivePtyMap, terminal_id: &str) {
 
 fn kill_handle(handle: PtyHandle) {
     handle.output.close();
-    if let Ok(mut child) = handle.child.lock() {
-        let _ = child.kill();
+    match handle.backend {
+        PtyBackend::Direct { child, .. } => {
+            if let Ok(mut c) = child.lock() {
+                let _ = c.kill();
+            }
+        }
+        #[cfg(unix)]
+        PtyBackend::Shim {
+            control,
+            shim_dir,
+            terminal_id,
+        } => {
+            control.shutdown();
+            crate::shim::remove_meta_files(&shim_dir, &terminal_id);
+        }
     }
 }
 
@@ -547,10 +824,60 @@ pub fn pids_for_tasks(map: &ActivePtyMap) -> Vec<(String, u32)> {
     map.iter()
         .filter_map(|entry| {
             let h = entry.value();
-            let guard = h.child.try_lock().ok()?;
-            guard.process_id().map(|pid| (h.task_id.clone(), pid))
+            h.backend.pid().map(|pid| (h.task_id.clone(), pid))
         })
         .collect()
+}
+
+/// Whether any live PTY is running un-shimmed (so restarting would stop it).
+pub fn has_unshimmed_running(map: &ActivePtyMap) -> bool {
+    map.iter()
+        .any(|e| !e.value().output.has_exited() && !e.value().backend.is_shimmed())
+}
+
+/// Detach all shimmed PTYs cleanly for a live update restart so running
+/// shells, dev servers, and Claude TUIs continue unaffected. Any direct
+/// (un-shimmed) PTYs are hung up cleanly as before.
+pub async fn detach_all(map: &ActivePtyMap, grace: std::time::Duration) {
+    #[cfg(unix)]
+    {
+        let mut shims = Vec::new();
+        for entry in map.iter() {
+            if let PtyBackend::Shim { control, .. } = &entry.value().backend {
+                shims.push(control.clone());
+            }
+        }
+        for ctl in shims {
+            ctl.detach().await;
+        }
+    }
+
+    // Hang up any remaining non-shimmed direct PTYs.
+    let direct_ids: Vec<String> = map
+        .iter()
+        .filter(|e| !e.value().backend.is_shimmed())
+        .map(|e| e.key().clone())
+        .collect();
+    if !direct_ids.is_empty() {
+        let live: Vec<(String, u32)> = direct_ids
+            .iter()
+            .filter_map(|id| {
+                let e = map.get(id)?;
+                (!e.output.has_exited()).then_some(())?;
+                e.pid.map(|pid| (id.clone(), pid))
+            })
+            .collect();
+        let pids: Vec<u32> = live.iter().map(|(_, pid)| *pid).collect();
+        hang_up(&pids, grace, |pid| {
+            live.iter()
+                .find(|(_, p)| *p == pid)
+                .is_some_and(|(id, _)| is_running(map, id))
+        })
+        .await;
+        for id in direct_ids {
+            let _ = close_pty(map, &id);
+        }
+    }
 }
 
 /// Whether the PTY `terminal_id` is in the map and its process has not ended.
@@ -732,9 +1059,11 @@ pub(crate) fn insert_test_pty(map: &ActivePtyMap, terminal_id: &str, output: Arc
             name: "test".to_string(),
             is_start_command: false,
             hook_type: None,
-            master: Mutex::new(pair.master),
+            backend: PtyBackend::Direct {
+                master: Mutex::new(pair.master),
+                child: Mutex::new(child),
+            },
             writer_tx,
-            child: Mutex::new(child),
             output,
         },
     );
@@ -1044,7 +1373,7 @@ mod tests {
     }
 
     fn size_of(map: &ActivePtyMap, id: &str) -> (u16, u16) {
-        let size = map.get(id).unwrap().master.lock().unwrap().get_size().unwrap();
+        let size = map.get(id).unwrap().backend.get_size().unwrap();
         (size.rows, size.cols)
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "verun"
-version = "0.21.0"
+version = "0.22.0"
 description = "Parallel Claude Code Agent Orchestrator for macOS"
 authors = ["SoftwareSavants"]
 edition = "2021"
@@ -17,6 +17,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "verun-mcp-relay"
 path = "src/bin/verun_mcp_relay.rs"
+
+# Detached per-session / per-PTY process shim so Verun updates and restarts
+# never interrupt ongoing agent turns, Claude TUIs, shells, or dev servers.
+[[bin]]
+name = "verun-shim"
+path = "src/bin/verun_shim.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

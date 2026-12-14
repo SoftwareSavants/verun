@@ -696,7 +696,11 @@ export const defaultBootstrapDir = () =>
 export const quitApp = () =>
   invoke<void>('quit_app')
 
-/** Stop every session cleanly, then relaunch into the installed update. */
+/** True when every live session/PTY is backed by a detached shim and will survive a restart. */
+export const canPreserveSessionsOnRestart = () =>
+  invoke<boolean>('can_preserve_sessions_on_restart')
+
+/** Detach shimmed sessions cleanly, flush SQLite, and relaunch into the installed update. */
 export const restartForUpdate = () =>
   invoke<void>('restart_for_update')
 

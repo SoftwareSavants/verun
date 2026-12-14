@@ -34,6 +34,8 @@ mod relaunch;
 mod pty_output;
 mod resource_monitor;
 mod session_handover;
+#[cfg(unix)]
+pub mod shim;
 mod snapshots;
 mod stream;
 mod task;
@@ -202,10 +204,6 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(format!("DB init thread failed: {e}")))?
                 .map_err(std::io::Error::other)?;
             let db_tx = db::spawn_write_queue(pool.clone());
-            let reset_tx = db_tx.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = reset_tx.send(db::DbWrite::ResetRunningSessions).await;
-            });
             #[cfg(unix)]
             let mcp_action_tx = {
                 let (tx, rx) = tokio::sync::mpsc::channel(32);
@@ -239,7 +237,171 @@ pub fn run() {
             tauri::async_runtime::spawn_blocking(move || {
                 voice_handle.state::<voice::runtime::VoiceService>().attach_listener();
             });
-            app.manage(blob::AppDataDir(app_data_dir));
+            app.manage(blob::AppDataDir(app_data_dir.clone()));
+
+            // Reattach any surviving detached `verun-shim` sessions & PTYs from
+            // a live update restart BEFORE `.setup()` returns (and before
+            // resetting dead "running" rows to idle) so the WebView never races
+            // against `pty_list_for_task`, `open_claude_terminal`, or session lists.
+            let recovery_app = app.handle().clone();
+            let recovery_data_dir = app_data_dir;
+            let (recovery_done_tx, recovery_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            std::thread::spawn(move || {
+                tauri::async_runtime::block_on(async move {
+                    let mut reattached_session_ids: Vec<String> = Vec::new();
+                    #[cfg(unix)]
+                    {
+                        let sdir = shim::shim_dir(&recovery_data_dir);
+                        let metas = shim::read_all_metas(&sdir);
+                        if !metas.is_empty() {
+                            let pool = recovery_app
+                                .state::<sqlx::sqlite::SqlitePool>()
+                                .inner()
+                                .clone();
+                            let db_tx = recovery_app.state::<db::DbWriteTx>().inner().clone();
+                            let active = recovery_app.state::<task::ActiveMap>().inner().clone();
+                            let pty_map =
+                                recovery_app.state::<pty::ActivePtyMap>().inner().clone();
+                            let ct_map = recovery_app
+                                .state::<claude_terminal::ClaudeTerminalMap>()
+                                .inner()
+                                .clone();
+                            let pending_approvals = recovery_app
+                                .state::<task::PendingApprovals>()
+                                .inner()
+                                .clone();
+                            let pending_approval_meta = recovery_app
+                                .state::<task::PendingApprovalMeta>()
+                                .inner()
+                                .clone();
+                            let pending_control_responses = recovery_app
+                                .state::<task::PendingControlResponses>()
+                                .inner()
+                                .clone();
+
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for (meta_path, meta) in metas {
+                                let app_c = recovery_app.clone();
+                                let data_dir_c = recovery_data_dir.clone();
+                                let sdir_c = sdir.clone();
+                                let pool_c = pool.clone();
+                                let db_tx_c = db_tx.clone();
+                                let active_c = active.clone();
+                                let pty_map_c = pty_map.clone();
+                                let ct_map_c = ct_map.clone();
+                                let pa_c = pending_approvals.clone();
+                                let pam_c = pending_approval_meta.clone();
+                                let pcr_c = pending_control_responses.clone();
+                                join_set.spawn(async move {
+                                    match meta {
+                                        shim::ShimMeta::Pty(pty_meta) => {
+                                            let claude_meta = pty_meta.claude_terminal.clone();
+                                            let task_id = pty_meta.task_id.clone();
+                                            let tid = pty_meta.terminal_id.clone();
+                                            match pty::reattach_pty_shim(
+                                                app_c.clone(),
+                                                pty_map_c.clone(),
+                                                sdir_c.clone(),
+                                                pty_meta,
+                                            )
+                                            .await
+                                            {
+                                                Ok(terminal_id) => {
+                                                    eprintln!("[verun][shim] reattached PTY {terminal_id}");
+                                                    if let Some(cm) = claude_meta {
+                                                        let sid = cm.session_id.clone();
+                                                        if let Err(e) =
+                                                            claude_terminal::reattach_claude_terminal(
+                                                                app_c,
+                                                                &pool_c,
+                                                                data_dir_c,
+                                                                db_tx_c,
+                                                                pty_map_c,
+                                                                ct_map_c,
+                                                                task_id,
+                                                                terminal_id,
+                                                                cm,
+                                                            )
+                                                            .await
+                                                        {
+                                                            eprintln!("[verun][shim] claude terminal reattach failed for {sid}: {e}");
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    eprintln!("[verun][shim] dropping stale PTY {tid}: {e}");
+                                                    let _ = std::fs::remove_file(&meta_path);
+                                                    let _ = std::fs::remove_file(
+                                                        shim::socket_path_for(&sdir_c, &tid),
+                                                    );
+                                                }
+                                            }
+                                            None
+                                        }
+                                        shim::ShimMeta::Agent(agent_meta) => {
+                                            let sid = agent_meta.session_id.clone();
+                                            match task::reattach_agent_session(
+                                                app_c,
+                                                &pool_c,
+                                                db_tx_c,
+                                                active_c,
+                                                pa_c,
+                                                pam_c,
+                                                pcr_c,
+                                                sdir_c.clone(),
+                                                agent_meta,
+                                            )
+                                            .await
+                                            {
+                                                Ok(true) => {
+                                                    eprintln!("[verun][shim] reattached session {sid}");
+                                                    Some(sid)
+                                                }
+                                                Ok(false) => None,
+                                                Err(e) => {
+                                                    eprintln!("[verun][shim] dropping stale session {sid}: {e}");
+                                                    let _ = std::fs::remove_file(&meta_path);
+                                                    let _ = std::fs::remove_file(
+                                                        shim::socket_path_for(&sdir_c, &sid),
+                                                    );
+                                                    None
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+
+                            // Bound total startup wait so a hung socket can never block launch.
+                            let deadline =
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                            while let Ok(Some(res)) =
+                                tokio::time::timeout_at(deadline, join_set.join_next()).await
+                            {
+                                if let Ok(Some(sid)) = res {
+                                    reattached_session_ids.push(sid);
+                                }
+                            }
+                        }
+                    }
+                    let db_tx = recovery_app.state::<db::DbWriteTx>().inner().clone();
+                    let _ = db_tx
+                        .send(db::DbWrite::ResetRunningSessionsExcept(
+                            reattached_session_ids,
+                        ))
+                        .await;
+                    let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+                    if db_tx.send(db::DbWrite::Flush(flush_tx)).await.is_ok() {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            flush_rx,
+                        )
+                        .await;
+                    }
+                });
+                let _ = recovery_done_tx.send(());
+            });
+            let _ = recovery_done_rx.recv();
             // A new-task window becomes a task window once its task exists;
             // track it from then on so it is restored and closes cleanly.
             let new_task_handle = app.handle().clone();
@@ -588,6 +750,7 @@ pub fn run() {
             ipc::open_in_finder,
             ipc::open_in_app,
             ipc::quit_app,
+            ipc::can_preserve_sessions_on_restart,
             ipc::restart_for_update,
             // File tree
             ipc::list_directory,

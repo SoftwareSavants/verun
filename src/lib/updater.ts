@@ -116,6 +116,14 @@ export async function downloadAndInstall() {
   }
 }
 
+export async function canPreserveSessions(): Promise<boolean> {
+  try {
+    return await ipc.canPreserveSessionsOnRestart()
+  } catch {
+    return false
+  }
+}
+
 export async function restartApp() {
   await ipc.restartForUpdate()
 }

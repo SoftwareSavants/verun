@@ -19,6 +19,7 @@
 //! this module only owns the tail + mapping from session_id -> terminal_id.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -30,7 +31,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::accounts::env::pty_command_and_env;
 use crate::claude_home::{self, ClaudeHome};
-use crate::claude_transcript_tail::{spawn_transcript_tail_with_claims, TranscriptTail};
+use crate::claude_transcript_tail::{spawn_transcript_tail_tracked, TranscriptTail};
 use crate::db::{self, DbWrite, DbWriteTx};
 use crate::pty::{self, ActivePtyMap};
 use crate::stream::{self, OutputItem, SessionOutputEvent};
@@ -54,6 +55,9 @@ pub struct ClaudeTerminalHandle {
     /// Owned here so we can abort it if needed.
     driver: Option<tokio::task::JoinHandle<()>>,
     _activity: Option<crate::activity::ActivityBridge>,
+    /// Latest JSONL byte offset consumed by the transcript tail (persisted on
+    /// live-update detach so lines written during restart aren't missed).
+    jsonl_offset: Arc<AtomicU64>,
 }
 
 impl Drop for ClaudeTerminalHandle {
@@ -233,6 +237,32 @@ pub async fn open_claude_terminal(
     if let Some(bridge) = &activity {
         bridge.attach(&spawn.terminal_id);
     }
+    #[cfg(unix)]
+    {
+        let sdir = crate::shim::shim_dir(&app_data_dir);
+        let meta_path = crate::shim::meta_path_for(&sdir, &spawn.terminal_id);
+        if let Ok(raw) = std::fs::read(&meta_path) {
+            if let Ok(crate::shim::ShimMeta::Pty(mut pty_meta)) =
+                serde_json::from_slice::<crate::shim::ShimMeta>(&raw)
+            {
+                let (activity_port, activity_token) = activity
+                    .as_ref()
+                    .and_then(|b| b.rebind_info())
+                    .map(|(p, t)| (Some(p), Some(t)))
+                    .unwrap_or((None, None));
+                pty_meta.claude_terminal = Some(crate::shim::ClaudeTerminalMeta {
+                    session_id: session_id.clone(),
+                    resume_id: resume_id_opt.clone(),
+                    claude_home_path: None,
+                    projects_dir: projects_dir.to_string_lossy().into_owned(),
+                    activity_port,
+                    activity_token,
+                    jsonl_offset: (!is_fresh).then_some(start_offset),
+                });
+                let _ = crate::shim::write_meta(&sdir, &crate::shim::ShimMeta::Pty(pty_meta));
+            }
+        }
+    }
     if let Some(handle) = pty_map.get(&spawn.terminal_id) {
         // Claude repaints on resize, so output it printed unseen is redrawn,
         // never noted in the middle of its screen.
@@ -243,6 +273,8 @@ pub async fn open_claude_terminal(
     }
 
     let (item_tx, item_rx) = mpsc::unbounded_channel::<OutputItem>();
+
+    let jsonl_offset = Arc::new(AtomicU64::new(start_offset));
 
     // For resumes: tail the known JSONL immediately.
     // For fresh sessions: the watcher polls projects_dir until Claude writes
@@ -259,11 +291,18 @@ pub async fn open_claude_terminal(
                 db_tx: db_tx.clone(),
                 session_id: session_id.clone(),
             },
+            Arc::clone(&jsonl_offset),
         );
         (None, Some(w))
     } else {
         (
-            Some(spawn_transcript_tail_with_claims(&jsonl_path, start_offset, item_tx, crate::transcript_source::for_session(&app, &session_id))),
+            Some(spawn_transcript_tail_tracked(
+                &jsonl_path,
+                start_offset,
+                item_tx,
+                crate::transcript_source::for_session(&app, &session_id),
+                Arc::clone(&jsonl_offset),
+            )),
             None,
         )
     };
@@ -293,6 +332,7 @@ pub async fn open_claude_terminal(
         _watcher: watcher,
         driver: Some(driver),
         _activity: activity,
+        jsonl_offset,
     };
     ct_map.insert(session_id.clone(), handle);
 
@@ -300,6 +340,151 @@ pub async fn open_claude_terminal(
         terminal_id: spawn.terminal_id,
         session_id,
     })
+}
+
+/// Reattach a surviving Claude terminal PTY discovered on startup after a
+/// live update restart: rebinds its activity hook listener and resumes
+/// JSONL transcript tailing without restarting Claude.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn reattach_claude_terminal(
+    app: AppHandle,
+    pool: &SqlitePool,
+    app_data_dir: std::path::PathBuf,
+    db_tx: DbWriteTx,
+    pty_map: ActivePtyMap,
+    ct_map: ClaudeTerminalMap,
+    task_id: String,
+    terminal_id: String,
+    meta: crate::shim::ClaudeTerminalMeta,
+) -> Result<(), String> {
+    let session_id = meta.session_id.clone();
+    // Fetch the latest resume_session_id from DB in case a fresh terminal
+    // discovered its UUID after initial spawn.
+    let db_resume_id = db::get_session(pool, &session_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.resume_session_id)
+        .filter(|s| !s.is_empty());
+    let resume_id = db_resume_id.or(meta.resume_id.filter(|s| !s.is_empty()));
+    let projects_dir = PathBuf::from(&meta.projects_dir);
+
+    let activity = match (meta.activity_port, meta.activity_token) {
+        (Some(port), Some(token)) => Some(
+            crate::activity::ActivityBridge::rebind(app.clone(), &session_id, port, token)
+                .await
+                .unwrap_or_else(|_| {
+                    crate::activity::ActivityBridge::unavailable(app.clone(), &session_id)
+                }),
+        ),
+        _ => Some(crate::activity::ActivityBridge::unavailable(
+            app.clone(),
+            &session_id,
+        )),
+    };
+
+    if let Some(bridge) = &activity {
+        bridge.attach(&terminal_id);
+    }
+    if let Some(handle) = pty_map.get(&terminal_id) {
+        handle.output.set_redraws_itself();
+        if let Some(code) = handle.output.exit_status() {
+            crate::activity::terminal_exit(&app, &terminal_id, code);
+        }
+    }
+
+    let (item_tx, item_rx) = mpsc::unbounded_channel::<OutputItem>();
+    let jsonl_offset = Arc::new(AtomicU64::new(0));
+    let (tail, watcher) = match resume_id {
+        Some(rid) => {
+            let path = claude_home::transcript_in(&projects_dir, &rid);
+            let offset = meta
+                .jsonl_offset
+                .unwrap_or_else(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+            (
+                Some(spawn_transcript_tail_tracked(
+                    &path,
+                    offset,
+                    item_tx,
+                    crate::transcript_source::for_session(&app, &session_id),
+                    Arc::clone(&jsonl_offset),
+                )),
+                None,
+            )
+        }
+        None => {
+            let baseline = list_session_ids(&projects_dir).await;
+            let w = spawn_fresh_session_watcher_and_tail(
+                projects_dir,
+                baseline,
+                item_tx,
+                FreshDiscoverySink {
+                    app: app.clone(),
+                    db_tx: db_tx.clone(),
+                    session_id: session_id.clone(),
+                },
+                Arc::clone(&jsonl_offset),
+            );
+            (None, Some(w))
+        }
+    };
+
+    let driver_session_id = session_id.clone();
+    let driver_app = app.clone();
+    let driver_db_tx = db_tx.clone();
+    let driver_pool = pool.clone();
+    let driver_data_dir = app_data_dir.clone();
+    let driver = tokio::spawn(async move {
+        run_tail_driver(
+            driver_app,
+            driver_pool,
+            driver_data_dir,
+            driver_db_tx,
+            driver_session_id,
+            item_rx,
+        )
+        .await;
+    });
+
+    ct_map.insert(
+        session_id.clone(),
+        ClaudeTerminalHandle {
+            task_id,
+            session_id,
+            terminal_id,
+            _tail: tail,
+            _watcher: watcher,
+            driver: Some(driver),
+            _activity: activity,
+            jsonl_offset,
+        },
+    );
+    Ok(())
+}
+
+/// Persist each active Claude terminal's exact JSONL tail offset into its PTY
+/// shim metadata right before a live-update restart so lines written during the
+/// restart are mirrored into `output_lines` on reattach.
+#[cfg(unix)]
+pub fn save_detach_offsets(ct_map: &ClaudeTerminalMap, app_data_dir: &Path) {
+    let sdir = crate::shim::shim_dir(app_data_dir);
+    for entry in ct_map.iter() {
+        let handle = entry.value();
+        let meta_path = crate::shim::meta_path_for(&sdir, &handle.terminal_id);
+        let Ok(raw) = std::fs::read(&meta_path) else {
+            continue;
+        };
+        let Ok(crate::shim::ShimMeta::Pty(mut pty_meta)) =
+            serde_json::from_slice::<crate::shim::ShimMeta>(&raw)
+        else {
+            continue;
+        };
+        if let Some(cm) = pty_meta.claude_terminal.as_mut() {
+            cm.jsonl_offset = Some(handle.jsonl_offset.load(Ordering::SeqCst));
+            let _ = crate::shim::write_meta(&sdir, &crate::shim::ShimMeta::Pty(pty_meta));
+        }
+    }
 }
 
 /// Close the Claude terminal for a session: kill the PTY child and stop the
@@ -804,6 +989,7 @@ fn spawn_fresh_session_watcher_and_tail(
     baseline_ids: std::collections::HashSet<String>,
     sender: mpsc::UnboundedSender<OutputItem>,
     sink: FreshDiscoverySink,
+    jsonl_offset: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut attempt: u32 = 0;
@@ -835,7 +1021,13 @@ fn spawn_fresh_session_watcher_and_tail(
         // The inner tail handle is dropped when this task exits (or is
         // aborted). Drop fires its stop channel, which cancels the tail
         // loop. So one abort on `_watcher` cleans everything up.
-        let _tail = spawn_transcript_tail_with_claims(&path, 0, sender, crate::transcript_source::for_session(&sink.app, &sink.session_id));
+        let _tail = spawn_transcript_tail_tracked(
+            &path,
+            0,
+            sender,
+            crate::transcript_source::for_session(&sink.app, &sink.session_id),
+            jsonl_offset,
+        );
         // Park forever; the parent aborts us when the terminal handle is
         // dropped (close_claude_terminal / close_all_for_task).
         std::future::pending::<()>().await;
@@ -1224,6 +1416,7 @@ mod tests {
             _watcher: None,
             driver: None,
             _activity: None,
+            jsonl_offset: Arc::new(AtomicU64::new(0)),
         }
     }
 

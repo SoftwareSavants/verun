@@ -3896,15 +3896,41 @@ pub async fn quit_app(
     std::process::exit(0);
 }
 
-/// Restart into an installed update: stop every session the way quitting
-/// does, then come back up through a normal launch.
+/// Whether restarting for an update will keep every live session and terminal
+/// running uninterrupted via detached `verun-shim` processes.
+#[tauri::command]
+pub fn can_preserve_sessions_on_restart(
+    active: State<'_, ActiveMap>,
+    pty_map: State<'_, ActivePtyMap>,
+) -> bool {
+    !task::has_unshimmed_running(&active) && !crate::pty::has_unshimmed_running(&pty_map)
+}
+
+/// Restart into an installed update: detach every shimmed session and PTY so
+/// ongoing turns, Claude TUIs, shells, and dev servers continue untouched,
+/// flush all queued SQLite writes, then relaunch into the updated bundle.
 #[tauri::command]
 pub async fn restart_for_update(
     app: AppHandle,
     active: State<'_, ActiveMap>,
     pty_map: State<'_, ActivePtyMap>,
+    ct_map: State<'_, crate::claude_terminal::ClaudeTerminalMap>,
+    app_data: State<'_, crate::blob::AppDataDir>,
+    db_tx: State<'_, DbWriteTx>,
 ) -> Result<(), String> {
-    stop_all_sessions(&active, &pty_map).await;
+    #[cfg(unix)]
+    crate::claude_terminal::save_detach_offsets(&ct_map, &app_data.0);
+    #[cfg(not(unix))]
+    let _ = (&ct_map, &app_data);
+    tokio::join!(
+        task::detach_all_sessions(&active),
+        crate::pty::detach_all(&pty_map, std::time::Duration::from_secs(3)),
+    );
+    // Ensure every output line acked before detach is durably written to SQLite.
+    let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+    if db_tx.send(db::DbWrite::Flush(flush_tx)).await.is_ok() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), flush_rx).await;
+    }
     crate::relaunch::relaunch(&app)
 }
 

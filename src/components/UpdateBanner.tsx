@@ -3,14 +3,24 @@ import { CheckCircle2, Loader2, RefreshCw, X, AlertTriangle } from 'lucide-solid
 import {
   updateAvailable, updateProgress, updateReady, updateError,
   updateChecking, updateUpToDate, dismissed,
-  downloadAndInstall, restartApp, dismissUpdate,
+  downloadAndInstall, restartApp, canPreserveSessions, dismissUpdate,
 } from '../lib/updater'
 import { workingTaskCount } from '../store/taskStatus'
 
 export const UpdateToast: Component = () => {
-  // Restarting stops every agent, so with work in flight it asks first.
+  // Shimmed sessions survive update restarts untouched; only ask first if
+  // working tasks are running un-shimmed (e.g. Windows or fallback).
   const [confirming, setConfirming] = createSignal(false)
-  const restart = () => workingTaskCount() > 0 && !confirming() ? setConfirming(true) : void restartApp()
+  const restart = async () => {
+    if (workingTaskCount() > 0 && !confirming()) {
+      const preserved = await canPreserveSessions()
+      if (!preserved) {
+        setConfirming(true)
+        return
+      }
+    }
+    void restartApp()
+  }
   const plural = (n: number) => `${n} task${n === 1 ? ' is' : 's are'}`
   const visible = () =>
     !dismissed() && (

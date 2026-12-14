@@ -3,17 +3,18 @@ use crate::db::{DbWrite, DbWriteTx};
 use crate::policy::{self, PolicyDecision, TrustLevel};
 use crate::snapshots;
 use crate::task::{
-    ApprovalResponse, PendingApprovalEntry, PendingApprovalMeta, PendingApprovals,
-    PendingControlResponses,
+    AgentStdin, AgentStdout, ApprovalResponse, PendingApprovalEntry, PendingApprovalMeta,
+    PendingApprovals, PendingControlResponses,
 };
 use serde::Serialize;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(test)]
+use tokio::process::ChildStdin;
 use tokio::sync::Mutex as TokioMutex;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(30);
@@ -1822,8 +1823,8 @@ pub async fn stream_and_capture(
     app: AppHandle,
     session_id: String,
     task_id: String,
-    stdout: ChildStdout,
-    stdin: Arc<TokioMutex<Option<ChildStdin>>>,
+    stdout: AgentStdout,
+    stdin: Arc<TokioMutex<Option<AgentStdin>>>,
     busy: Arc<AtomicBool>,
     pending_approvals: PendingApprovals,
     pending_approval_meta: PendingApprovalMeta,
@@ -1834,13 +1835,23 @@ pub async fn stream_and_capture(
     agent: Box<dyn crate::agent::Agent>,
     claude_home: ClaudeHome,
     account_key: String,
+    ack_offset_out: Arc<AtomicU64>,
+    detached: Arc<AtomicBool>,
 ) -> StreamResult {
     let claims = (agent.kind() == crate::agent::AgentKind::Claude)
         .then(|| crate::transcript_source::for_session(&app, &session_id)).flatten();
     let mut claude_message = None;
     // Whether a session asked to run in auto mode started a turn without it.
     let mut auto_mode_watch = crate::claude_control::AutoModeWatch::default();
-    let mut reader = BufReader::new(stdout).lines();
+    #[cfg(unix)]
+    let shim_ack = stdout.ack_handle();
+    let mut reader = BufReader::new(stdout);
+    let mut raw_line: Vec<u8> = Vec::new();
+    let mut bytes_consumed: u64 = 0;
+    // Byte offset of the earliest unresolved `control_request` for this session.
+    // Holding `safe_ack` behind this ensures a live update while an approval
+    // prompt is open replays the prompt in the new Verun window.
+    let mut approval_hold_offset: Option<u64> = None;
     let mut buffer: Vec<OutputItem> = Vec::new();
     let mut last_flush = Instant::now();
     let mut total_persisted: usize = 0;
@@ -1857,16 +1868,56 @@ pub async fn stream_and_capture(
     let defers_resume = agent.defers_resume_id_until_turn_end();
     let mut pending_github_invalidations: Vec<Vec<String>> = Vec::new();
 
+    let report_ack = |consumed: u64, hold: &mut Option<u64>| {
+        let has_pending = pending_approval_meta
+            .iter()
+            .any(|e| e.value().session_id == session_id);
+        if !has_pending {
+            *hold = None;
+        }
+        #[cfg(unix)]
+        let current_abs = shim_ack
+            .as_ref()
+            .map(|a| a.start_offset().saturating_add(consumed))
+            .unwrap_or(consumed);
+        #[cfg(not(unix))]
+        let current_abs = consumed;
+        let safe = hold.unwrap_or(current_abs);
+        ack_offset_out.store(safe, Ordering::SeqCst);
+        #[cfg(unix)]
+        if let Some(a) = &shim_ack {
+            a.ack(safe);
+        }
+    };
+
     loop {
+        if detached.load(Ordering::SeqCst) {
+            break;
+        }
         // Flush on a fixed cadence from the last flush, so a steady stream of
         // lines that skip the post-line flush check cannot starve it.
         let deadline = tokio::time::sleep_until((last_flush + FLUSH_INTERVAL).into());
         tokio::pin!(deadline);
 
+        raw_line.clear();
         tokio::select! {
-            line = reader.next_line() => {
-                match line {
-                    Ok(Some(line)) => {
+            read_res = reader.read_until(b'\n', &mut raw_line) => {
+                if detached.load(Ordering::SeqCst) {
+                    break;
+                }
+                match read_res {
+                    Ok(n) if n > 0 => {
+                        #[cfg(unix)]
+                        let line_start_abs = shim_ack
+                            .as_ref()
+                            .map(|a| a.start_offset().saturating_add(bytes_consumed))
+                            .unwrap_or(bytes_consumed);
+                        #[cfg(not(unix))]
+                        let line_start_abs = bytes_consumed;
+                        bytes_consumed = bytes_consumed.saturating_add(n as u64);
+                        let line = String::from_utf8_lossy(&raw_line)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
                         eprintln!("[verun][stream][{session_id}] {line}");
 
                         // Cleanly skip non-JSON garbage (e.g. `[SandboxDebug]` lines the CLI
@@ -1896,6 +1947,9 @@ pub async fn stream_and_capture(
                             claims.lock().unwrap().stream(&mut v, &mut claude_message)
                         });
                         let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if msg_type == "control_request" && approval_hold_offset.is_none() {
+                            approval_hold_offset = Some(line_start_abs);
+                        }
 
                         // Keep the reported status honest between user turns: a
                         // background task finishing ends "background", and Claude
@@ -1947,10 +2001,13 @@ pub async fn stream_and_capture(
                         }
 
                         // Intercept control_request for tool approval. Flush first so
-                        // the text leading up to the tool call lands before the prompt.
+                        // the text leading up to the tool call lands before the prompt,
+                        // and ack everything strictly before the control_request so an
+                        // update while waiting for the user replays only the prompt.
                         if msg_type == "control_request" {
                             flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
                             last_flush = Instant::now();
+                            report_ack(bytes_consumed, &mut approval_hold_offset);
                         }
                         if let Some(cr) = handle_control_request(
                             &app, &session_id, &task_id, &v, &stdin,
@@ -1961,7 +2018,11 @@ pub async fn stream_and_capture(
                             if cr.handled {
                                 if let Some(tool_start) = cr.tool_start {
                                     buffer.push(tool_start);
+                                    flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                                    last_flush = Instant::now();
                                 }
+                                // Approval resolved: clear hold & ack past this control_request immediately.
+                                report_ack(bytes_consumed, &mut approval_hold_offset);
                                 continue;
                             }
                         }
@@ -2068,6 +2129,7 @@ pub async fn stream_and_capture(
                         if is_turn_end || last_flush.elapsed() >= FLUSH_INTERVAL {
                             flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
                             last_flush = Instant::now();
+                            report_ack(bytes_consumed, &mut approval_hold_offset);
                         }
 
                         // Commit the deferred resume id once a turn has completed —
@@ -2146,18 +2208,28 @@ pub async fn stream_and_capture(
                             });
                         }
                     }
-                    Ok(None) => break,
+                    Ok(_) => break,
                     Err(_) => break,
                 }
             }
             _ = &mut deadline, if !buffer.is_empty() => {
+                if detached.load(Ordering::SeqCst) {
+                    break;
+                }
                 flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
                 last_flush = Instant::now();
+                report_ack(bytes_consumed, &mut approval_hold_offset);
             }
         }
     }
 
-    flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+    // When detached for a live update, leave any unflushed tail in `buffer`
+    // unpersisted because its bytes (>= ack_offset) will be replayed by the
+    // newly launched Verun process from the shim.
+    if !detached.load(Ordering::SeqCst) {
+        flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+        report_ack(bytes_consumed, &mut approval_hold_offset);
+    }
     StreamResult { error: last_error }
 }
 
@@ -2172,7 +2244,7 @@ pub async fn stream_and_capture_rpc(
     session_id: String,
     task_id: String,
     mut events_rx: tokio::sync::mpsc::UnboundedReceiver<crate::agent::rpc::RpcEvent>,
-    stdin: Arc<TokioMutex<Option<ChildStdin>>>,
+    stdin: Arc<TokioMutex<Option<AgentStdin>>>,
     busy: Arc<AtomicBool>,
     _pending_approvals: PendingApprovals,
     _pending_approval_meta: PendingApprovalMeta,
@@ -2487,12 +2559,12 @@ struct ControlRequestResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_control_request(
+async fn handle_control_request<W: AsyncWrite + Unpin>(
     app: &AppHandle,
     session_id: &str,
     task_id: &str,
     v: &serde_json::Value,
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending_approvals: &PendingApprovals,
     pending_meta: &PendingApprovalMeta,
     pending_control_responses: &PendingControlResponses,
@@ -2722,8 +2794,8 @@ async fn handle_control_request(
 /// applies its stdin in order, so ExitPlanMode leaves Plan for that mode. Its
 /// own answer comes back through this stream, which can't wait for it here;
 /// the switch's request id and pending answer are returned instead.
-async fn write_tool_answer(
-    stdin: &Arc<TokioMutex<Option<ChildStdin>>>,
+async fn write_tool_answer<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &PendingControlResponses,
     agent: &dyn crate::agent::Agent,
     cli_request_id: &str,

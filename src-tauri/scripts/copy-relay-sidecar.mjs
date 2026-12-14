@@ -32,8 +32,8 @@ function detectTargetTriple() {
   return match[1].trim();
 }
 
-function findBuiltRelay(triple, exe) {
-  const name = `verun-mcp-relay${exe}`;
+function findBuiltSidecar(binName, triple, exe) {
+  const name = `${binName}${exe}`;
   const candidates = [
     resolve(SRC_TAURI, "target", triple, "release", name),
     resolve(SRC_TAURI, "target", "release", name),
@@ -46,21 +46,23 @@ function findBuiltRelay(triple, exe) {
 const triple = detectTargetTriple();
 const exe = triple.includes("windows") ? ".exe" : "";
 const destDir = resolve(SRC_TAURI, "binaries");
-const dest = resolve(destDir, `verun-mcp-relay-${triple}${exe}`);
 
 mkdirSync(destDir, { recursive: true });
 
-const built = findBuiltRelay(triple, exe);
-if (built) {
-  copyFileSync(built, dest);
-  chmodSync(dest, 0o755);
-  console.log(`[copy-relay-sidecar] ${built} -> ${dest}`);
-} else if (!existsSync(dest)) {
-  // Pre-build pass: tauri-build only checks file existence, so an empty
-  // placeholder satisfies it. cargo will compile the real binary; the
-  // beforeBundleCommand pass replaces this stub with the executable.
-  writeFileSync(dest, "");
-  console.log(`[copy-relay-sidecar] placeholder created at ${dest}`);
-} else {
-  console.log(`[copy-relay-sidecar] no fresh binary, leaving existing ${dest}`);
+for (const binName of ["verun-mcp-relay", "verun-shim"]) {
+  const dest = resolve(destDir, `${binName}-${triple}${exe}`);
+  const built = findBuiltSidecar(binName, triple, exe);
+  if (built) {
+    copyFileSync(built, dest);
+    chmodSync(dest, 0o755);
+    console.log(`[copy-relay-sidecar] ${built} -> ${dest}`);
+  } else if (!existsSync(dest)) {
+    // Pre-build pass: tauri-build only checks file existence, so an empty
+    // placeholder satisfies it. cargo will compile the real binary; the
+    // beforeBundleCommand pass replaces this stub with the executable.
+    writeFileSync(dest, "");
+    console.log(`[copy-relay-sidecar] placeholder created at ${dest}`);
+  } else {
+    console.log(`[copy-relay-sidecar] no fresh binary, leaving existing ${dest}`);
+  }
 }
