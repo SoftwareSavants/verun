@@ -321,32 +321,34 @@ export const Sidebar: Component = () => {
 
   // One task row, shared by the project and recent views. `meta` turns it into
   // a two-line tile: the title keeps the full width, project and age go below.
-  const renderTaskRow = (task: Task, meta?: () => JSX.Element) => {
-    const status = () => taskStatus(task.id);
-    const creating = () => isTaskCreating(task.id);
-    const archiving = () => isTaskArchiving(task.id);
-    const hasError = () => !!getTaskError(task.id);
-    const unread = () => isTaskUnread(task.id);
+  // Takes an accessor so ForById rows in the recent view track the live Task
+  // object after store refreshes (e.g. loadTasks) instead of a stale snapshot.
+  const renderTaskRow = (task: () => Task, meta?: () => JSX.Element) => {
+    const status = () => taskStatus(task().id);
+    const creating = () => isTaskCreating(task().id);
+    const archiving = () => isTaskArchiving(task().id);
+    const hasError = () => !!getTaskError(task().id);
+    const unread = () => isTaskUnread(task().id);
     const disabled = () => creating() || archiving();
-    const windowed = () => isTaskWindowed(task.id);
-    const bindingIdx = () => taskBindingIndex(task.id);
-    const cloudPhase = () => getCloudTaskPhase(task.id);
+    const windowed = () => isTaskWindowed(task().id);
+    const bindingIdx = () => taskBindingIndex(task().id);
+    const cloudPhase = () => getCloudTaskPhase(task().id);
 
-    const handleClick = () => focusOrSelectTask(task);
+    const handleClick = () => focusOrSelectTask(task());
 
-    const isSelected = () => !windowed() && selectedTaskId() === task.id;
-    const attention = () => needsYou(task.id) || hasError();
+    const isSelected = () => !windowed() && selectedTaskId() === task().id;
+    const attention = () => needsYou(task().id) || hasError();
     const isWaiting = () => !hasError() && status().kind === 'input';
     const attentionLabel = () => hasError() ? 'Setup failed' : status().label;
     // The shortcut and archive button sit on the meta line in a tile, beside
     // the title in a plain row.
     const trailing = meta ? 'bottom-[3px]' : 'top-1/2 -translate-y-1/2';
     const tooltip = () => windowed() ? 'Open in separate window — click to focus'
-      : `${task.name || 'New task'}\n${task.branch} · ${hasError() ? 'Setup failed' : cloudPhase() ?? status().label}`;
+      : `${task().name || 'New task'}\n${task().branch} · ${hasError() ? 'Setup failed' : cloudPhase() ?? status().label}`;
 
     return (
       <div
-        data-sidebar-task={task.id}
+        data-sidebar-task={task().id}
         data-needs-attention={attention() ? 'true' : undefined}
         class={clsx(
           "group/task relative pl-2 pr-2 py-1.5 rounded-md flex gap-2 cursor-pointer transition-colors",
@@ -366,8 +368,8 @@ export const Sidebar: Component = () => {
         )}
         style={isSelected() ? { 'box-shadow': 'inset 2px 0 0 rgb(var(--accent-rgb))' } : undefined}
         onClick={handleClick}
-        onDblClick={() => { if (!disabled() && !hasError()) ipc.openTaskWindow(task.id, task.name || undefined) }}
-        onContextMenu={(e) => { if (!disabled() && !hasError()) showTaskMenu(e, task.id) }}
+        onDblClick={() => { if (!disabled() && !hasError()) ipc.openTaskWindow(task().id, task().name || undefined) }}
+        onContextMenu={(e) => { if (!disabled() && !hasError()) showTaskMenu(e, task().id) }}
         title={tooltip()}
       >
         <span class={clsx("shrink-0 flex", meta && "h-4 items-center")}>
@@ -375,13 +377,13 @@ export const Sidebar: Component = () => {
         </span>
         <div class="flex-1 min-w-0 flex flex-col gap-0.5">
         <div class={clsx("min-w-0 flex items-center gap-1.5", meta ? "h-4" : (bindingIdx() !== null || attention()) && "pr-6")}>
-          <Show when={renamingTaskId() === task.id} fallback={
+          <Show when={renamingTaskId() === task().id} fallback={
             <span class={clsx(
               "text-xs truncate",
               attention() && "flex-1 min-w-0",
               attention() || unread() || isSelected() ? "text-text-primary font-medium" : "text-text-secondary"
             )}>
-              {task.name || "New task"}
+              {task().name || "New task"}
             </span>
           }>
             {(() => {
@@ -389,13 +391,13 @@ export const Sidebar: Component = () => {
               return (
                 <input
                   class="text-xs bg-surface-0 text-text-primary ring-1 ring-accent/60 rounded px-1.5 py-0.5 w-full outline-none"
-                  value={task.name || ""}
+                  value={task().name || ""}
                   ref={(el) => requestAnimationFrame(() => { el.focus(); el.select() })}
                   onKeyDown={(e) => {
                     e.stopPropagation()
                     if (e.key === 'Enter') {
                       const val = e.currentTarget.value.trim()
-                      if (val) updateTaskName(task.id, val)
+                      if (val) updateTaskName(task().id, val)
                       setRenamingTaskId(null)
                     } else if (e.key === 'Escape') {
                       cancelled = true
@@ -405,7 +407,7 @@ export const Sidebar: Component = () => {
                   onBlur={(e) => {
                     if (cancelled) return
                     const val = e.currentTarget.value.trim()
-                    if (val) updateTaskName(task.id, val)
+                    if (val) updateTaskName(task().id, val)
                     setRenamingTaskId(null)
                   }}
                   onClick={(e) => e.stopPropagation()}
@@ -413,10 +415,10 @@ export const Sidebar: Component = () => {
               );
             })()}
           </Show>
-          <Show when={task.parentTaskId}>
+          <Show when={task().parentTaskId}>
             <GitBranch size={10} class="shrink-0 text-text-dim" aria-label="Forked task" />
           </Show>
-          <Show when={isStartCommandRunning(task.id)}>
+          <Show when={isStartCommandRunning(task().id)}>
             <span class="shrink-0 flex items-center gap-0.5 px-1 rounded text-[9px] leading-[14px] text-text-muted ring-1 ring-outline/10" title="App running">
               <Play size={7} class="fill-current" />app
             </span>
@@ -427,7 +429,7 @@ export const Sidebar: Component = () => {
           <Show when={cloudPhase()}>
             <span class="text-[10px] text-text-dim truncate">{cloudPhase()}</span>
           </Show>
-          <Show when={attention() && !cloudPhase() && renamingTaskId() !== task.id}>
+          <Show when={attention() && !cloudPhase() && renamingTaskId() !== task().id}>
             <span
               class={clsx(
                 "shrink-0 text-[10px] font-medium",
@@ -442,10 +444,10 @@ export const Sidebar: Component = () => {
           <span class="min-w-0 h-3.5 pr-7 flex items-center gap-1.5 text-[10px] text-text-dim">{meta!()}</span>
         </Show>
         </div>
-        <Show when={hasError() && getCloudTaskPhase(task.id)}>
-          <button class="btn-ghost text-xs" onClick={e => { e.stopPropagation(); retryCloudTaskImport(task.id) }}>Retry</button>
+        <Show when={hasError() && getCloudTaskPhase(task().id)}>
+          <button class="btn-ghost text-xs" onClick={e => { e.stopPropagation(); retryCloudTaskImport(task().id) }}>Retry</button>
         </Show>
-        <Show when={!archiving() && !getCloudTaskPhase(task.id) && renamingTaskId() !== task.id}>
+        <Show when={!archiving() && !getCloudTaskPhase(task().id) && renamingTaskId() !== task().id}>
           <Show when={bindingIdx() !== null}>
             <kbd class={`absolute right-2 ${trailing} h-5 flex items-center leading-none text-[10px] font-mono text-text-dim pointer-events-none group-hover/task:opacity-0 transition-opacity`}>
               {'\u2318'}{bindingIdx()! + 1}
@@ -455,7 +457,7 @@ export const Sidebar: Component = () => {
             class={`absolute right-2 ${trailing} w-5 h-5 flex items-center justify-center rounded opacity-0 group-hover/task:opacity-100 text-text-dim hover:text-text-muted bg-surface-2`}
             onClick={(e) => {
               e.stopPropagation();
-              setArchiveTaskTarget(task.id);
+              setArchiveTaskTarget(task().id);
             }}
             title="Archive task"
           >
@@ -541,7 +543,7 @@ export const Sidebar: Component = () => {
             </button>
           </Show>
           <Show when={!projectQuery().trim() && sidebarView() === 'recent'}>
-            <RecentTaskList recent={recentView().recent} quiet={recentView().quiet} row={r => renderTaskRow(r().task, () => <>
+            <RecentTaskList recent={recentView().recent} quiet={recentView().quiet} row={r => renderTaskRow(() => r().task, () => <>
               <span class="truncate">{projectById(r().task.projectId)?.name}</span>
               <span aria-hidden="true" class="shrink-0">·</span>
               <span class="tabular-nums shrink-0">{formatAgo(r().lastActive, minute())}</span>
@@ -653,7 +655,7 @@ export const Sidebar: Component = () => {
                   <Show when={projectTasks().length > 0}>
                     <div class="mt-1 flex flex-col gap-0.5">
                       <For each={projectTasks()}>
-                        {(task) => renderTaskRow(task)}
+                        {(task) => renderTaskRow(() => task)}
                       </For>
                     </div>
                   </Show>

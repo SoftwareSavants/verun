@@ -11,6 +11,7 @@ vi.mock('../lib/ipc', () => ({
   getGitHubOverview: vi.fn(() => Promise.resolve(null)),
   openInFinder: vi.fn(),
   openTaskWindow: vi.fn(),
+  renameTask: vi.fn(() => Promise.resolve()),
   watchWorktrees: vi.fn(() => Promise.resolve()),
 }))
 vi.mock('../store/worktreeWatch', () => ({ syncWatchedWorktrees: vi.fn() }))
@@ -27,7 +28,9 @@ vi.mock('./SettingsPage', () => ({ selectSettingsSection: vi.fn() }))
 
 import { Sidebar } from './Sidebar'
 import { setProjects } from '../store/projects'
-import { setTasks } from '../store/tasks'
+import { setTasks, updateTaskName } from '../store/tasks'
+import { produce } from 'solid-js/store'
+import * as ipc from '../lib/ipc'
 import { setSessions, setPendingApprovals } from '../store/sessions'
 import { resetGroupState, setProjectQuery } from '../store/projectGroups'
 import { setSidebarView } from '../store/sidebarView'
@@ -65,6 +68,7 @@ const makeTask = (id: string, projectId: string, name: string, branch = 'main-br
 })
 
 beforeEach(() => {
+  vi.mocked(ipc.listTasks).mockResolvedValue([])
   localStorage.clear()
   resetGroupState()
   setSidebarView('projects')
@@ -164,5 +168,24 @@ describe('<Sidebar /> UX improvements', () => {
     expect(rows.map(el => el.dataset.sidebarTask)).toEqual(['t2', 't1'])
     expect(rows[0].dataset.needsAttention).toBe('true')
     expect(within(rows[0]).getByText('Needs input')).toBeTruthy()
+  })
+
+  test('in recent view, renaming a task updates the sidebar label after unshift/loadTasks shifts store indices', async () => {
+    setSidebarView('recent')
+    const now = Date.now()
+    const t1 = { ...makeTask('t1', 'p1', 'Single-shipment cancellation funnel count', 'oauth-fix'), createdAt: now }
+    vi.mocked(ipc.listTasks).mockImplementation(async (pid: string) => (pid === 'p1' ? [t1] : []))
+    setTasks([t1])
+    render(() => <Sidebar />)
+    expect(screen.getByText('Single-shipment cancellation funnel count')).toBeTruthy()
+
+    // Simulate creating a new task (unshift shifts t1 from index 0 to index 1 in the store)
+    setTasks(produce(list => list.unshift({ ...makeTask('t0', 'p1', 'Newer task', 'newer'), createdAt: now + 1000 })))
+    updateTaskName('t1', 'Subscription Security')
+
+    const row = document.querySelector('[data-sidebar-task="t1"]') as HTMLElement
+    expect(row).toBeTruthy()
+    expect(within(row).getByText('Subscription Security')).toBeTruthy()
+    expect(screen.queryByText('Single-shipment cancellation funnel count')).toBeNull()
   })
 })
