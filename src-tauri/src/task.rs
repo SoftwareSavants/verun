@@ -3056,6 +3056,16 @@ pub async fn reattach_agent_session(
     let monitor_agent = AgentKind::parse(&meta.agent_type).implementation();
     let monitor_account_key = accounts::account_key(&meta.agent_type, meta.account_id.as_deref());
     let monitor_detached = detached;
+    let initial_cumulative_cost = if meta.agent_type == "claude" {
+        db::get_session(pool, &meta.session_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.total_cost)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
     tokio::spawn(async move {
         let guarded = stream::run_stream_guarded(stream::stream_and_capture(
             monitor_app.clone(),
@@ -3075,6 +3085,7 @@ pub async fn reattach_agent_session(
             monitor_account_key,
             ack_offset,
             monitor_detached.clone(),
+            initial_cumulative_cost,
         ))
         .await;
         if monitor_detached.load(Ordering::SeqCst) {
@@ -4339,6 +4350,20 @@ pub async fn spawn_session_process(
     let monitor_busy = busy.clone();
     let monitor_account_key = accounts::account_key(&agent_type, account_id.as_deref());
     let monitor_detached = detached;
+    let initial_cumulative_cost = if agent_type == "claude" && resume_session_id.is_some() {
+        if let Some(pool) = app.try_state::<sqlx::sqlite::SqlitePool>() {
+            db::get_session(pool.inner(), &session_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.total_cost)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
     tokio::spawn(async move {
         // Stream stdout lines to frontend + DB
         let wt_for_hooks = monitor_wt.clone();
@@ -4360,6 +4385,7 @@ pub async fn spawn_session_process(
             monitor_account_key,
             ack_offset,
             monitor_detached.clone(),
+            initial_cumulative_cost,
         ))
         .await;
         if monitor_detached.load(Ordering::SeqCst) {
@@ -5173,11 +5199,13 @@ fn fork_claude_transcript(
     fork_csid: &str,
     cut_after: Option<&str>,
 ) -> Result<(), String> {
-    crate::claude_jsonl::copy_transcript(
+    let cross_account = homes.from != homes.to;
+    crate::claude_jsonl::copy_transcript_with_options(
         &homes.from.session_path(parent_cwd, parent_csid),
         &homes.to.session_path(fork_cwd, fork_csid),
         fork_csid,
         cut_after,
+        cross_account,
     )
     .map_err(|e| e.to_string())
 }
@@ -6405,6 +6433,36 @@ mod tests {
         assert!(dest.starts_with(to_dir.path()), "got: {dest:?}");
         assert_eq!(std::fs::read_to_string(&dest).unwrap().lines().count(), 2);
         assert!(src.exists(), "the source stays where it was");
+    }
+
+    #[test]
+    fn a_fork_to_another_account_strips_session_owner_lines() {
+        let (from_dir, to_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let homes = ForkHomes {
+            from: ClaudeHome::for_config_dir(from_dir.path().to_str().unwrap()),
+            to: ClaudeHome::for_config_dir(to_dir.path().to_str().unwrap()),
+        };
+        let wt = tempfile::tempdir().unwrap();
+        let src = homes.from.session_path(wt.path(), "parent-csid");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(
+            &src,
+            concat!(
+                r#"{"type":"user","uuid":"u1","sessionId":"parent-csid"}"#,
+                "\n",
+                r#"{"type":"session-owner","accountUuid":"acct-old","organizationUuid":"org-old","sessionId":"parent-csid"}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"a1","sessionId":"parent-csid"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        fork_claude_transcript(&homes, wt.path(), "parent-csid", wt.path(), "fork-csid", None).unwrap();
+        let dest = homes.to.session_path(wt.path(), "fork-csid");
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(!text.contains("session-owner"), "stale session-owner leaked: {text}");
+        assert_eq!(text.lines().count(), 2);
     }
 
     #[test]

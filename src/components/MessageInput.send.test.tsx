@@ -12,6 +12,12 @@ const mocks = vi.hoisted(() => ({
   sendStep: vi.fn(),
   createSession: vi.fn(),
   setMainView: vi.fn(),
+  forkInTask: vi.fn(),
+  appendLocalSystemMessage: vi.fn(),
+  renameSessionTitle: vi.fn(),
+  updateSessionModel: vi.fn(),
+  getSessionContextUsage: vi.fn(),
+  getMcpStatus: vi.fn(),
   /** What the store has for the composer's session `s1`; `undefined` when it has none. */
   session: undefined as { id: string; taskId: string; agentType: string; accountId: string | null; model: string | null } | undefined,
   planText: '# Plan\n\nDo the thing',
@@ -31,8 +37,13 @@ vi.mock('../lib/ipc', () => ({
   uploadAttachment: vi.fn(() => Promise.resolve({ hash: 'h-1', mime: 'image/png', size: 3 })),
   addStep: vi.fn(),
   deleteStep: vi.fn(),
+  getSessionContextUsage: mocks.getSessionContextUsage,
+  getMcpStatus: mocks.getMcpStatus,
 }))
 vi.mock('../lib/markdown', () => ({ renderMarkdown: () => '', handleMarkdownLinkClick: vi.fn(), getWorktreePath: () => '' }))
+vi.mock('../store/fork', () => ({
+  forkInTask: mocks.forkInTask,
+}))
 vi.mock('../store/sessions', () => ({
   sendMessage: mocks.sendMessage,
   sendStep: mocks.sendStep,
@@ -40,22 +51,37 @@ vi.mock('../store/sessions', () => ({
   steerSession: vi.fn(),
   createSession: mocks.createSession,
   clearOutputItems: vi.fn(),
+  appendLocalSystemMessage: mocks.appendLocalSystemMessage,
+  renameSessionTitle: mocks.renameSessionTitle,
   pendingApprovals: {},
   approveToolUse: vi.fn(),
   denyToolUse: vi.fn(),
   answerQuestion: vi.fn(),
-  sessionCosts: {},
-  sessionTokens: {},
+  sessionCosts: { s1: 3.5 },
+  sessionTokens: { s1: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 0 } },
   rateLimitFor: () => null,
-  outputItems: {},
+  outputItems: { s1: [{ kind: 'text', text: 'Last answer from Claude' }] },
   tryDrainSteps: vi.fn(),
   sessionById: () => mocks.session,
-  updateSessionModel: vi.fn(),
+  updateSessionModel: mocks.updateSessionModel,
 }))
 vi.mock('../store/tasks', () => ({ taskById: () => undefined }))
 vi.mock('../store/projects', () => ({ projectById: () => undefined }))
-vi.mock('../store/agents', () => ({ agents: [] }))
-vi.mock('../store/commands', () => ({ primeSkills: vi.fn() }))
+vi.mock('../store/agents', () => ({
+  agents: [
+    {
+      id: 'claude',
+      models: [
+        { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', description: '' },
+        { id: 'claude-sonnet-5', label: 'Claude Sonnet 5', description: '' },
+      ],
+    },
+  ],
+}))
+vi.mock('../store/commands', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../store/commands')>()
+  return { ...actual, primeSkills: vi.fn() }
+})
 vi.mock('../store/editorView', () => ({ openFile: vi.fn(), setMainView: mocks.setMainView }))
 vi.mock('../store/sideQuestion', () => ({ openSideQuestion: vi.fn() }))
 vi.mock('../store/setup', () => ({
@@ -516,5 +542,102 @@ describe('MessageInput tool policy', () => {
 
     fireEvent.click(screen.getByTitle('Tool policy: Auto'))
     expect(screen.queryByText("Claude's auto mode decides")).toBeNull()
+  })
+})
+
+describe('MessageInput UI slash commands', () => {
+  beforeEach(() => {
+    mocks.sendMessage.mockReset()
+    mocks.forkInTask.mockReset()
+    mocks.appendLocalSystemMessage.mockReset()
+    mocks.renameSessionTitle.mockReset()
+    mocks.updateSessionModel.mockReset()
+    mocks.getSessionContextUsage.mockReset()
+    mocks.getMcpStatus.mockReset()
+    mocks.session = { id: 's1', taskId: 't1', agentType: 'claude', accountId: null, model: 'claude-opus-5-5' }
+    setToasts([])
+  })
+
+  test('/fork uses Verun forkInTask instead of sending /fork to Claude', async () => {
+    mocks.forkInTask.mockResolvedValue({ id: 's-forked', taskId: 't1' })
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    type(editor(container), '/fork')
+    enter(container)
+    await flush()
+
+    expect(mocks.forkInTask).toHaveBeenCalledWith('s1', null)
+    expect(mocks.sendMessage).not.toHaveBeenCalled()
+    expect(editor(container).textContent).toBe('')
+  })
+
+  test('/compact passes through to sendMessage (with optional focus instructions)', async () => {
+    mocks.sendMessage.mockResolvedValue(true)
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    type(editor(container), '/compact focus on auth changes')
+    enter(container)
+    await flush()
+
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      's1',
+      '/compact focus on auth changes',
+      undefined,
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+    )
+  })
+
+  test('/cost appends a local system summary with session cost and tokens', async () => {
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    type(editor(container), '/cost')
+    enter(container)
+    await flush()
+
+    expect(mocks.sendMessage).not.toHaveBeenCalled()
+    expect(mocks.appendLocalSystemMessage).toHaveBeenCalledWith(
+      's1',
+      expect.stringContaining('$3.50'),
+    )
+  })
+
+  test('/context queries getSessionContextUsage and appends a local system summary', async () => {
+    mocks.getSessionContextUsage.mockResolvedValue({
+      model: 'claude-opus-5-5',
+      totalTokens: 50_000,
+      maxTokens: 200_000,
+      percentage: 25,
+    })
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    type(editor(container), '/context')
+    enter(container)
+    await flush()
+
+    expect(mocks.getSessionContextUsage).toHaveBeenCalledWith('s1')
+    expect(mocks.appendLocalSystemMessage).toHaveBeenCalledWith(
+      's1',
+      expect.stringContaining('25%'),
+    )
+  })
+
+  test('/model sonnet switches the session model', async () => {
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    type(editor(container), '/model sonnet')
+    enter(container)
+    await flush()
+
+    expect(mocks.updateSessionModel).toHaveBeenCalledWith('s1', 'claude-sonnet-5')
+    expect(mocks.sendMessage).not.toHaveBeenCalled()
+  })
+
+  test('/rename updates the session title via renameSessionTitle', async () => {
+    mocks.renameSessionTitle.mockResolvedValue(undefined)
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    type(editor(container), '/rename Auth refactor')
+    enter(container)
+    await flush()
+
+    expect(mocks.renameSessionTitle).toHaveBeenCalledWith('s1', 'Auth refactor')
+    expect(mocks.sendMessage).not.toHaveBeenCalled()
   })
 })

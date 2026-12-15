@@ -1,7 +1,7 @@
 import { Component, createMemo, createSignal, createEffect, on, Show, For, onMount, onCleanup } from 'solid-js'
-import { sendMessage, abortMessage, steerSession, clearOutputItems, pendingApprovals, approveToolUse, denyToolUse, answerQuestion, respondToElicitation, sessionCosts, sessionTokens, outputItems, tryDrainSteps, sessionById, updateSessionModel, rateLimitFor, sendStep } from '../store/sessions'
+import { sendMessage, abortMessage, steerSession, clearOutputItems, appendLocalSystemMessage, renameSessionTitle, pendingApprovals, approveToolUse, denyToolUse, answerQuestion, respondToElicitation, sessionCosts, sessionTokens, outputItems, tryDrainSteps, sessionById, updateSessionModel, rateLimitFor, sendStep } from '../store/sessions'
 import { planModeForSession, setPlanModeForSession, thinkingModeForSession, setThinkingModeForSession, fastModeForSession, setFastModeForSession, planFilePathForSession, setPlanFilePathForSession, codexLivePlanForSession } from '../store/sessionContext'
-import { selectedTaskId, chatPrefillRequest, setChatPrefillRequest, showTaskBoard } from '../store/ui'
+import { addToast, selectedTaskId, chatPrefillRequest, setChatPrefillRequest, showTaskBoard } from '../store/ui'
 import { isSetupRunning, setupFailed, queueMessage, queuedMessages, clearQueuedMessage } from '../store/setup'
 import { taskById } from '../store/tasks'
 import { addStep, getSteps, updateStep, extractStep } from '../store/steps'
@@ -40,6 +40,16 @@ import { McpElicitationCard } from './McpElicitationCard'
 import { McpStatusChip } from './McpStatusChip'
 import { accountKey, inheritedSelection } from '../lib/accounts'
 import { openNewSession } from '../lib/newSession'
+import { forkInTask } from '../store/fork'
+import { mcpServers } from '../store/mcpServers'
+import {
+  isAppSlashCommand,
+  formatContextUsageSummary,
+  formatCostSummary,
+  formatMcpSummary,
+  findMatchingModel,
+  extractLastAssistantReply,
+} from '../lib/slashCommands'
 import { fileDrag, onFileDrop } from '../store/fileDrag'
 import { registerDictationTarget } from '../store/voice'
 import { insertDictation, dictationInsertText } from '../lib/dictationInsert'
@@ -401,6 +411,7 @@ export const MessageInput: Component<Props> = (props) => {
     if (!sess || !task || !project) return null
     return {
       agentKind: sess.agentType,
+      sessionId: sess.id,
       accountId: sess.accountId ?? null,
       projectRoot: project.repoPath,
       taskId: task.id,
@@ -965,6 +976,14 @@ export const MessageInput: Component<Props> = (props) => {
     const atts = attachments()
     if (!sid || (!msg && atts.length === 0) || sending()) return
 
+    if (atts.length === 0 && msg.startsWith('/')) {
+      const cmdName = msg.slice(1).split(/\s+/)[0]
+      if (isAppSlashCommand(cmdName)) {
+        await handleAppCommand({ name: cmdName, description: '', category: 'app' }, msg)
+        return
+      }
+    }
+
     const tid = selectedTaskId()
 
     // If setup hook is still running, queue the message for auto-send on completion
@@ -1065,20 +1084,26 @@ export const MessageInput: Component<Props> = (props) => {
     await sendStep(step)
   }
 
-  const handleAppCommand = async (cmd: Command) => {
-    switch (cmd.name) {
+  const handleAppCommand = async (cmd: Command, rawInput?: string) => {
+    const sid = props.sessionId
+    const inputText = (rawInput ?? message()).trim()
+    const args = inputText.replace(new RegExp(`^/${cmd.name}\\b\\s*`, 'i'), '').trim()
+
+    setMessage('')
+    setShowPalette(false)
+
+    switch (cmd.name.toLowerCase()) {
       case 'new-session': {
         const tid = selectedTaskId()
         if (tid) {
           // The new session runs where this one does: the same harness, and the
           // same account, whatever the project uses by now.
-          const current = sessionById(props.sessionId ?? '')
+          const current = sessionById(sid ?? '')
           await openNewSession(tid, current?.agentType ?? 'claude', undefined, current ? inheritedSelection(current.accountId) : undefined)
         }
         break
       }
       case 'clear': {
-        const sid = props.sessionId
         if (sid) clearOutputItems(sid)
         break
       }
@@ -1086,27 +1111,127 @@ export const MessageInput: Component<Props> = (props) => {
         setPlanMode(!planMode())
         break
       }
+      case 'think': {
+        const next = !thinkingMode()
+        setThinking(next)
+        addToast(next ? 'Thinking mode enabled' : 'Thinking mode disabled', 'info')
+        break
+      }
+      case 'fast': {
+        const next = !fastMode()
+        setFast(next)
+        addToast(next ? 'Fast mode enabled' : 'Fast mode disabled', 'info')
+        break
+      }
+      case 'fork': {
+        if (!sid) break
+        try {
+          await forkInTask(sid, null)
+          addToast('Forked in this task', 'success')
+        } catch (e) {
+          addToast(e instanceof Error ? e.message : String(e), 'error')
+        }
+        break
+      }
+      case 'cost': {
+        if (!sid) break
+        appendLocalSystemMessage(sid, formatCostSummary(sessionCosts[sid] || 0, sessionTokens[sid]))
+        break
+      }
+      case 'context': {
+        if (!sid) break
+        try {
+          const usage = await ipc.getSessionContextUsage(sid)
+          appendLocalSystemMessage(sid, formatContextUsageSummary(usage))
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e)
+          appendLocalSystemMessage(sid, `Context usage\nUnavailable: ${msg}`)
+        }
+        break
+      }
+      case 'mcp': {
+        if (!sid) break
+        try {
+          const servers = await ipc.getMcpStatus(sid)
+          appendLocalSystemMessage(sid, formatMcpSummary(servers))
+        } catch {
+          appendLocalSystemMessage(sid, formatMcpSummary(mcpServers[sid] ?? []))
+        }
+        break
+      }
+      case 'model': {
+        if (!sid) break
+        const models = sessionAgent()?.models ?? []
+        if (!args) {
+          const cur = currentModel()
+          const curLabel = models.find(m => m.id === cur)?.label ?? cur ?? 'default'
+          const list = models.map(m => `  ${m.id} (${m.label})`).join('\n')
+          appendLocalSystemMessage(
+            sid,
+            `Current model: ${curLabel}${list ? `\nAvailable models:\n${list}\nUse /model <name> to switch.` : ''}`,
+          )
+          break
+        }
+        const matched = findMatchingModel(models, args)
+        if (!matched) {
+          addToast(`No model matching "${args}"`, 'error')
+          break
+        }
+        updateSessionModel(sid, matched.id)
+        addToast(`Model switched to ${matched.label}`, 'success')
+        break
+      }
+      case 'rename': {
+        if (!sid) break
+        if (!args) {
+          addToast('Usage: /rename <new title>', 'info')
+          break
+        }
+        try {
+          await renameSessionTitle(sid, args)
+          addToast(`Renamed session to "${args}"`, 'success')
+        } catch (e) {
+          addToast(e instanceof Error ? e.message : String(e), 'error')
+        }
+        break
+      }
+      case 'copy': {
+        if (!sid) break
+        const lastReply = extractLastAssistantReply(outputItems[sid] ?? [])
+        if (!lastReply) {
+          addToast('No assistant reply to copy yet', 'info')
+          break
+        }
+        try {
+          await navigator.clipboard.writeText(lastReply)
+          addToast('Copied last reply to clipboard', 'success')
+        } catch (e) {
+          addToast(e instanceof Error ? e.message : 'Failed to copy to clipboard', 'error')
+        }
+        break
+      }
       case 'btw': {
-        const sid = props.sessionId
         if (!sid) break
         // Strip the `/btw ` prefix; whatever's left becomes the side question.
         // Empty rest means "open the panel" - pass undefined so the panel
         // restores the remembered Q/A instead of blanking it.
-        const rest = message().trim().replace(/^\/btw\s*/i, '')
-        openSideQuestion(sid, rest.length > 0 ? rest : undefined, rest.length > 0)
+        openSideQuestion(sid, args.length > 0 ? args : undefined, args.length > 0)
         break
       }
     }
-    setMessage('')
-    setShowPalette(false)
   }
 
   const handleCommandSelect = (cmd: Command) => {
-    // /btw is an app command but takes a free-form question, so insert the
-    // prefix and let the user type the question instead of firing immediately
-    // with empty text.
-    if (cmd.category === 'app' && cmd.name !== 'btw') {
-      handleAppCommand(cmd)
+    // Commands that require arguments (/btw, /rename) insert `/name ` so the
+    // user can type the argument before executing.
+    if (cmd.category === 'app' && !cmd.takesArgs) {
+      void handleAppCommand(cmd)
+    } else if (cmd.category === 'cli' && !cmd.takesArgs && !props.isRunning) {
+      // CLI-native commands like /compact run right away on Enter/click;
+      // pressing Tab inserts `/compact ` for optional focus instructions.
+      setMessage(`/${cmd.name}`)
+      setShowPalette(false)
+      void handleSend()
     } else {
       setMessage(`/${cmd.name} `)
       setShowPalette(false)
@@ -1182,16 +1307,14 @@ export const MessageInput: Component<Props> = (props) => {
       }
     }
 
-    // Forward to command palette if open
-    if (showPalette()) {
-      const handler = (window as any).__commandPaletteKeyDown
+    // Forward to command palette if open and actively mounted with items
+    if (showPalette() && skillContext()) {
+      const handler = (window as any).__commandPaletteKeyDown as ((ev: KeyboardEvent) => boolean | void) | undefined
       if (handler && ['ArrowDown', 'ArrowUp', 'Tab', 'Escape'].includes(e.key)) {
-        handler(e)
-        return
+        if (handler(e) !== false) return
       }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        handler?.(e)
-        return
+      if (handler && e.key === 'Enter' && !e.shiftKey) {
+        if (handler(e) !== false) return
       }
     }
 
@@ -1220,13 +1343,12 @@ export const MessageInput: Component<Props> = (props) => {
 
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.altKey && !e.ctrlKey) {
       e.preventDefault()
-      // Check if it's a slash command (app or claude)
+      // Check if it's an app-handled slash command (CLI commands like /compact pass through to handleSend)
       const msg = message().trim()
       if (msg.startsWith('/')) {
         const cmdName = msg.slice(1).split(/\s+/)[0]
-        const appCmds = ['new-session', 'clear', 'plan', 'btw']
-        if (appCmds.includes(cmdName)) {
-          handleAppCommand({ name: cmdName, description: '', category: 'app' })
+        if (isAppSlashCommand(cmdName)) {
+          void handleAppCommand({ name: cmdName, description: '', category: 'app' }, msg)
           return
         }
       }

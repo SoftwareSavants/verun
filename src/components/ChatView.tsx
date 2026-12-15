@@ -30,7 +30,7 @@ import {
 import { addToast } from '../store/ui'
 import { ContinueOnAccount } from './ContinueOnAccount'
 import { isUsageLimit } from '../lib/usageLimit'
-import { sessionById, loadOlderOutputLines, hasMoreOutputLines, sendMessage, pendingApprovals } from '../store/sessions'
+import { sessionById, loadOlderOutputLines, hasMoreOutputLines, sendMessage, pendingApprovals, sessionCompacting } from '../store/sessions'
 import { planModeForSession, thinkingModeForSession, fastModeForSession } from '../store/sessionContext'
 import { taskById } from '../store/tasks'
 import { projectById } from '../store/projects'
@@ -173,6 +173,11 @@ interface SystemBlock {
   type: 'system'
   text: string
 }
+interface CompactBoundaryBlock {
+  type: 'compactBoundary'
+  trigger?: string
+  preTokens?: number
+}
 /**
  * Scheduled wakeup marker. Replaces the user bubble for turns Verun (or the
  * CLI) synthesised in response to a `ScheduleWakeup` tool call - the prompt
@@ -207,7 +212,7 @@ interface DiffBlock {
   type: 'diff'
   diff: string
 }
-type DisplayBlock = UserBlock | AssistantBlock | ThinkingBlock | ToolBlock | AgentBlock | SystemBlock | WakeupBlock | ErrorBlock | PlanBlock | DiffBlock
+type DisplayBlock = UserBlock | AssistantBlock | ThinkingBlock | ToolBlock | AgentBlock | SystemBlock | CompactBoundaryBlock | WakeupBlock | ErrorBlock | PlanBlock | DiffBlock
 
 export interface BlockBuilder {
   /** Blocks built so far. Owned by the builder - copy before handing to a store. */
@@ -545,6 +550,10 @@ export function createBlockBuilder(): BlockBuilder {
       case 'system':
         flushText(); flushThinking()
         push({ type: 'system', text: item.text })
+        break
+      case 'compactBoundary':
+        flushText(); flushThinking()
+        push({ type: 'compactBoundary', trigger: item.trigger, preTokens: item.preTokens })
         break
       case 'turnEnd': {
         flushText(); flushThinking()
@@ -2100,9 +2109,41 @@ export const ChatView: Component<Props> = (props) => {
                 })()}
               </Match>
               <Match when={block.type === 'system'}>
-                <div class="flex justify-center min-w-0 px-5 py-1">
-                  <span class="min-w-0 text-[11px] text-text-dim whitespace-pre-wrap break-words">{(block as SystemBlock).text}</span>
-                </div>
+                {(() => {
+                  const text = (block as SystemBlock).text
+                  return (
+                    <Show
+                      when={text.includes('\n')}
+                      fallback={
+                        <div class="flex justify-center min-w-0 px-5 py-1">
+                          <span class="min-w-0 text-[11px] text-text-dim whitespace-pre-wrap break-words">{text}</span>
+                        </div>
+                      }
+                    >
+                      <div class="px-5 py-1.5 min-w-0">
+                        <div class="max-w-full rounded-lg bg-surface-2/70 ring-1 ring-outline/8 px-3.5 py-2.5 text-[11px] font-mono text-text-secondary whitespace-pre-wrap break-words select-text leading-relaxed">
+                          {text}
+                        </div>
+                      </div>
+                    </Show>
+                  )
+                })()}
+              </Match>
+              <Match when={block.type === 'compactBoundary'}>
+                {(() => {
+                  const b = block as CompactBoundaryBlock
+                  const tokens = b.preTokens ? ` · ${formatTokens(b.preTokens)} tokens` : ''
+                  const label = b.trigger === 'auto'
+                    ? `Conversation auto-compacted${tokens}`
+                    : `Conversation compacted${tokens}`
+                  return (
+                    <div class="flex items-center gap-3 px-5 py-3 select-none">
+                      <div class="flex-1 border-t-1 border-t-solid border-t-border" />
+                      <span class="text-[11px] text-text-dim shrink-0">{label}</span>
+                      <div class="flex-1 border-t-1 border-t-solid border-t-border" />
+                    </div>
+                  )
+                })()}
               </Match>
               <Match when={block.type === 'wakeup'}>
                 {(() => {
@@ -2176,8 +2217,15 @@ export const ChatView: Component<Props> = (props) => {
           </>)}
         </For>
 
+        <Show when={props.sessionId && sessionCompacting[props.sessionId]}>
+          <div class="px-5 py-2 flex items-center gap-2 text-xs text-text-muted">
+            <Loader2 size={13} class="animate-spin text-accent" />
+            <span>Compacting conversation…</span>
+          </div>
+        </Show>
+
         {/* Working between steps. A running step already has its own spinner. */}
-        <Show when={props.sessionStatus === 'running' && !(blocks[blocks.length - 1]?.type === 'tool' && !(blocks[blocks.length - 1] as ToolBlock).result)}>
+        <Show when={props.sessionStatus === 'running' && !(props.sessionId && sessionCompacting[props.sessionId]) && !(blocks[blocks.length - 1]?.type === 'tool' && !(blocks[blocks.length - 1] as ToolBlock).result)}>
           <div class="px-5 py-2">
             <div class="thinking-dots">
               <span /><span /><span />

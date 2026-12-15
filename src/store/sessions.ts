@@ -4,6 +4,7 @@ import { createStore, produce, reconcile, unwrap } from 'solid-js/store'
 import { listen } from '@tauri-apps/api/event'
 import type { OutsideSession, Session, SessionOutputEvent, SessionStatusEvent, OutputItem, AttachmentRef, ToolApprovalRequest, PolicyAutoApprovedEvent, AutoModeUnavailableEvent, RateLimitInfo, McpServerStatus, Step, AccountSelection, AgentType, TaskWithSession } from '../types'
 import { setSessionMcpServers } from './mcpServers'
+import { clearSessionCliCommands, setSessionCliCommands } from './commands'
 import { addToast } from './ui'
 import { setTasks, taskById } from './tasks'
 import { addStep, dequeueArmedStep, disarmAllSteps, clearSteps, restoreStep } from './steps'
@@ -33,6 +34,8 @@ export const [sessionTokens, setSessionTokens] = createStore<Record<string, { in
 /// Tracks sessions whose CLI is in the middle of a graceful shutdown after abort.
 /// Set on abort click, cleared when the backend emits `session-aborted`.
 export const [abortingSessions, setAbortingSessions] = createStore<Record<string, boolean>>({})
+/// Tracks Claude sessions currently compacting their conversation context.
+export const [sessionCompacting, setSessionCompacting] = createStore<Record<string, boolean>>({})
 /// Latest rate limits per account, keyed by `accountKey`. The backend tags each
 /// `rate-limit-info` event with its session's key, so accounts never share an entry.
 export const [rateLimitByAccount, setRateLimitByAccount] = createStore<Record<string, RateLimitInfo>>({})
@@ -470,11 +473,33 @@ export async function clearOutputItems(sessionId: string) {
   setOutputItems(sessionId, [])
   setSessionCosts(produce(store => { delete store[sessionId] }))
   setSessionTokens(produce(store => { delete store[sessionId] }))
+  setSessionCompacting(produce(store => { delete store[sessionId] }))
+  clearSessionCliCommands(sessionId)
   loadedSessionOutputs.delete(sessionId)
   outputPageState.delete(sessionId)
   // Also clear the Claude session context + persisted output in DB
   await ipc.clearSession(sessionId)
   setSessions(s => s.id === sessionId, 'resumeSessionId', null)
+}
+
+/**
+ * Append an ephemeral UI-only system note to a session's chat stream (e.g.
+ * output of local slash commands like `/context`, `/cost`, `/mcp`). Never
+ * written to SQLite so transcripts and forks stay clean.
+ */
+export function appendLocalSystemMessage(sessionId: string, text: string) {
+  setOutputItems(produce(store => {
+    if (!store[sessionId]) store[sessionId] = []
+    store[sessionId].push({ kind: 'system', text })
+  }))
+}
+
+/** Rename a session in SQLite and reflect the new title immediately in the store. */
+export async function renameSessionTitle(sessionId: string, name: string) {
+  const trimmed = name.trim()
+  if (!trimmed) return
+  await ipc.renameSession(sessionId, trimmed)
+  setSessions(s => s.id === sessionId, 'name', trimmed)
 }
 
 export async function syncSessionStatuses() {
@@ -637,6 +662,19 @@ export async function initSessionListeners() {
 
   await listen<{ sessionId: string; servers: McpServerStatus[] }>('mcp-servers', (event) => {
     setSessionMcpServers(event.payload.sessionId, event.payload.servers)
+  })
+
+  await listen<{ sessionId: string; commands: string[] }>('session-slash-commands', (event) => {
+    setSessionCliCommands(event.payload.sessionId, event.payload.commands)
+  })
+
+  await listen<{ sessionId: string; compacting: boolean }>('session-compacting', (event) => {
+    const { sessionId, compacting } = event.payload
+    if (compacting) {
+      setSessionCompacting(sessionId, true)
+    } else {
+      setSessionCompacting(produce(store => { delete store[sessionId] }))
+    }
   })
 
   await listen<{ sessionId: string; name: string }>('session-name', (event) => {

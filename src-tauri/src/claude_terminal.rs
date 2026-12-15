@@ -178,7 +178,20 @@ pub async fn open_claude_terminal(
     let (jsonl_path, start_offset, command) = match &resume_id_opt {
         Some(rid) => {
             let path = claude_home::transcript_in(&projects_dir, rid);
+            // Strip any stale `session-owner` lines left over from a prior
+            // cross-account fork/continue before spawning `claude --resume`,
+            // otherwise the TUI blocks on "This session belongs to another account".
+            let (fix_path, fix_home) = (path.clone(), claude_home.clone());
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                let expected = fix_home.read_account_uuid();
+                crate::claude_jsonl::strip_mismatched_session_owners(&fix_path, expected.as_deref())
+            })
+            .await
+            {
+                eprintln!("[verun][claude-terminal] strip_mismatched_session_owners failed: {e}");
+            }
             // Skip whatever's already on disk (already in output_lines).
+            // Computed AFTER any owner-fix rewrite so the offset matches EOF.
             let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let cmd = build_claude_shell_command(ClaudeSpawnMode::Resume, rid, model.as_deref());
             (path, offset, cmd)

@@ -51,11 +51,25 @@ impl std::error::Error for JsonlError {}
 /// Copy a session JSONL to `dest`, rewriting every kept line's `sessionId` to
 /// `new_session_id`. With `cut_after`, the copy ends at (and includes) the
 /// line whose `uuid` equals it; without, the whole transcript is copied.
+#[cfg(test)]
 pub fn copy_transcript(
     src: &Path,
     dest: &Path,
     new_session_id: &str,
     cut_after: Option<&str>,
+) -> Result<(), JsonlError> {
+    copy_transcript_with_options(src, dest, new_session_id, cut_after, false)
+}
+
+/// Copy a session JSONL to `dest`, optionally stripping `session-owner` lines
+/// when moving a transcript across accounts so interactive `claude --resume`
+/// does not halt with "This session belongs to another account".
+pub fn copy_transcript_with_options(
+    src: &Path,
+    dest: &Path,
+    new_session_id: &str,
+    cut_after: Option<&str>,
+    strip_session_owner: bool,
 ) -> Result<(), JsonlError> {
     if !src.exists() {
         return Err(JsonlError::NotFound(src.to_path_buf()));
@@ -81,6 +95,11 @@ pub fn copy_transcript(
                 line_no,
                 reason: e.to_string(),
             })?;
+
+        if strip_session_owner && value.get("type").and_then(|v| v.as_str()) == Some("session-owner")
+        {
+            continue;
+        }
 
         if let Some(obj) = value.as_object_mut() {
             if let Some(sid) = obj.get_mut("sessionId") {
@@ -118,6 +137,76 @@ pub fn copy_transcript(
     }
 
     Ok(())
+}
+
+/// Strip `type == "session-owner"` lines whose `accountUuid` does not match
+/// `expected_account_uuid` in-place (via temp file + rename). Preserves all
+/// other lines verbatim and skips rewriting if nothing mismatches.
+///
+/// Used before spawning `claude --resume` in Terminal mode so transcripts
+/// previously forked/continued from another account don't trigger Claude's
+/// blocking "This session belongs to another account" dialog.
+pub fn strip_mismatched_session_owners(
+    path: &Path,
+    expected_account_uuid: Option<&str>,
+) -> Result<bool, JsonlError> {
+    let Some(expected) = expected_account_uuid.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let raw = std::fs::read_to_string(path).map_err(|e| JsonlError::Io(e.to_string()))?;
+    if !raw.contains("session-owner") {
+        return Ok(false);
+    }
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut stripped_any = false;
+    for line in raw.lines() {
+        let is_mismatched_owner = line.contains("session-owner")
+            && serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|v| {
+                    v.get("type").and_then(|t| t.as_str()) == Some("session-owner")
+                        && v.get("accountUuid").and_then(|u| u.as_str()) != Some(expected)
+                });
+        if is_mismatched_owner {
+            stripped_any = true;
+        } else {
+            kept.push(line);
+        }
+    }
+
+    if !stripped_any {
+        return Ok(false);
+    }
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| JsonlError::Io("transcript has no parent directory".into()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("transcript.jsonl");
+    let tmp_path = dir.join(format!(
+        ".{file_name}.verun-owner-fix.{}",
+        std::process::id()
+    ));
+    {
+        let out_file = File::create(&tmp_path).map_err(|e| JsonlError::Io(e.to_string()))?;
+        let mut out = BufWriter::new(out_file);
+        for line in kept {
+            writeln!(out, "{line}").map_err(|e| JsonlError::Io(e.to_string()))?;
+        }
+        out.flush().map_err(|e| JsonlError::Io(e.to_string()))?;
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        JsonlError::Io(e.to_string())
+    })?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -550,6 +639,46 @@ mod tests {
         let err = copy_transcript(&src, &dest, "new-id", Some("missing")).unwrap_err();
         assert!(matches!(err, JsonlError::MessageUuidNotFound(_)));
         assert!(!dest.exists(), "dest should be cleaned up on error");
+    }
+
+    #[test]
+    fn strip_mismatched_session_owners_removes_only_other_account_markers() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session.jsonl");
+        write(
+            &path,
+            concat!(
+                r#"{"type":"user","uuid":"u1","sessionId":"s1"}"#,
+                "\n",
+                r#"{"type":"session-owner","accountUuid":"acct-old","organizationUuid":"org-old","sessionId":"s1"}"#,
+                "\n",
+                r#"{"type":"session-owner","accountUuid":"acct-new","organizationUuid":"org-new","sessionId":"s1"}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"a1","sessionId":"s1"}"#,
+                "\n",
+            ),
+        );
+
+        let modified = strip_mismatched_session_owners(&path, Some("acct-new")).unwrap();
+        assert!(modified);
+        let out = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "got: {lines:?}");
+        assert!(!out.contains("acct-old"));
+        assert!(out.contains("acct-new"));
+
+        // Second pass is a no-op.
+        assert!(!strip_mismatched_session_owners(&path, Some("acct-new")).unwrap());
+    }
+
+    #[test]
+    fn strip_mismatched_session_owners_noop_when_expected_missing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let original = "{\"type\":\"session-owner\",\"accountUuid\":\"acct-old\"}\n";
+        write(&path, original);
+        assert!(!strip_mismatched_session_owners(&path, None).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
     // -----------------------------------------------------------------------

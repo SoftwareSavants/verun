@@ -353,6 +353,7 @@ export type OutputItem =
   | { kind: "subagent"; parentToolUseId: string; item: OutputItem }
   | ({ kind: "agentProgress" } & AgentProgress)
   | { kind: "system"; text: string }
+  | { kind: "compactBoundary"; trigger?: string; preTokens?: number }
   | { kind: "errorMessage"; message: string; raw?: string }
   | {
       kind: "turnEnd";

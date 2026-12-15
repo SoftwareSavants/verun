@@ -2098,6 +2098,102 @@ pub async fn backfill_session_usage_aggregates(pool: &SqlitePool) -> Result<(), 
     write_meta(pool, SENTINEL, "done").await
 }
 
+/// One-time repair for historical Claude sessions whose `turnEnd.cost` lines
+/// stored Claude Code's cumulative `total_cost_usd` and whose `sessions.total_cost`
+/// summed those cumulative figures quadratically. Rewrites each Claude session's
+/// `turnEnd.cost` to its per-turn delta and sets `sessions.total_cost` to the
+/// true total. Guarded by an `app_meta` sentinel so it runs at most once.
+pub async fn repair_cumulative_claude_costs(pool: &SqlitePool) -> Result<(), String> {
+    const SENTINEL: &str = "claude_cumulative_cost_repair_v1";
+    if read_meta(pool, SENTINEL).await?.as_deref() == Some("done") {
+        return Ok(());
+    }
+
+    let session_ids = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM sessions WHERE agent_type = 'claude' AND total_cost > 0",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    for session_id in session_ids {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, line FROM output_lines WHERE session_id = ? AND line LIKE '%turnEnd%' ORDER BY id ASC",
+        )
+        .bind(&session_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if rows.is_empty() {
+            continue;
+        }
+
+        let mut prev_cumulative = 0.0_f64;
+        let mut repaired_total = 0.0_f64;
+        let mut updated_lines: Vec<(i64, String)> = Vec::new();
+        let mut saw_cost = false;
+
+        for (row_id, line) in rows {
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if v.get("type").and_then(|t| t.as_str()) != Some("verun_items") {
+                continue;
+            }
+            let Some(items) = v.get_mut("items").and_then(|i| i.as_array_mut()) else {
+                continue;
+            };
+            let mut line_changed = false;
+            for item in items {
+                if item.get("kind").and_then(|k| k.as_str()) != Some("turnEnd") {
+                    continue;
+                }
+                let Some(raw) = item.get("cost").and_then(|c| c.as_f64()) else {
+                    continue;
+                };
+                saw_cost = true;
+                let delta = crate::stream::cumulative_cost_delta(&mut prev_cumulative, raw);
+                repaired_total += delta;
+                if (delta - raw).abs() > 1e-12 {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("cost".to_string(), serde_json::json!(delta));
+                        line_changed = true;
+                    }
+                }
+            }
+            if line_changed {
+                if let Ok(serialized) = serde_json::to_string(&v) {
+                    updated_lines.push((row_id, serialized));
+                }
+            }
+        }
+
+        if !saw_cost {
+            continue;
+        }
+
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        for (row_id, new_line) in updated_lines {
+            sqlx::query("UPDATE output_lines SET line = ? WHERE id = ?")
+                .bind(new_line)
+                .bind(row_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        sqlx::query("UPDATE sessions SET total_cost = ? WHERE id = ?")
+            .bind(repaired_total)
+            .bind(&session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+    }
+
+    write_meta(pool, SENTINEL, "done").await
+}
+
 pub async fn get_github_cache_entry(
     pool: &SqlitePool,
     cache_key: &str,
@@ -2355,6 +2451,10 @@ pub async fn connect(app_data_dir: &std::path::Path) -> Result<SqlitePool, Strin
     let pool = SqlitePool::connect_with(opts)
         .await
         .map_err(|e| format!("Failed to connect to SQLite: {e}"))?;
+
+    if let Err(e) = repair_cumulative_claude_costs(&pool).await {
+        eprintln!("claude cumulative cost repair failed: {e}");
+    }
 
     let backfill_pool = pool.clone();
     tokio::spawn(async move {
@@ -3508,6 +3608,92 @@ pub(crate) mod tests {
         assert_eq!(session.output_tokens, 0);
         assert_eq!(session.cache_read_tokens, 0);
         assert_eq!(session.cache_write_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn repair_cumulative_claude_costs_fixes_inflated_claude_sessions_only_once() {
+        let pool = test_pool().await;
+        process_write(&pool, DbWrite::InsertProject(make_project()))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertTask(make_task("p-001")))
+            .await
+            .unwrap();
+
+        let claude_session = make_session("t-001");
+        process_write(&pool, DbWrite::CreateSession(claude_session))
+            .await
+            .unwrap();
+
+        let mut grok_session = make_session("t-001");
+        grok_session.id = "s-grok".into();
+        grok_session.agent_type = "grok".into();
+        process_write(&pool, DbWrite::CreateSession(grok_session))
+            .await
+            .unwrap();
+
+        // Simulate old buggy Claude output_lines storing cumulative total_cost_usd on each turn.
+        let claude_lines = vec![
+            (r#"{"type":"verun_items","items":[{"kind":"turnEnd","status":"completed","cost":5.81}]}"#.to_string(), 1),
+            (r#"{"type":"verun_items","items":[{"kind":"turnEnd","status":"completed","cost":6.49}]}"#.to_string(), 2),
+            (r#"{"type":"verun_items","items":[{"kind":"turnEnd","status":"completed","cost":6.82}]}"#.to_string(), 3),
+            (r#"{"type":"verun_items","items":[{"kind":"turnEnd","status":"completed","cost":7.22}]}"#.to_string(), 4),
+        ];
+        process_write(
+            &pool,
+            DbWrite::InsertOutputLines {
+                session_id: "s-001".into(),
+                lines: claude_lines,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Grok reports per-turn costs — must remain untouched.
+        let grok_lines = vec![
+            (r#"{"type":"verun_items","items":[{"kind":"turnEnd","status":"completed","cost":0.50}]}"#.to_string(), 1),
+            (r#"{"type":"verun_items","items":[{"kind":"turnEnd","status":"completed","cost":0.75}]}"#.to_string(), 2),
+        ];
+        process_write(
+            &pool,
+            DbWrite::InsertOutputLines {
+                session_id: "s-grok".into(),
+                lines: grok_lines,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Before repair: Claude total_cost was summed quadratically to 26.34.
+        let before = get_session(&pool, "s-001").await.unwrap().unwrap();
+        assert!((before.total_cost - 26.34).abs() < 1e-6);
+
+        repair_cumulative_claude_costs(&pool).await.unwrap();
+
+        let after = get_session(&pool, "s-001").await.unwrap().unwrap();
+        assert!(
+            (after.total_cost - 7.22).abs() < 1e-6,
+            "expected repaired total_cost 7.22, got {}",
+            after.total_cost
+        );
+        let repaired_lines = get_output_lines(&pool, "s-001", None, None).await.unwrap();
+        let deltas: Vec<f64> = repaired_lines
+            .iter()
+            .map(|l| usage_delta_from_output_line(&l.line).total_cost)
+            .collect();
+        assert!((deltas[0] - 5.81).abs() < 1e-6, "got {deltas:?}");
+        assert!((deltas[1] - 0.68).abs() < 1e-6, "got {deltas:?}");
+        assert!((deltas[2] - 0.33).abs() < 1e-6, "got {deltas:?}");
+        assert!((deltas[3] - 0.40).abs() < 1e-6, "got {deltas:?}");
+
+        // Non-Claude session untouched.
+        let grok_after = get_session(&pool, "s-grok").await.unwrap().unwrap();
+        assert!((grok_after.total_cost - 1.25).abs() < 1e-6);
+
+        // Running again is a no-op (sentinel guards against re-diffing deltas).
+        repair_cumulative_claude_costs(&pool).await.unwrap();
+        let after_second = get_session(&pool, "s-001").await.unwrap().unwrap();
+        assert!((after_second.total_cost - 7.22).abs() < 1e-6);
     }
 
     #[tokio::test]

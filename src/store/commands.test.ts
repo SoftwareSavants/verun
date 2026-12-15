@@ -140,3 +140,57 @@ describe('dropTaskSkills', () => {
     expect(getSkills(ctx('task-1')).some(s => s.name === 'coarse-only')).toBe(true)
   })
 })
+
+describe('UI slash commands and dynamic CLI commands', () => {
+  beforeEach(() => {
+    listAgentSkills.mockReset()
+  })
+
+  test('includes Claude slash commands like compact, context, cost, fork, model, rename, copy, mcp', async () => {
+    const { filterCommands } = await freshModule()
+    const cmds = filterCommands('/', { ...ctx('task-1'), sessionId: 's1' })
+    const byName = new Map(cmds.map(c => [c.name, c]))
+    expect(byName.get('compact')?.category).toBe('cli')
+    expect(byName.get('fork')?.category).toBe('app')
+    expect(byName.get('context')?.category).toBe('app')
+    expect(byName.get('cost')?.category).toBe('app')
+    expect(byName.get('model')?.category).toBe('app')
+    expect(byName.get('think')?.category).toBe('app')
+    expect(byName.get('fast')?.category).toBe('app')
+    expect(byName.get('rename')?.category).toBe('app')
+    expect(byName.get('mcp')?.category).toBe('app')
+    expect(byName.get('copy')?.category).toBe('app')
+  })
+
+  test('hides Claude-only commands on non-Claude agents', async () => {
+    const { filterCommands } = await freshModule()
+    const cmds = filterCommands('/', { agentKind: 'codex', projectRoot: '/repo', sessionId: 's2' })
+    const names = new Set(cmds.map(c => c.name))
+    expect(names.has('compact')).toBe(false)
+    expect(names.has('context')).toBe(false)
+    expect(names.has('mcp')).toBe(false)
+    expect(names.has('cost')).toBe(true)
+    expect(names.has('clear')).toBe(true)
+    expect(names.has('rename')).toBe(true)
+    expect(names.has('copy')).toBe(true)
+  })
+
+  test('merges dynamic CLI commands from system:init while excluding TUI-only and app-owned overrides', async () => {
+    const { filterCommands, setSessionCliCommands } = await freshModule()
+    setSessionCliCommands('s1', ['init', 'review', 'fork', 'compact', 'login', 'theme', 'vim', 'exit'])
+    const cmds = filterCommands('/', { ...ctx('task-1'), sessionId: 's1' })
+    const byName = new Map(cmds.map(c => [c.name, c]))
+    expect(byName.get('init')?.category).toBe('cli')
+    expect(byName.get('review')?.category).toBe('cli')
+    // Verun app command /fork must win and never be duplicated
+    expect(cmds.filter(c => c.name === 'fork')).toHaveLength(1)
+    expect(byName.get('fork')?.category).toBe('app')
+    // /compact must not be duplicated
+    expect(cmds.filter(c => c.name === 'compact')).toHaveLength(1)
+    // TUI-only interactive commands must be filtered out
+    expect(byName.has('login')).toBe(false)
+    expect(byName.has('theme')).toBe(false)
+    expect(byName.has('vim')).toBe(false)
+    expect(byName.has('exit')).toBe(false)
+  })
+})

@@ -83,6 +83,15 @@ pub enum OutputItem {
     #[serde(rename_all = "camelCase")]
     System { text: String },
 
+    /// Conversation compaction boundary emitted by Claude Code (`system.compact_boundary`).
+    #[serde(rename_all = "camelCase")]
+    CompactBoundary {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+    },
+
     /// Provider error (API failure, auth, overload, prompt-too-long, etc.).
     /// Carries the human message plus the raw source JSON so the frontend
     /// can show a persistent retry banner with an expandable details panel.
@@ -562,11 +571,30 @@ fn parse_sdk_event_value(v: &serde_json::Value) -> Vec<OutputItem> {
         "user" => parse_user_message(v),
 
         // -- System messages --
-        // `system.init` gives us the resume id (extracted in stream_and_capture);
-        // other system subtypes are silently ignored.
-        "system" => AgentProgress::from_task_event(v)
-            .map(|p| vec![OutputItem::AgentProgress(p)])
-            .unwrap_or_default(),
+        // `system.init` gives us the resume id + slash_commands (extracted in stream_and_capture);
+        // `system.compact_boundary` marks a completed conversation compaction;
+        // task events emit AgentProgress; other system subtypes are silently ignored.
+        "system" => {
+            if v.get("subtype").and_then(|s| s.as_str()) == Some("compact_boundary") {
+                let meta = v.get("compact_metadata").or_else(|| v.get("compactMetadata"));
+                let trigger = meta
+                    .and_then(|m| m.get("trigger"))
+                    .and_then(|t| t.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let pre_tokens = meta
+                    .and_then(|m| m.get("pre_tokens").or_else(|| m.get("preTokens")))
+                    .and_then(|n| n.as_u64());
+                vec![OutputItem::CompactBoundary {
+                    trigger,
+                    pre_tokens,
+                }]
+            } else {
+                AgentProgress::from_task_event(v)
+                    .map(|p| vec![OutputItem::AgentProgress(p)])
+                    .unwrap_or_default()
+            }
+        }
 
         // -- Result (turn completed) --
         // Text is already delivered via stream_event deltas; skip result.result to avoid duplication.
@@ -1817,6 +1845,83 @@ fn process_github_remote_invalidation(
 /// the session's account. It holds the transcript. Only Claude sessions read it.
 ///
 /// `account_key` is the session's `accounts::account_key`. The rate limits the
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSlashCommandsEvent {
+    pub session_id: String,
+    pub commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactingEvent {
+    pub session_id: String,
+    pub compacting: bool,
+}
+
+/// Extract CLI-advertised slash command names from a Claude `system.init` frame.
+/// Leading slashes are stripped and empty strings dropped.
+pub fn extract_slash_commands(v: &serde_json::Value) -> Option<Vec<String>> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("system")
+        || v.get("subtype").and_then(|s| s.as_str()) != Some("init")
+    {
+        return None;
+    }
+    let arr = v.get("slash_commands").and_then(|c| c.as_array())?;
+    let cmds: Vec<String> = arr
+        .iter()
+        .filter_map(|item| item.as_str())
+        .map(|s| s.trim().trim_start_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    Some(cmds)
+}
+
+/// Extract compacting status transitions from Claude `system.status` frames:
+/// `Some(true)` when `status == "compacting"`, `Some(false)` when cleared.
+pub fn extract_compacting_status(v: &serde_json::Value) -> Option<bool> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("system")
+        || v.get("subtype").and_then(|s| s.as_str()) != Some("status")
+    {
+        return None;
+    }
+    Some(v.get("status").and_then(|s| s.as_str()) == Some("compacting"))
+}
+
+/// Convert Claude Code's cumulative `result.total_cost_usd` into a per-turn
+/// delta while updating `prev_cumulative`.
+///
+/// - `raw >= *prev_cumulative`: normal monotonic progression → `raw - *prev_cumulative`.
+/// - `raw < *prev_cumulative`:
+///   - `raw < *prev_cumulative * 0.5`: counter restarted from 0 (e.g. older CLI
+///     without `cost-state` persistence across `--resume`) → `raw`.
+///   - otherwise: minor `cost-state` rollback/reconciliation on resume → `0.0`
+///     (never double-count the prior cumulative total).
+pub fn cumulative_cost_delta(prev_cumulative: &mut f64, raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    let prev = if prev_cumulative.is_finite() && *prev_cumulative > 0.0 {
+        *prev_cumulative
+    } else {
+        0.0
+    };
+    let delta = if raw >= prev {
+        raw - prev
+    } else if raw < prev * 0.5 {
+        raw
+    } else {
+        0.0
+    };
+    *prev_cumulative = raw;
+    delta
+}
+
+/// Read NDJSON lines from `stdout` (pipe or detached shim), parse them into
+/// structured `OutputItem`s, batch & emit via `session-output`, persist to DB,
+/// and return the final error if any. `account_key` identifies the account this
+/// stream belongs to (`accounts::account_key`); any rate-limit event this
 /// stream reports are tagged with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_and_capture(
@@ -1837,8 +1942,15 @@ pub async fn stream_and_capture(
     account_key: String,
     ack_offset_out: Arc<AtomicU64>,
     detached: Arc<AtomicBool>,
+    initial_cumulative_cost: f64,
 ) -> StreamResult {
-    let claims = (agent.kind() == crate::agent::AgentKind::Claude)
+    let is_claude = agent.kind() == crate::agent::AgentKind::Claude;
+    let mut prev_cumulative_cost = if initial_cumulative_cost.is_finite() && initial_cumulative_cost > 0.0 {
+        initial_cumulative_cost
+    } else {
+        0.0
+    };
+    let claims = is_claude
         .then(|| crate::transcript_source::for_session(&app, &session_id)).flatten();
     let mut claude_message = None;
     // Whether a session asked to run in auto mode started a turn without it.
@@ -2036,6 +2148,15 @@ pub async fn stream_and_capture(
                                     McpServersEvent { session_id: session_id.clone(), servers },
                                 );
                             }
+                            if let Some(commands) = extract_slash_commands(&v) {
+                                let _ = app.emit(
+                                    "session-slash-commands",
+                                    SessionSlashCommandsEvent {
+                                        session_id: session_id.clone(),
+                                        commands,
+                                    },
+                                );
+                            }
                             let base_mode =
                                 agent.base_permission_mode(TrustLevel::from_atomic(&trust_level));
                             if let Some(mode) = auto_mode_watch.observe(&v, base_mode) {
@@ -2045,6 +2166,16 @@ pub async fn stream_and_capture(
                                     Some(format!("the turn started in the {mode} permission mode")),
                                 );
                             }
+                        }
+
+                        if let Some(compacting) = extract_compacting_status(&v) {
+                            let _ = app.emit(
+                                "session-compacting",
+                                SessionCompactingEvent {
+                                    session_id: session_id.clone(),
+                                    compacting,
+                                },
+                            );
                         }
 
                         // Extract the resume session id via the agent's own logic
@@ -2082,7 +2213,14 @@ pub async fn stream_and_capture(
                         }
 
                         // Parse NDJSON into structured items (already have Value — no re-parse)
-                        let items = if display_owned { parse_sdk_event_value(&v) } else { Vec::new() };
+                        let mut items = if display_owned { parse_sdk_event_value(&v) } else { Vec::new() };
+                        if is_claude {
+                            for item in &mut items {
+                                if let OutputItem::TurnEnd { cost: Some(raw), .. } = item {
+                                    *raw = cumulative_cost_delta(&mut prev_cumulative_cost, *raw);
+                                }
+                            }
+                        }
 
                         let mut is_turn_end = false;
                         for item in &items {
@@ -2109,6 +2247,15 @@ pub async fn stream_and_capture(
                                 let _ = db_tx
                                     .send(DbWrite::InsertScheduledWakeup(w))
                                     .await;
+                            }
+                            if matches!(item, OutputItem::CompactBoundary { .. }) {
+                                let _ = app.emit(
+                                    "session-compacting",
+                                    SessionCompactingEvent {
+                                        session_id: session_id.clone(),
+                                        compacting: false,
+                                    },
+                                );
                             }
                             if let OutputItem::TurnEnd { error: ref err, .. } = item {
                                 is_turn_end = true;
@@ -2315,6 +2462,15 @@ pub async fn stream_and_capture_rpc(
                                     GitHubRemoteInvalidatedEvent {
                                         task_id: task_id.clone(),
                                         scopes,
+                                    },
+                                );
+                            }
+                            if matches!(item, OutputItem::CompactBoundary { .. }) {
+                                let _ = app.emit(
+                                    "session-compacting",
+                                    SessionCompactingEvent {
+                                        session_id: session_id.clone(),
+                                        compacting: false,
                                     },
                                 );
                             }
@@ -4875,5 +5031,82 @@ mod tests {
         assert_eq!(only["response"]["response"], deny);
         assert!(switch.is_none());
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn cumulative_cost_delta_computes_per_turn_deltas_and_handles_resumes() {
+        let mut prev = 0.0;
+        let raw_turns = [5.81, 6.49, 6.82, 7.22];
+        let deltas: Vec<f64> = raw_turns
+            .iter()
+            .map(|&r| cumulative_cost_delta(&mut prev, r))
+            .collect();
+        let sum: f64 = deltas.iter().sum();
+        assert!((deltas[0] - 5.81).abs() < 1e-6, "got {deltas:?}");
+        assert!((deltas[1] - 0.68).abs() < 1e-6, "got {deltas:?}");
+        assert!((deltas[2] - 0.33).abs() < 1e-6, "got {deltas:?}");
+        assert!((deltas[3] - 0.40).abs() < 1e-6, "got {deltas:?}");
+        assert!((sum - 7.22).abs() < 1e-6, "sum={sum}");
+
+        // Resumed session seeded from prior total_cost (7.22): next turn is 7.50 -> +0.28.
+        let mut resumed_prev = 7.22;
+        assert!((cumulative_cost_delta(&mut resumed_prev, 7.50) - 0.28).abs() < 1e-6);
+
+        // Minor cost-state rollback on resume (843.56 -> 713.14 -> 714.00):
+        // must not double-count $713 as a single turn delta!
+        let mut rollback_prev = 843.56;
+        assert!((cumulative_cost_delta(&mut rollback_prev, 713.14) - 0.0).abs() < 1e-6);
+        assert!((cumulative_cost_delta(&mut rollback_prev, 714.00) - 0.86).abs() < 1e-6);
+
+        // Fresh counter after reset/older CLI (15.86 -> 0.45 -> 0.90):
+        let mut reset_prev = 15.86;
+        assert!((cumulative_cost_delta(&mut reset_prev, 0.45) - 0.45).abs() < 1e-6);
+        assert!((cumulative_cost_delta(&mut reset_prev, 0.90) - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_compact_boundary_system_event() {
+        let line = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":142500}}"#;
+        let items = parse_sdk_event(line);
+        assert_eq!(items.len(), 1, "got {items:?}");
+        match &items[0] {
+            OutputItem::CompactBoundary { trigger, pre_tokens } => {
+                assert_eq!(trigger.as_deref(), Some("manual"));
+                assert_eq!(*pre_tokens, Some(142500));
+            }
+            other => panic!("expected CompactBoundary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_slash_commands_from_system_init() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"system","subtype":"init","slash_commands":["/compact","init","review",""]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_slash_commands(&v),
+            Some(vec![
+                "compact".to_string(),
+                "init".to_string(),
+                "review".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_compacting_status_from_system_status() {
+        let start: serde_json::Value =
+            serde_json::from_str(r#"{"type":"system","subtype":"status","status":"compacting"}"#)
+                .unwrap();
+        assert_eq!(extract_compacting_status(&start), Some(true));
+
+        let done: serde_json::Value =
+            serde_json::from_str(r#"{"type":"system","subtype":"status","status":null}"#).unwrap();
+        assert_eq!(extract_compacting_status(&done), Some(false));
+
+        let other: serde_json::Value =
+            serde_json::from_str(r#"{"type":"system","subtype":"init"}"#).unwrap();
+        assert_eq!(extract_compacting_status(&other), None);
     }
 }

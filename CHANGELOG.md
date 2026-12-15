@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- UI-mode slash commands: added `/compact` (with live compacting status and compacted boundary divider), `/context`, `/cost`, `/fork` (using Verun's in-task fork), `/model`, `/think`, `/fast`, `/rename`, `/mcp`, and `/copy`, plus dynamic Claude CLI slash commands from `system:init` with TUI-only filtering
+- Claude session cost calculation now computes per-turn deltas from Claude Code's cumulative `total_cost_usd` (across turns, `--resume`, and live-update reattaches) with a one-time SQLite repair pass for previously inflated Claude sessions
+- Terminal mode on added Claude accounts now strips stale `session-owner` transcript markers during cross-account forks/continues and repairs existing mismatched markers before `claude --resume`, preventing Claude's "This session belongs to another account" dialog
 - Reveal in Finder now reveals and highlights files and folders in Finder (`open -R` on macOS, `explorer /select,` on Windows, parent dir on Linux) instead of opening files in their default application
 
 ## 0.22.0 - 2026-12-14

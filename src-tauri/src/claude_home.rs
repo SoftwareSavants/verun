@@ -94,6 +94,18 @@ impl ClaudeHome {
     pub fn session_path(&self, cwd: &Path, session_id: &str) -> PathBuf {
         transcript_in(&self.projects_dir(cwd), session_id)
     }
+
+    /// Read `oauthAccount.accountUuid` from this home's `.claude.json`, if
+    /// present. Blocking file I/O — call from `spawn_blocking` in async code.
+    pub fn read_account_uuid(&self) -> Option<String> {
+        let raw = std::fs::read_to_string(&self.config_json).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        v.get("oauthAccount")?
+            .get("accountUuid")?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    }
 }
 
 /// The transcript of Claude session `session_id` inside `projects_dir`, a
@@ -230,6 +242,19 @@ mod tests {
     fn encode_cwd_replaces_slashes_and_dots() {
         let p = Path::new("/Users/me/Project.X");
         assert_eq!(encode_cwd(p), "-Users-me-Project-X");
+    }
+
+    #[test]
+    fn read_account_uuid_extracts_oauth_account_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = ClaudeHome::for_config_dir(dir.path());
+        assert_eq!(home.read_account_uuid(), None);
+        std::fs::write(
+            home.config_json(),
+            r#"{"oauthAccount":{"accountUuid":"4042d835-6b12","emailAddress":"dev@example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(home.read_account_uuid().as_deref(), Some("4042d835-6b12"));
     }
 
     #[test]
