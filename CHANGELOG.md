@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.0 - 2026-12-15
 
 - Context-aware right-click menus across the app: web links now offer **Open Link**, **Copy Link**, and **Copy Text**; markdown file links offer **Open File**, **Reveal in Finder**, and **Copy Path**; code blocks offer **Copy Code**; messages offer **Copy Message**; inputs, chat composers, and terminals offer **Cut / Copy / Paste / Select All** (plus **Find…** and **Clear** in terminals); fixed double context menus when a component already handles right-click
 - Sidebar Recent view now updates task names reactively when renamed after task list refreshes or creations (`renderTaskRow` tracks `ForById`'s live task accessor instead of a stale mount-time snapshot)
