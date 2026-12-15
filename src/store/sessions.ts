@@ -628,9 +628,10 @@ export async function initSessionListeners() {
     const { sessionId, status, error } = event.payload
         setSessions(s => s.id === sessionId, 'status', status)
     setSessions(s => s.id === sessionId, 'error', status === 'error' ? error : undefined)
-    // Clear pending approvals when session stops running
+    // Clear pending approvals and compacting indicator when session stops running
     if (clearsPendingApprovals(status)) {
       setPendingApprovals(produce(store => { delete store[sessionId] }))
+      setSessionCompacting(produce(store => { delete store[sessionId] }))
     }
     // Drain armed steps on idle — but only if this idle didn't come from an
     // abort that's still graceful-shutting-down. Spawning a new `--resume`
@@ -726,6 +727,8 @@ export async function initSessionListeners() {
     setPendingApprovals(produce(store => { delete store[sessionId] }))
     setSessionCosts(produce(store => { delete store[sessionId] }))
     setSessionTokens(produce(store => { delete store[sessionId] }))
+    setSessionCompacting(produce(store => { delete store[sessionId] }))
+    clearSessionCliCommands(sessionId)
     loadedSessionOutputs.delete(sessionId)
     outputPageState.delete(sessionId)
     clearSteps(sessionId)

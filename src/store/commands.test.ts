@@ -193,4 +193,11 @@ describe('UI slash commands and dynamic CLI commands', () => {
     expect(byName.has('vim')).toBe(false)
     expect(byName.has('exit')).toBe(false)
   })
+
+  test('APP_COMMANDS app entries stay in sync with isAppCommandName', async () => {
+    const { APP_COMMANDS, isAppCommandName } = await freshModule()
+    for (const cmd of APP_COMMANDS) {
+      expect(isAppCommandName(cmd.name)).toBe(cmd.category === 'app')
+    }
+  })
 })

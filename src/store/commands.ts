@@ -1,6 +1,7 @@
 import { createSignal } from 'solid-js'
 import type { AgentSkill, AgentType } from '../types'
 import * as ipc from '../lib/ipc'
+import { isAppSlashCommand } from '../lib/slashCommands'
 
 export interface Command {
   name: string
@@ -49,10 +50,6 @@ export const APP_COMMANDS: Command[] = [
   { name: 'new-session', description: 'Create a new session on the current task', category: 'app' },
   { name: 'btw', description: 'Ask an ephemeral side question (not added to history)', category: 'app', takesArgs: true },
 ]
-
-const APP_COMMAND_NAMES = new Set(
-  APP_COMMANDS.filter(c => c.category === 'app').map(c => c.name),
-)
 
 const BUILTIN_NAMES = new Set(APP_COMMANDS.map(c => c.name))
 
@@ -118,9 +115,7 @@ const KNOWN_CLI_DESCRIPTIONS: Record<string, string> = {
   'security-review': 'Run a security review of pending changes',
 }
 
-export function isAppCommandName(name: string): boolean {
-  return APP_COMMAND_NAMES.has(name.toLowerCase())
-}
+export const isAppCommandName = isAppSlashCommand
 
 const byKey = new Map<string, AgentSkill[]>()
 const byTask = new Map<string, AgentSkill[]>()
