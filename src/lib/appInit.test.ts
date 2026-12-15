@@ -43,6 +43,7 @@ vi.mock('./ipc', () => ({ reloadEnvPath: vi.fn(() => Promise.resolve()), listPro
 vi.mock('../store/accounts', () => ({ initAccountListeners: mocks.initAccountListeners, loadAccounts: mocks.loadAccounts }))
 vi.mock('../store/ui', () => ({
   addToast: vi.fn(),
+  selectedTaskId: vi.fn(() => null),
   setSelectedTaskId: vi.fn(),
   setSelectedProjectId: vi.fn(),
   setPendingSessionNav: vi.fn(),
@@ -73,7 +74,7 @@ vi.mock('../store/problems', () => ({ initProblemsListener: vi.fn() }))
 vi.mock('../store/voice', () => ({ initVoice: mocks.initVoice }))
 vi.mock('../store/tasks', () => ({ loadTasks: vi.fn(() => Promise.resolve()), taskById: vi.fn() }))
 
-import { initListeners, loadInitialData } from './appInit'
+import { initListeners, loadInitialData, installContextMenu } from './appInit'
 
 beforeEach(() => {
   mocks.initAccountListeners.mockClear()
@@ -191,5 +192,29 @@ describe('the window capability', () => {
       'core:window:allow-show',
       'core:window:allow-set-focus',
     ]))
+  })
+})
+
+describe('installContextMenu', () => {
+  test('populates Open Link / Copy Link when right-clicking an anchor', () => {
+    const setPos = vi.fn()
+    const cleanup = installContextMenu(setPos)
+    const a = document.createElement('a')
+    a.href = 'https://example.com/demo'
+    a.textContent = 'Demo'
+    document.body.appendChild(a)
+    try {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 20 })
+      a.dispatchEvent(ev)
+      expect(ev.defaultPrevented).toBe(true)
+      expect(setPos).toHaveBeenCalledTimes(1)
+      const menu = setPos.mock.calls[0][0]
+      expect(menu).not.toBeNull()
+      const labels = menu.items.filter((i: { label?: string }) => 'label' in i).map((i: { label: string }) => i.label)
+      expect(labels).toEqual(['Open Link', 'Copy Link', 'Copy Text'])
+    } finally {
+      cleanup()
+      a.remove()
+    }
   })
 })

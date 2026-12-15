@@ -18,6 +18,11 @@ import { initSetupListeners } from '../store/setup'
 import { initResourceMonitor } from '../store/resource-monitor'
 import { initProblemsListener } from '../store/problems'
 import { initVoice } from '../store/voice'
+import {
+  defaultGlobalContextMenuDeps,
+  resolveGlobalContextMenu,
+  type GlobalContextMenuState,
+} from './globalContextMenu'
 import { loadTasks, taskById } from '../store/tasks'
 import { loadSessions } from '../store/sessions'
 import { refreshTaskGit } from '../store/git'
@@ -167,18 +172,32 @@ export async function checkCli() {
   }
 }
 
-/** Install custom context menu (replaces default right-click with selection menu) */
+/** Install custom context menu (links, file links, code blocks, inputs, selections) */
 export function installContextMenu(
-  setPos: (v: { x: number; y: number; text: string } | null) => void,
-) {
-  document.addEventListener('contextmenu', (e) => {
-    const target = e.target as HTMLElement
-    if (target.closest('[data-context-menu]') || target.closest('.cm-editor') || target.closest('.code-editor-wrapper')) return
+  setPos: (v: GlobalContextMenuState | null) => void,
+): () => void {
+  const deps = defaultGlobalContextMenuDeps()
+  const onContextMenu = (e: MouseEvent) => {
+    const target = e.target as HTMLElement | null
+    if (!target || e.defaultPrevented) return
+    if (
+      target.closest('[data-context-menu]') ||
+      target.closest('.cm-editor') ||
+      target.closest('.code-editor-wrapper')
+    ) {
+      return
+    }
+    const menu = resolveGlobalContextMenu(e, deps)
     e.preventDefault()
-    const selection = window.getSelection()?.toString().trim()
-    setPos(selection ? { x: e.clientX, y: e.clientY, text: selection } : null)
-  })
-  document.addEventListener('click', () => setPos(null))
+    setPos(menu)
+  }
+  const onClick = () => setPos(null)
+  document.addEventListener('contextmenu', onContextMenu)
+  document.addEventListener('click', onClick)
+  return () => {
+    document.removeEventListener('contextmenu', onContextMenu)
+    document.removeEventListener('click', onClick)
+  }
 }
 
 // ---------------------------------------------------------------------------

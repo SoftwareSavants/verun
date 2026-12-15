@@ -14,6 +14,8 @@ import { getXtermTheme, getXtermFontConfig, subscribeXtermToAppearance } from '.
 import { createFileLinkProvider } from '../lib/terminalFileLinks'
 import { openTerminalFile } from '../lib/openTerminalFile'
 import { terminalPasteText } from '../lib/terminalMode'
+import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { Copy, ClipboardPaste, Search, CheckSquare, Trash2 } from 'lucide-solid'
 import '@xterm/xterm/css/xterm.css'
 
 /**
@@ -432,6 +434,65 @@ export const ShellTerminal: Component<Props> = (props) => {
     unsubLifecycle?.()
   })
 
+  const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number } | null>(null)
+  const mod = isMac ? '⌘' : 'Ctrl+'
+
+  const terminalMenuItems = (): ContextMenuItem[] => {
+    const term = getXtermEntry(props.terminalId)?.term
+    const selection = term?.getSelection() ?? ''
+    const stopped = !!props.isStopped?.()
+    return [
+      {
+        label: 'Copy',
+        icon: Copy,
+        shortcut: `${mod}C`,
+        disabled: !selection,
+        action: () => {
+          if (selection) void navigator.clipboard.writeText(selection).catch(() => {})
+          term?.focus()
+        },
+      },
+      {
+        label: 'Paste',
+        icon: ClipboardPaste,
+        shortcut: `${mod}V`,
+        disabled: stopped || !term,
+        action: () => {
+          if (!term || stopped) return
+          void ipc.readClipboardPaste()
+            .then((clip) => term.paste(terminalPasteText(clip)))
+            .catch(() => {})
+          term.focus()
+        },
+      },
+      { separator: true },
+      {
+        label: 'Find…',
+        icon: Search,
+        shortcut: `${mod}F`,
+        action: () => toggleSearch(),
+      },
+      {
+        label: 'Select All',
+        icon: CheckSquare,
+        disabled: !term,
+        action: () => {
+          term?.selectAll()
+          term?.focus()
+        },
+      },
+      {
+        label: 'Clear',
+        icon: Trash2,
+        disabled: stopped || !term,
+        action: () => {
+          term?.clear()
+          term?.focus()
+        },
+      },
+    ]
+  }
+
   return (
     <div ref={containerRef} class="w-full h-full relative">
       <Show when={showSearch()}>
@@ -481,6 +542,17 @@ export const ShellTerminal: Component<Props> = (props) => {
         ref={terminalRef}
         class="w-full h-full shell-terminal"
         style={{ "background-color": "var(--surface-0)", cursor: "default" }}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          setContextMenu({ x: e.clientX, y: e.clientY })
+        }}
+      />
+      <ContextMenu
+        open={!!contextMenu()}
+        pos={contextMenu() ?? undefined}
+        items={terminalMenuItems()}
+        onClose={() => setContextMenu(null)}
+        minWidth="min-w-44"
       />
     </div>
   )

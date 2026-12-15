@@ -18,6 +18,7 @@ import { NewTaskView } from './NewTaskView'
 import { ConfirmDialog } from './ConfirmDialog'
 import { ToastContainer } from './ToastContainer'
 import { SelectionMenu } from './SelectionMenu'
+import type { GlobalContextMenuState } from '../lib/globalContextMenu'
 import { TaskModelPickerHost } from './TaskModelPickerHost'
 import { WindowDialogs } from './WindowDialogs'
 import * as ipc from '../lib/ipc'
@@ -25,7 +26,7 @@ import * as ipc from '../lib/ipc'
 export const TaskWindowShell: Component = () => {
   const ctx = useWindowContext()
   const [showNewTask, setShowNewTask] = createSignal(!ctx.taskId && !!ctx.projectId)
-  const [selMenu, setSelMenu] = createSignal<{ x: number; y: number; text: string } | null>(null)
+  const [selMenu, setSelMenu] = createSignal<GlobalContextMenuState | null>(null)
   const [showSetupCloseConfirm, setShowSetupCloseConfirm] = createSignal(false)
 
   // Set selection eagerly so TaskPanel renders the right task immediately

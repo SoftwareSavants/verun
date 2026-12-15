@@ -6,6 +6,7 @@ import { Layout } from './components/Layout'
 import { TaskWindowShell } from './components/TaskWindowShell'
 import { VoiceHudWindow } from './components/VoiceHud'
 import { SelectionMenu } from './components/SelectionMenu'
+import type { GlobalContextMenuState } from './lib/globalContextMenu'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import { WindowDialogs } from './components/WindowDialogs'
 import { ToastContainer } from './components/ToastContainer'
@@ -22,7 +23,7 @@ import { runConfiguredGc } from './store/storage'
 const ctx = parseWindowContext()
 
 const MainApp: Component = () => {
-  const [selMenu, setSelMenu] = createSignal<{ x: number; y: number; text: string } | null>(null)
+  const [selMenu, setSelMenu] = createSignal<GlobalContextMenuState | null>(null)
 
   onMount(async () => {
     initTheme()

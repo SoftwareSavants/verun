@@ -1,4 +1,8 @@
-import { Component, createEffect, on, onCleanup, onMount } from 'solid-js'
+import { Component, createEffect, createSignal, on, onCleanup, onMount } from 'solid-js'
+import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { Scissors, Copy, ClipboardPaste, CheckSquare } from 'lucide-solid'
+import { isMac } from '../lib/platform'
+import * as ipc from '../lib/ipc'
 import {
   Decoration,
   EditorView,
@@ -829,5 +833,96 @@ export const ComposerEditor: Component<Props> = (props) => {
     view = undefined
   })
 
-  return <div ref={hostEl} class="w-full min-w-0 composer-editor" />
+  const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number } | null>(null)
+  const mod = isMac ? '⌘' : 'Ctrl+'
+
+  const composerMenuItems = (): ContextMenuItem[] => {
+    const sel = view?.state.selection.main
+    const hasSelection = !!sel && !sel.empty
+    const editable = props.editable !== false
+    return [
+      {
+        label: 'Cut',
+        icon: Scissors,
+        shortcut: `${mod}X`,
+        disabled: !hasSelection || !editable,
+        action: () => {
+          if (!view || !sel || sel.empty) return
+          const text = view.state.sliceDoc(sel.from, sel.to)
+          void navigator.clipboard.writeText(text).catch(() => {})
+          view.dispatch({ changes: { from: sel.from, to: sel.to, insert: '' }, userEvent: 'delete.cut' })
+          view.focus()
+        },
+      },
+      {
+        label: 'Copy',
+        icon: Copy,
+        shortcut: `${mod}C`,
+        disabled: !hasSelection,
+        action: () => {
+          if (!view || !sel || sel.empty) return
+          const text = view.state.sliceDoc(sel.from, sel.to)
+          void navigator.clipboard.writeText(text).catch(() => {})
+          view.focus()
+        },
+      },
+      {
+        label: 'Paste',
+        icon: ClipboardPaste,
+        shortcut: `${mod}V`,
+        disabled: !editable,
+        action: () => {
+          if (!view || !editable) return
+          const targetView = view
+          void navigator.clipboard.readText()
+            .catch(() => ipc.readClipboard())
+            .then((raw) => {
+              if (!raw) return
+              const insert = normalizeNewlines(raw)
+              const cur = targetView.state.selection.main
+              targetView.dispatch({
+                changes: { from: cur.from, to: cur.to, insert },
+                selection: { anchor: cur.from + insert.length },
+                scrollIntoView: true,
+                userEvent: 'input.paste',
+              })
+              targetView.focus()
+            })
+            .catch(() => {})
+        },
+      },
+      { separator: true },
+      {
+        label: 'Select All',
+        icon: CheckSquare,
+        shortcut: `${mod}A`,
+        disabled: !view || view.state.doc.length === 0,
+        action: () => {
+          if (!view) return
+          view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } })
+          view.focus()
+        },
+      },
+    ]
+  }
+
+  return (
+    <>
+      <div
+        ref={hostEl}
+        class="w-full min-w-0 composer-editor"
+        onContextMenu={(e) => {
+          e.preventDefault()
+          setContextMenu({ x: e.clientX, y: e.clientY })
+        }}
+      />
+      <ContextMenu
+        open={!!contextMenu()}
+        pos={contextMenu() ?? undefined}
+        items={composerMenuItems()}
+        onClose={() => setContextMenu(null)}
+        minWidth="min-w-40"
+      />
+    </>
+  )
 }

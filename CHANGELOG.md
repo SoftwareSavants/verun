@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Context-aware right-click menus across the app: web links now offer **Open Link**, **Copy Link**, and **Copy Text**; markdown file links offer **Open File**, **Reveal in Finder**, and **Copy Path**; code blocks offer **Copy Code**; messages offer **Copy Message**; inputs, chat composers, and terminals offer **Cut / Copy / Paste / Select All** (plus **Find…** and **Clear** in terminals); fixed double context menus when a component already handles right-click
 - Sidebar Recent view now updates task names reactively when renamed after task list refreshes or creations (`renderTaskRow` tracks `ForById`'s live task accessor instead of a stale mount-time snapshot)
 - UI-mode slash commands: added `/compact` (with live compacting status and compacted boundary divider), `/context`, `/cost`, `/fork` (using Verun's in-task fork), `/model`, `/think`, `/fast`, `/rename`, `/mcp`, and `/copy`, plus dynamic Claude CLI slash commands from `system:init` with TUI-only filtering
 - Claude session cost calculation now computes per-turn deltas from Claude Code's cumulative `total_cost_usd` (across turns, `--resume`, and live-update reattaches) with a one-time SQLite repair pass for previously inflated Claude sessions
