@@ -158,7 +158,7 @@ export const FileTree: Component<Props> = (props) => {
   const handleRevealInFinder = () => {
     const menu = contextMenu()
     if (!menu) return
-    ipc.openInFinder(getFullPath(menu.entry.relativePath))
+    ipc.revealInFinder(getFullPath(menu.entry.relativePath))
     setContextMenu(null)
   }
 

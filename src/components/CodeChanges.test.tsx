@@ -24,6 +24,7 @@ vi.mock('../lib/ipc', () => ({
   getCommitFiles: vi.fn().mockResolvedValue({ files: [], stats: [], totalInsertions: 0, totalDeletions: 0 }),
   openInApp: vi.fn(),
   openInFinder: vi.fn(),
+  revealInFinder: vi.fn(),
   gitStage: gitStageMock,
   gitUnstage: gitUnstageMock,
   gitDiscard: gitDiscardMock,

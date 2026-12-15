@@ -51,8 +51,11 @@ describe('ipc', () => {
     expect(typeof ipc.getGithubWorkflowLog).toBe('function')
   })
 
-  test('utility functions are exported', () => {
+  test('utility functions are exported', async () => {
     expect(typeof ipc.openInFinder).toBe('function')
+    expect(typeof ipc.revealInFinder).toBe('function')
+    await ipc.revealInFinder('/tmp/repo/src/App.tsx')
+    expect(invoke).toHaveBeenCalledWith('open_in_finder', { path: '/tmp/repo/src/App.tsx', reveal: true })
   })
 
   test('blob store wrappers are exported', () => {

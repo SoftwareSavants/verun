@@ -3532,16 +3532,54 @@ pub async fn read_text_file(path: String) -> Result<String, String> {
         .map_err(|e| format!("Failed to read {path}: {e}"))
 }
 
-#[tauri::command]
-pub async fn open_in_finder(path: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(&path).spawn();
-    #[cfg(target_os = "linux")]
-    let result = std::process::Command::new("xdg-open").arg(&path).spawn();
-    #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer").arg(&path).spawn();
+fn file_manager_command(
+    path: &std::path::Path,
+    is_dir: bool,
+    reveal: bool,
+) -> (&'static str, Vec<String>) {
+    let reveal_item = reveal || !is_dir;
+    let path_str = path.to_string_lossy().into_owned();
 
-    result.map_err(|e| format!("Failed to open file manager: {e}"))?;
+    #[cfg(target_os = "macos")]
+    if reveal_item {
+        ("open", vec!["-R".to_string(), path_str])
+    } else {
+        ("open", vec![path_str])
+    }
+
+    #[cfg(target_os = "linux")]
+    if reveal_item {
+        let target = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(path_str);
+        ("xdg-open", vec![target])
+    } else {
+        ("xdg-open", vec![path_str])
+    }
+
+    #[cfg(target_os = "windows")]
+    if reveal_item {
+        ("explorer", vec![format!("/select,{path_str}")])
+    } else {
+        ("explorer", vec![path_str])
+    }
+}
+
+#[tauri::command]
+pub async fn open_in_finder(path: String, reveal: Option<bool>) -> Result<(), String> {
+    let is_dir = tokio::fs::metadata(&path)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    let (program, args) =
+        file_manager_command(std::path::Path::new(&path), is_dir, reveal.unwrap_or(false));
+
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Failed to open file manager: {e}"))?;
     Ok(())
 }
 
@@ -5009,4 +5047,66 @@ pub async fn inspect_task_directory(
     tokio::task::spawn_blocking(move || crate::workspace::inspect_directory(&path))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod finder_tests {
+    use super::file_manager_command;
+
+    #[test]
+    fn reveal_in_finder_selects_files_and_folders_instead_of_opening_files() {
+        let file = std::path::Path::new("/tmp/repo/src/App.tsx");
+        let dir = std::path::Path::new("/tmp/repo/src");
+
+        #[cfg(target_os = "macos")]
+        {
+            // Explicit reveal on a file or folder uses `open -R`
+            assert_eq!(
+                file_manager_command(file, false, true),
+                ("open", vec!["-R".into(), "/tmp/repo/src/App.tsx".into()])
+            );
+            assert_eq!(
+                file_manager_command(dir, true, true),
+                ("open", vec!["-R".into(), "/tmp/repo/src".into()])
+            );
+            // Even with reveal=false, a file still reveals in Finder rather than launching its editor
+            assert_eq!(
+                file_manager_command(file, false, false),
+                ("open", vec!["-R".into(), "/tmp/repo/src/App.tsx".into()])
+            );
+            // Opening a directory with reveal=false opens into the directory
+            assert_eq!(
+                file_manager_command(dir, true, false),
+                ("open", vec!["/tmp/repo/src".into()])
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                file_manager_command(file, false, true),
+                ("xdg-open", vec!["/tmp/repo/src".into()])
+            );
+            assert_eq!(
+                file_manager_command(dir, true, true),
+                ("xdg-open", vec!["/tmp/repo".into()])
+            );
+            assert_eq!(
+                file_manager_command(dir, true, false),
+                ("xdg-open", vec!["/tmp/repo/src".into()])
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                file_manager_command(file, false, true),
+                ("explorer", vec!["/select,/tmp/repo/src/App.tsx".into()])
+            );
+            assert_eq!(
+                file_manager_command(dir, true, false),
+                ("explorer", vec!["/tmp/repo/src".into()])
+            );
+        }
+    }
 }

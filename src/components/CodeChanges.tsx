@@ -267,7 +267,7 @@ export const CodeChanges: Component<Props> = (props) => {
     items.push(
       { separator: true },
       { label: 'Reveal in File Tree', icon: FolderOpen,    action: () => { revealFileInTree(props.taskId, path); closeFileMenu() } },
-      { label: 'Reveal in Finder',    icon: FolderOpen,    action: () => { ipc.openInFinder(fullPath(path)); closeFileMenu() } },
+      { label: 'Reveal in Finder',    icon: FolderOpen,    action: () => { ipc.revealInFinder(fullPath(path)); closeFileMenu() } },
       { separator: true },
       { label: 'Copy Name',           icon: Tag,           action: () => { navigator.clipboard.writeText(name); closeFileMenu() } },
       { label: 'Copy Relative Path',  icon: ClipboardCopy, action: () => { navigator.clipboard.writeText(path); closeFileMenu() } },

@@ -541,6 +541,9 @@ export const reloadEnvPath = () =>
 export const openInFinder = (path: string) =>
   invoke<void>('open_in_finder', { path })
 
+export const revealInFinder = (path: string) =>
+  invoke<void>('open_in_finder', { path, reveal: true })
+
 export const openInApp = (path: string, app: string) =>
   invoke<void>('open_in_app', { path, app })
 

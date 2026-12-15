@@ -1577,7 +1577,7 @@ export const CodeEditor: Component<Props> = (props) => {
 
   const handleRevealInFinder = async () => {
     const task = await ipc.getTask(props.taskId)
-    if (task) ipc.openInFinder(editorFilePath(task.worktreePath, props.relativePath))
+    if (task) ipc.revealInFinder(editorFilePath(task.worktreePath, props.relativePath))
     setContextMenu(null)
   }
 
