@@ -18,7 +18,10 @@ use tokio::process::ChildStdin;
 use tokio::sync::Mutex as TokioMutex;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(30);
-const MAX_PERSISTED_LINES: usize = 10_000;
+/// Coalesce streamed UI deltas before writing a `verun_items` row to SQLite.
+/// Keeps UI live at 30 ms while collapsing ~33 delta flushes per second into
+/// a single SQLite row (and flushing immediately on turn end / approvals / exit).
+const PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // Events emitted to the frontend
@@ -1965,8 +1968,9 @@ pub async fn stream_and_capture(
     // prompt is open replays the prompt in the new Verun window.
     let mut approval_hold_offset: Option<u64> = None;
     let mut buffer: Vec<OutputItem> = Vec::new();
+    let mut persist_buffer: Vec<OutputItem> = Vec::new();
     let mut last_flush = Instant::now();
-    let mut total_persisted: usize = 0;
+    let mut last_persist = Instant::now();
     let mut last_error: Option<String> = None;
     // Subagents / background shells still running after a turn ends, and
     // whether Claude started a turn on its own when one reported back.
@@ -2010,6 +2014,8 @@ pub async fn stream_and_capture(
         // lines that skip the post-line flush check cannot starve it.
         let deadline = tokio::time::sleep_until((last_flush + FLUSH_INTERVAL).into());
         tokio::pin!(deadline);
+        let persist_deadline = tokio::time::sleep_until((last_persist + PERSIST_INTERVAL).into());
+        tokio::pin!(persist_deadline);
 
         raw_line.clear();
         tokio::select! {
@@ -2117,8 +2123,10 @@ pub async fn stream_and_capture(
                         // and ack everything strictly before the control_request so an
                         // update while waiting for the user replays only the prompt.
                         if msg_type == "control_request" {
-                            flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                             last_flush = Instant::now();
+                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            last_persist = Instant::now();
                             report_ack(bytes_consumed, &mut approval_hold_offset);
                         }
                         if let Some(cr) = handle_control_request(
@@ -2130,8 +2138,10 @@ pub async fn stream_and_capture(
                             if cr.handled {
                                 if let Some(tool_start) = cr.tool_start {
                                     buffer.push(tool_start);
-                                    flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                                    emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                                     last_flush = Instant::now();
+                                    flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                                    last_persist = Instant::now();
                                 }
                                 // Approval resolved: clear hold & ack past this control_request immediately.
                                 report_ack(bytes_consumed, &mut approval_hold_offset);
@@ -2208,7 +2218,6 @@ pub async fn stream_and_capture(
                                     RateLimitInfoEvent::from_info(&session_id, &account_key, info),
                                 );
                             }
-                            persist_line(&db_tx, &session_id, &line, &mut total_persisted);
                             continue;
                         }
 
@@ -2268,14 +2277,18 @@ pub async fn stream_and_capture(
                             push_coalesced(&mut buffer, item);
                         }
 
-                        // Deltas are batched per FLUSH_INTERVAL (merged in the buffer)
-                        // and persisted with the flush. On turn end we ALWAYS flush so
-                        // TurnEnd reaches the frontend before the session goes idle and
-                        // before any turn-snapshot marker - otherwise the marker walks
-                        // back to find an assistant block that hasn't been created yet.
+                        // Deltas are batched per FLUSH_INTERVAL (30 ms) for live UI
+                        // responsiveness and coalesced into `persist_buffer` per
+                        // PERSIST_INTERVAL (1 s) for compact SQLite storage. On turn end
+                        // we ALWAYS flush both so TurnEnd reaches the frontend and DB
+                        // before the session goes idle and before any turn-snapshot marker.
                         if is_turn_end || last_flush.elapsed() >= FLUSH_INTERVAL {
-                            flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                             last_flush = Instant::now();
+                        }
+                        if is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL {
+                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            last_persist = Instant::now();
                             report_ack(bytes_consumed, &mut approval_hold_offset);
                         }
 
@@ -2363,18 +2376,28 @@ pub async fn stream_and_capture(
                 if detached.load(Ordering::SeqCst) {
                     break;
                 }
-                flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                 last_flush = Instant::now();
+            }
+            _ = &mut persist_deadline, if !persist_buffer.is_empty() => {
+                if detached.load(Ordering::SeqCst) {
+                    break;
+                }
+                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                last_flush = Instant::now();
+                flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                last_persist = Instant::now();
                 report_ack(bytes_consumed, &mut approval_hold_offset);
             }
         }
     }
 
-    // When detached for a live update, leave any unflushed tail in `buffer`
-    // unpersisted because its bytes (>= ack_offset) will be replayed by the
-    // newly launched Verun process from the shim.
+    // When detached for a live update, leave any unflushed tail in `buffer` /
+    // `persist_buffer` unpersisted because its bytes (>= ack_offset) will be
+    // replayed by the newly launched Verun process from the shim.
     if !detached.load(Ordering::SeqCst) {
-        flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+        emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+        flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
         report_ack(bytes_consumed, &mut approval_hold_offset);
     }
     StreamResult { error: last_error }
@@ -2409,8 +2432,9 @@ pub async fn stream_and_capture_rpc(
     worktree_path: std::path::PathBuf,
 ) -> StreamResult {
     let mut buffer: Vec<OutputItem> = Vec::new();
+    let mut persist_buffer: Vec<OutputItem> = Vec::new();
     let mut last_flush = Instant::now();
-    let mut total_persisted: usize = 0;
+    let mut last_persist = Instant::now();
     let mut last_error: Option<String> = None;
     // `turn/completed` from `codex app-server` does not carry token usage —
     // usage arrives via the separate `thread/tokenUsage/updated` notification
@@ -2424,6 +2448,8 @@ pub async fn stream_and_capture_rpc(
         // lines that skip the post-line flush check cannot starve it.
         let deadline = tokio::time::sleep_until((last_flush + FLUSH_INTERVAL).into());
         tokio::pin!(deadline);
+        let persist_deadline = tokio::time::sleep_until((last_persist + PERSIST_INTERVAL).into());
+        tokio::pin!(persist_deadline);
 
         tokio::select! {
             ev = events_rx.recv() => {
@@ -2485,8 +2511,12 @@ pub async fn stream_and_capture_rpc(
                             push_coalesced(&mut buffer, item);
                         }
                         if is_turn_end || last_flush.elapsed() >= FLUSH_INTERVAL {
-                            flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                             last_flush = Instant::now();
+                        }
+                        if is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL {
+                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            last_persist = Instant::now();
                         }
 
                         if is_turn_end {
@@ -2581,8 +2611,10 @@ pub async fn stream_and_capture_rpc(
                         // per-request data (e.g. permission option ids) here
                         // that the response encoder needs.
                         let responder_entry_input = entry.tool_input.clone();
-                        flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                        emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                         last_flush = Instant::now();
+                        flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                        last_persist = Instant::now();
                         let _ = app.emit("tool-approval-request", ToolApprovalEvent {
                             request_id: request_id.clone(),
                             session_id: session_id.clone(),
@@ -2643,14 +2675,10 @@ pub async fn stream_and_capture_rpc(
                                 }
                             }
                             push_coalesced(&mut buffer, item);
-                            flush_buffer(
-                                &app,
-                                &session_id,
-                                &mut buffer,
-                                &db_tx,
-                                &mut total_persisted,
-                            );
+                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                             last_flush = Instant::now();
+                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            last_persist = Instant::now();
                             let (status, error) = turn_end_session_status(&last_error);
                             let _ = db_tx
                                 .send(DbWrite::UpdateSessionStatus {
@@ -2693,13 +2721,20 @@ pub async fn stream_and_capture_rpc(
                 }
             }
             _ = &mut deadline, if !buffer.is_empty() => {
-                flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                 last_flush = Instant::now();
+            }
+            _ = &mut persist_deadline, if !persist_buffer.is_empty() => {
+                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                last_flush = Instant::now();
+                flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                last_persist = Instant::now();
             }
         }
     }
 
-    flush_buffer(&app, &session_id, &mut buffer, &db_tx, &mut total_persisted);
+    emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+    flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
     StreamResult { error: last_error }
 }
 
@@ -3055,21 +3090,23 @@ fn push_coalesced(buffer: &mut Vec<OutputItem>, item: OutputItem) {
     }
 }
 
-/// Emit the queued items as one `session-output` event and persist them as
-/// one `verun_items` row.
-fn flush_buffer(
+/// Emit the queued items as one `session-output` event and fold them into the
+/// coalesced persistence buffer (flushed to SQLite on `PERSIST_INTERVAL`, turn
+/// end, approval prompts, or stream exit).
+fn emit_buffer(
     app: &AppHandle,
     session_id: &str,
     buffer: &mut Vec<OutputItem>,
-    db_tx: &DbWriteTx,
-    total_persisted: &mut usize,
+    persist_buffer: &mut Vec<OutputItem>,
 ) {
     if buffer.is_empty() {
         return;
     }
 
     let items = std::mem::take(buffer);
-    persist_items(db_tx, session_id, &items, total_persisted);
+    for item in &items {
+        push_coalesced(persist_buffer, item.clone());
+    }
     let _ = app.emit(
         "session-output",
         SessionOutputEvent {
@@ -3079,28 +3116,22 @@ fn flush_buffer(
     );
 }
 
-fn persist_line(db_tx: &DbWriteTx, session_id: &str, line: &str, total_persisted: &mut usize) {
-    if *total_persisted >= MAX_PERSISTED_LINES {
+fn flush_persist_buffer(
+    session_id: &str,
+    persist_buffer: &mut Vec<OutputItem>,
+    db_tx: &DbWriteTx,
+) {
+    if persist_buffer.is_empty() {
         return;
     }
-    *total_persisted += 1;
-    let now = epoch_ms();
-    let _ = db_tx.try_send(DbWrite::InsertOutputLines {
-        session_id: session_id.to_string(),
-        lines: vec![(line.to_string(), now)],
-    });
+    let items = std::mem::take(persist_buffer);
+    persist_items(db_tx, session_id, &items);
 }
 
-fn persist_items(
-    db_tx: &DbWriteTx,
-    session_id: &str,
-    items: &[OutputItem],
-    total_persisted: &mut usize,
-) {
-    if items.is_empty() || *total_persisted >= MAX_PERSISTED_LINES {
+fn persist_items(db_tx: &DbWriteTx, session_id: &str, items: &[OutputItem]) {
+    if items.is_empty() {
         return;
     }
-    *total_persisted += items.len();
     let line = serde_json::json!({ "type": "verun_items", "items": items }).to_string();
     let now = epoch_ms();
     let _ = db_tx.try_send(DbWrite::InsertOutputLines {
@@ -4080,8 +4111,24 @@ mod tests {
     }
 
     #[test]
-    fn max_persisted_lines_is_10k() {
-        assert_eq!(MAX_PERSISTED_LINES, 10_000);
+    fn persist_items_does_not_drop_output_in_long_sessions() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        persist_items(
+            &tx,
+            "s-long",
+            &[OutputItem::Text {
+                text: "still saved".into(),
+            }],
+        );
+        assert!(
+            rx.try_recv().is_ok(),
+            "long-lived persistent sessions must keep persisting assistant output without dropping"
+        );
+    }
+
+    #[test]
+    fn persist_interval_is_1s() {
+        assert_eq!(PERSIST_INTERVAL, std::time::Duration::from_secs(1));
     }
 
     #[test]

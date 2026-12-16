@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Long-lived session history persistence, `verun-shim` macOS socket paths, and idle session status sync: removed the 10k-item per-process persistence cutoff in `stream.rs` that silently dropped assistant replies from SQLite while keeping user messages, coalesced DB writes on a 1 s cadence (and turn end / approval / exit) to cut row bloat and keep initial loads rich, moved `verun-shim` sockets to `/tmp/verun-s-<uid>-<hash8>/` so paths stay under macOS's 104-byte `sun_path` limit (fixing early exit code 1 fallback and capturing startup stderr), and filtered `get_active_session_ids` by `busy` so idle prewarmed/reattached sessions no longer show as running spinners
 - Pasting, dropping, and attaching files in the **New task** dialog: images attach with preview thumbnails (and persist in drafts / forward to `sendMessage` and `queueMessage`), non-image files from Finder or the file tree insert `@path` mentions, and background chat/terminal panes ignore native drops while the New Task palette is open
 
 ## 0.23.0 - 2026-12-15

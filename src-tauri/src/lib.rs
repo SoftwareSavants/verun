@@ -353,11 +353,15 @@ pub fn run() {
                                             )
                                             .await
                                             {
-                                                Ok(true) => {
-                                                    eprintln!("[verun][shim] reattached session {sid}");
+                                                Ok(task::ReattachOutcome::ReattachedActive) => {
+                                                    eprintln!("[verun][shim] reattached active session {sid}");
                                                     Some(sid)
                                                 }
-                                                Ok(false) => None,
+                                                Ok(task::ReattachOutcome::ReattachedIdle) => {
+                                                    eprintln!("[verun][shim] reattached idle session {sid}");
+                                                    None
+                                                }
+                                                Ok(task::ReattachOutcome::Dropped) => None,
                                                 Err(e) => {
                                                     eprintln!("[verun][shim] dropping stale session {sid}: {e}");
                                                     let _ = std::fs::remove_file(&meta_path);
