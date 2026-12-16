@@ -188,4 +188,13 @@ describe('<Sidebar /> UX improvements', () => {
     expect(within(row).getByText('Subscription Security')).toBeTruthy()
     expect(screen.queryByText('Single-shipment cancellation funnel count')).toBeNull()
   })
+
+  test('top + button opens dropdown with project and group options, without a standalone New group icon in the toolbar', () => {
+    render(() => <Sidebar />)
+    expect(screen.queryByRole('button', { name: 'New group' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Add project or group' }))
+    expect(screen.getByText('Add existing project...')).toBeTruthy()
+    fireEvent.click(screen.getByText('New group...'))
+    expect(screen.getByRole('textbox', { name: 'Group name' })).toBeTruthy()
+  })
 })

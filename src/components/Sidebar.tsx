@@ -134,6 +134,7 @@ export const Sidebar: Component = () => {
   const [archiveTaskTarget, setArchiveTaskTarget] = createSignal<string | null>(null);
   const [renamingTaskId, setRenamingTaskId] = createSignal<string | null>(null);
 
+  const [addingGroup, setAddingGroup] = createSignal(false);
   const [movingProject, setMovingProject] = createSignal<string | null>(null);
   const [moveTarget, setMoveTarget] = createSignal('ungrouped');
   const [groupError, setGroupError] = createSignal('');
@@ -519,19 +520,25 @@ export const Sidebar: Component = () => {
                   onAddExisting: pickAndAddProject,
                   onCreateNew: () => setShowBtsBuilder(true),
                   onCloneRepo: () => setShowCloneRepo(true),
+                  onNewGroup: () => setAddingGroup(true),
                   onQuickTask: () => { void openQuickTask() },
                 }),
               });
             }}
-            title="Add Project (⌘O)"
-            aria-label="Add project"
+            title="Add project or group"
+            aria-label="Add project or group"
           >
             <Plus size={14} />
           </button>
         </div>
         <div class="px-2 pb-1.5 no-drag"><NewTaskButton /></div>
 
-        <GroupToolbar attention={otherAttention()} onAttention={jumpToAttention} />
+        <GroupToolbar
+          attention={otherAttention()}
+          onAttention={jumpToAttention}
+          addingGroup={addingGroup()}
+          onCloseAddingGroup={() => setAddingGroup(false)}
+        />
         {/* Project + task list */}
         <div class="flex-1 overflow-y-auto overflow-x-hidden px-2 no-drag">
           <Show when={!projectQuery().trim() && unknownCount() > 0}>
