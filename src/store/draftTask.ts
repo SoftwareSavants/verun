@@ -1,8 +1,8 @@
 import { produce } from 'solid-js/store'
-import type { AccountSelection, AgentType } from '../types'
+import type { AccountSelection, AgentType, AttachmentRef } from '../types'
 import * as ipc from '../lib/ipc'
 import { setTasks } from './tasks'
-import { clearDraft, saveDraftMessage } from './sessionDrafts'
+import { clearDraft, saveDraftAttachments, saveDraftMessage } from './sessionDrafts'
 import { setSessions, setOutputItems, sendMessage, updateSessionModel } from './sessions'
 import { isSetupRunning, queueMessage, setupFailed } from './setup'
 import { sessionViewMode, setSessionViewMode, claudeDefaultViewMode } from './sessionViewMode'
@@ -18,6 +18,7 @@ export interface DraftTaskInput {
   /** The account the task's first session runs on. The project's when left out. */
   account?: AccountSelection
   message: string
+  attachments?: AttachmentRef[]
   /** Claude only: chat or terminal for this task's first session. Default view when left out. */
   viewMode?: 'ui' | 'terminal'
 }
@@ -29,8 +30,9 @@ export async function startDraftTask(input: DraftTaskInput) {
   setSessions(produce(s => { if (!s.some(row => row.id === session.id)) s.push(session) }))
   setOutputItems(session.id, [])
   if (input.model) updateSessionModel(session.id, input.model)
-  // Retain the prompt if setup or the agent fails to start.
+  // Retain the prompt and attachments if setup or the agent fails to start.
   saveDraftMessage(session.id, input.message)
+  if (input.attachments?.length) saveDraftAttachments(session.id, input.attachments)
   const selectTask = () => {
     if (selectedTaskId() !== previousSelection) return
     setSelectedProjectId(task.projectId)
@@ -48,7 +50,7 @@ export async function startDraftTask(input: DraftTaskInput) {
     return
   }
   if (isSetupRunning(task.id)) {
-    queueMessage(task.id, { sessionId: session.id, message: input.message, model: input.model })
+    queueMessage(task.id, { sessionId: session.id, message: input.message, attachments: input.attachments, model: input.model })
     clearDraft(session.id)
     selectTask()
     return
@@ -57,7 +59,7 @@ export async function startDraftTask(input: DraftTaskInput) {
     // false: the session's account stopped the send and sendMessage has said so
     // with its toast. The agent did not start, so the prompt stays, as when it
     // fails below.
-    if (await sendMessage(session.id, input.message, undefined, input.model)) {
+    if (await sendMessage(session.id, input.message, input.attachments, input.model)) {
       clearDraft(session.id)
     }
   } catch (error) {

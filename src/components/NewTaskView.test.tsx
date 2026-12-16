@@ -1,14 +1,37 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library'
 import { createSignal } from 'solid-js'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-const mocks = vi.hoisted(() => ({ targets: [] as Array<{ draftId: string; insert(take: string): void }>, start: vi.fn(), open: vi.fn(), inspect: vi.fn(), project: { id: 'p', name: 'Project', repoPath: '/repo', baseBranch: 'main', defaultAgentType: 'claude' } as Record<string, string>, byId: {} as Record<string, Record<string, string>> }))
+const mocks = vi.hoisted(() => ({
+  targets: [] as Array<{ draftId: string; insert(take: string): void }>,
+  start: vi.fn(),
+  open: vi.fn(),
+  inspect: vi.fn(),
+  uploadAttachment: vi.fn(),
+  uploadAttachmentFromPath: vi.fn(),
+  readClipboardPaste: vi.fn(),
+  listeners: new Map<string, (ev: { payload: unknown }) => void>(),
+  project: { id: 'p', name: 'Project', repoPath: '/repo', baseBranch: 'main', defaultAgentType: 'claude' } as Record<string, string>,
+  byId: {} as Record<string, Record<string, string>>,
+}))
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn((event: string, cb: (ev: { payload: unknown }) => void) => {
+    mocks.listeners.set(event, cb)
+    return Promise.resolve(() => { mocks.listeners.delete(event) })
+  }),
+}))
+vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ label: 'main' }) }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.open }))
 vi.mock('../lib/ipc', () => ({
   getRepoInfo: vi.fn().mockResolvedValue({ branches: ['main', 'develop'], currentBranch: 'develop' }),
   refreshAgents: vi.fn().mockResolvedValue(undefined),
   claudeCloudAvailability: vi.fn().mockResolvedValue({ available: false, reason: null }),
   inspectTaskDirectory: mocks.inspect,
+  uploadAttachment: mocks.uploadAttachment,
+  uploadAttachmentFromPath: mocks.uploadAttachmentFromPath,
+  readClipboardPaste: mocks.readClipboardPaste,
 }))
+vi.mock('./BlobImage', () => ({ BlobImage: (p: { alt?: string }) => <img alt={p.alt} data-testid="blob-image" /> }))
+vi.mock('./ImageViewer', () => ({ ImageViewer: () => null }))
 vi.mock('../store/projects', () => ({ projectById: (id: string) => mocks.byId[id] ?? mocks.project, projects: [] }))
 vi.mock('../store/agents', () => ({ agents: [{ id: 'claude', name: 'Claude Code', installed: true, supportsModelSelection: true, models: [{ id: 'opus', label: 'Opus', description: '' }] }, { id: 'codex', name: 'Codex', installed: true, supportsModelSelection: true, models: [{ id: 'gpt', label: 'GPT', description: '' }] }] }))
 vi.mock('../store/draftTask', () => ({ startDraftTask: mocks.start }))
@@ -36,7 +59,22 @@ const execCommand = vi.fn((command: string, _ui?: boolean, text?: string): boole
 })
 Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true, writable: true })
 afterEach(cleanup)
-beforeEach(() => { vi.clearAllMocks(); mocks.targets = []; setSelectedTaskId(null); setShowTaskBoard(false); mocks.byId = {}; mocks.project = { id: 'p', name: 'Project', repoPath: '/repo', baseBranch: 'main', defaultAgentType: 'claude' }; localStorage.clear(); setToasts([]); applySnapshot(makeSnapshot()); mocks.start.mockResolvedValue(undefined) })
+beforeEach(() => {
+  vi.clearAllMocks()
+  mocks.targets = []
+  mocks.listeners.clear()
+  mocks.uploadAttachment.mockResolvedValue({ hash: 'h-img-1', mime: 'image/png', size: 3 })
+  mocks.uploadAttachmentFromPath.mockResolvedValue({ hash: 'h-path-1', mime: 'image/png', size: 42 })
+  mocks.readClipboardPaste.mockResolvedValue({ kind: 'empty' })
+  setSelectedTaskId(null)
+  setShowTaskBoard(false)
+  mocks.byId = {}
+  mocks.project = { id: 'p', name: 'Project', repoPath: '/repo', baseBranch: 'main', defaultAgentType: 'claude' }
+  localStorage.clear()
+  setToasts([])
+  applySnapshot(makeSnapshot())
+  mocks.start.mockResolvedValue(undefined)
+})
 function select(label: string, option: string) {
   fireEvent.click(screen.getByRole('combobox', { name: label }))
   fireEvent.click(screen.getByRole('option', { name: option }))
@@ -438,4 +476,67 @@ test('palette variant switches to Import ID tab', () => {
   ))
   fireEvent.click(screen.getByRole('button', { name: /Import ID/i }))
   expect(screen.getByRole('textbox', { name: 'Session or task ID' })).toBeTruthy()
+})
+
+test('pasting an image attaches it and forwards attachments to startDraftTask', async () => {
+  render(() => (
+    <NewTaskView
+      variant="palette"
+      projectId="p"
+      projectOptions={projectOptions}
+      onProjectChange={() => {}}
+      onClose={() => {}}
+    />
+  ))
+  const file = new File([new Uint8Array([1, 2, 3])], 'shot.png', { type: 'image/png' })
+  Object.defineProperty(file, 'arrayBuffer', { value: () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer) })
+  const pasteEvent = new Event('paste', { bubbles: true, cancelable: true })
+  Object.defineProperty(pasteEvent, 'clipboardData', {
+    value: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }] },
+  })
+  prompt().dispatchEvent(pasteEvent)
+  await waitFor(() => expect(mocks.uploadAttachment).toHaveBeenCalledWith('image/png', expect.any(Uint8Array)))
+  await screen.findByText('shot.png')
+  // Sending with only an attachment (no text) should work
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+  await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({
+    projectId: 'p',
+    attachments: [{ hash: 'h-img-1', mimeType: 'image/png', name: 'shot.png', size: 3 }],
+  })))
+})
+
+test('dropping files on the new task dialog attaches images and inserts @mentions for other files', async () => {
+  const { container } = render(() => (
+    <NewTaskView
+      variant="palette"
+      projectId="p"
+      projectOptions={projectOptions}
+      onProjectChange={() => {}}
+      onClose={() => {}}
+    />
+  ))
+  const dialog = container.querySelector('[role="dialog"]') as HTMLElement
+  const rect = { left: 100, top: 100, right: 700, bottom: 500, width: 600, height: 400, x: 100, y: 100, toJSON() {} } as DOMRect
+  dialog.getBoundingClientRect = () => rect
+  dialog.getClientRects = () => [rect] as unknown as DOMRectList
+  await Promise.resolve()
+
+  mocks.listeners.get('tauri://drag-drop')?.({
+    payload: { paths: ['/repo/src/app.ts', '/tmp/mockup.png'], position: { x: 200, y: 200 } },
+  })
+  await waitFor(() => expect(mocks.uploadAttachmentFromPath).toHaveBeenCalledWith('/tmp/mockup.png'))
+  await screen.findByText('mockup.png')
+  await waitFor(() => expect(prompt().value).toContain('@src/app.ts'))
+})
+
+test('pasting a non-image file copied in Finder inserts an @mention via readClipboardPaste', async () => {
+  mocks.readClipboardPaste.mockResolvedValue({ kind: 'files', paths: ['/repo/README.md'] })
+  render(() => <NewTaskView projectId="p" onClose={() => {}} />)
+  const pasteEvent = new Event('paste', { bubbles: true, cancelable: true })
+  Object.defineProperty(pasteEvent, 'clipboardData', {
+    value: { items: [{ kind: 'file', type: 'text/markdown', getAsFile: () => null }] },
+  })
+  prompt().dispatchEvent(pasteEvent)
+  await waitFor(() => expect(mocks.readClipboardPaste).toHaveBeenCalledOnce())
+  await waitFor(() => expect(prompt().value).toContain('@README.md'))
 })

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pasting, dropping, and attaching files in the **New task** dialog: images attach with preview thumbnails (and persist in drafts / forward to `sendMessage` and `queueMessage`), non-image files from Finder or the file tree insert `@path` mentions, and background chat/terminal panes ignore native drops while the New Task palette is open
+
 ## 0.23.0 - 2026-12-15
 
 - Context-aware right-click menus across the app: web links now offer **Open Link**, **Copy Link**, and **Copy Text**; markdown file links offer **Open File**, **Reveal in Finder**, and **Copy Path**; code blocks offer **Copy Code**; messages offer **Copy Message**; inputs, chat composers, and terminals offer **Cut / Copy / Paste / Select All** (plus **Find…** and **Clear** in terminals); fixed double context menus when a component already handles right-click

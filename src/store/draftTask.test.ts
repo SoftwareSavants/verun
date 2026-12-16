@@ -88,6 +88,22 @@ test('chosen model is persisted and sent on the first turn', async () => {
   expect(m.model).toHaveBeenCalledWith('session', 'chosen-model')
   expect(m.send).toHaveBeenCalledWith('session', 'Organize notes', undefined, 'chosen-model')
 })
+
+test('attachments are forwarded to sendMessage and queueMessage', async () => {
+  const attachments = [{ hash: 'img-1', mimeType: 'image/png', name: 'shot.png', size: 123 }]
+  await startDraftTask({ ...input, attachments })
+  expect(m.send).toHaveBeenCalledWith('session', 'Organize notes', attachments, undefined)
+
+  m.send.mockClear()
+  m.running.mockReturnValue(true)
+  await startDraftTask({ ...input, attachments })
+  expect(m.queue).toHaveBeenCalledWith('task', {
+    sessionId: 'session',
+    message: 'Organize notes',
+    attachments,
+    model: undefined,
+  })
+})
 test('chosen model survives setup queuing', async () => {
   m.running.mockReturnValue(true)
   await startDraftTask({ ...input, model: 'chosen-model' })

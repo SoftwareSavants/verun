@@ -365,3 +365,18 @@ test('closing before async listener registration completes removes every listene
   expect(ptyOutputHandlers).toHaveLength(0)
   expect(ptyExitedHandlers).toHaveLength(0)
 })
+
+test('ignores native drops while the new-task palette overlay is open', async () => {
+  ipcMocks.claudeTerminalOpen.mockResolvedValue({ terminalId: 'term-1' })
+  render(() => <SessionTerminal sessionId="one" />)
+  await flush()
+  const overlay = document.createElement('div')
+  overlay.setAttribute('data-new-task-palette', '')
+  document.body.appendChild(overlay)
+  try {
+    dropHandlers[0]({ payload: { paths: ['/tmp/shot.png'], position: { x: 100, y: 100 } } })
+    expect(ipcMocks.ptyWrite).not.toHaveBeenCalled()
+  } finally {
+    overlay.remove()
+  }
+})

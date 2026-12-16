@@ -1,6 +1,8 @@
-import { Show, createSignal, createEffect, on, onCleanup } from 'solid-js'
+import { For, Show, createSignal, createEffect, on, onMount, onCleanup } from 'solid-js'
 import { open } from '@tauri-apps/plugin-dialog'
-import { ArrowUp, X, Loader2, Cloud, SquarePen, FolderOpen, GitBranch, TriangleAlert, MessageSquare, Terminal, Hash } from 'lucide-solid'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { ArrowUp, X, Loader2, Cloud, SquarePen, FolderOpen, GitBranch, TriangleAlert, MessageSquare, Terminal, Hash, Paperclip } from 'lucide-solid'
 import { projectById } from '../store/projects'
 import { isQuickProject } from '../store/quickTasks'
 import { claudeDefaultViewMode, type SessionViewMode } from '../store/sessionViewMode'
@@ -9,18 +11,39 @@ import { startDraftTask } from '../store/draftTask'
 import { selectedTaskId, showArchived, showSettings, showTaskBoard } from '../store/ui'
 import { registerDismissable } from '../lib/dismissable'
 import { registerDictationTarget } from '../store/voice'
-import { clearDraft, loadDraftMessage, newTaskDraftId, onDraftAppended, saveDraftMessage } from '../store/sessionDrafts'
+import { clearDraft, loadDraftAttachments, loadDraftMessage, newTaskDraftId, onDraftAppended, saveDraftAttachments, saveDraftMessage } from '../store/sessionDrafts'
 import { dictationInsertText, insertDictation } from '../lib/dictationInsert'
 import { typeText } from '../lib/typeText'
+import { uploadAttachments } from '../lib/binary'
+import { isImagePath, mentionPathForFile } from '../lib/composerFiles'
+import { formatMention } from '../lib/mentions'
+import { fileDrag, onFileDrop } from '../store/fileDrag'
 import * as ipc from '../lib/ipc'
 import { failureText } from '../lib/accountErrors'
 import { PROJECT_DEFAULT } from '../lib/accounts'
-import type { AccountSelection, AgentType } from '../types'
+import type { AccountSelection, AgentType, AttachmentRef } from '../types'
 import { HarnessModelPicker } from './HarnessModelPicker'
 import { Select } from './Select'
 import { CloudSessionPicker } from './CloudSessionPicker'
 import { ImportByIdPanel } from './ImportByIdPanel'
 import { DictationControl } from './DictationControl'
+import { BlobImage } from './BlobImage'
+import { ImageViewer } from './ImageViewer'
+
+const SUPPORTED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+const MAX_FILE_SIZE = 10 * 1024 * 1024
+
+async function fileToAttachmentRef(file: File): Promise<AttachmentRef | null> {
+  if (!SUPPORTED_IMAGE_TYPES.has(file.type)) return null
+  if (file.size > MAX_FILE_SIZE) return null
+  try {
+    const buf = await file.arrayBuffer()
+    const refs = await uploadAttachments([{ name: file.name, mimeType: file.type, data: new Uint8Array(buf) }])
+    return refs[0] ?? null
+  } catch {
+    return null
+  }
+}
 
 export function NewTaskView(props: {
   projectId: string
@@ -39,11 +62,21 @@ export function NewTaskView(props: {
   // hidden or unmounted, and a dictated take for it lands there in any case.
   const draftId = () => newTaskDraftId(props.projectId)
   const [message, setMessage] = createSignal(loadDraftMessage(draftId()) ?? '')
+  const [attachments, setAttachments] = createSignal<AttachmentRef[]>(loadDraftAttachments(draftId()))
+  const [dragOver, setDragOver] = createSignal(false)
+  const [previewImage, setPreviewImage] = createSignal<AttachmentRef | null>(null)
   const updateMessage = (text: string) => {
     setMessage(text)
     saveDraftMessage(draftId(), text)
   }
-  createEffect(on(() => props.projectId, () => setMessage(loadDraftMessage(draftId()) ?? ''), { defer: true }))
+  const updateAttachments = (next: AttachmentRef[]) => {
+    setAttachments(next)
+    saveDraftAttachments(draftId(), next)
+  }
+  createEffect(on(() => props.projectId, () => {
+    setMessage(loadDraftMessage(draftId()) ?? '')
+    setAttachments(loadDraftAttachments(draftId()))
+  }, { defer: true }))
   const [agent, setAgent] = createSignal<AgentType>('claude')
   const [model, setModel] = createSignal<string>()
   const selectedModel = () => model() ?? agents.find(a => a.id === agent())?.models?.[0]?.id
@@ -61,8 +94,154 @@ export function NewTaskView(props: {
   const quick = () => isQuickProject(props.projectId)
   const [viewMode, setViewMode] = createSignal<SessionViewMode>(claudeDefaultViewMode())
   const directory = () => workspace() === 'project' ? project()?.repoPath : workspace() === 'folder' ? folder()?.path : undefined
+  const mentionBasePath = () => directory() ?? project()?.repoPath
   const unavailable = () => agents.find(a => a.id === agent())?.installed === false
   let textarea!: HTMLTextAreaElement
+  let fileInput: HTMLInputElement | undefined
+  let dropZoneEl: HTMLElement | undefined
+
+  const addFiles = async (files: FileList | File[]) => {
+    const results = await Promise.all(Array.from(files).map(fileToAttachmentRef))
+    const valid = results.filter((a): a is AttachmentRef => a !== null)
+    if (valid.length > 0) updateAttachments([...attachments(), ...valid])
+  }
+
+  /** Insert @-mention tokens at the textarea caret (or at the end if unfocused). */
+  const insertMentions = (filePaths: string[]) => {
+    if (filePaths.length === 0) return
+    const tokens = filePaths.map(p => `${formatMention(p)} `).join('')
+    const cur = message()
+    const focused = !!textarea && document.activeElement === textarea
+    const start = focused ? textarea.selectionStart : cur.length
+    const end = focused ? textarea.selectionEnd : cur.length
+    const needsLeadSpace = start > 0 && !/\s$/.test(cur.slice(0, start))
+    const insert = `${needsLeadSpace ? ' ' : ''}${tokens}`
+    updateMessage(cur.slice(0, start) + insert + cur.slice(end))
+    if (textarea) {
+      const nextPos = start + insert.length
+      textarea.focus()
+      textarea.setSelectionRange(nextPos, nextPos)
+    }
+  }
+
+  /** Native file paths (drop / Finder paste): images attach, everything else becomes an @-mention. */
+  const addFilePaths = async (paths: string[]) => {
+    if (paths.length === 0) return
+    const images = paths.filter(isImagePath)
+    const others = paths.filter(p => !isImagePath(p))
+    const base = mentionBasePath()
+    insertMentions(others.map(p => mentionPathForFile(p, base)))
+    if (images.length === 0) return
+    const refs = await Promise.all(images.map(async (p): Promise<AttachmentRef | null> => {
+      try {
+        const ref = await ipc.uploadAttachmentFromPath(p)
+        return { hash: ref.hash, mimeType: ref.mime, name: p.split('/').pop() ?? p, size: ref.size }
+      } catch {
+        return null
+      }
+    }))
+    const valid = refs.filter((a): a is AttachmentRef => a !== null)
+    if (valid.length > 0) updateAttachments([...attachments(), ...valid])
+  }
+
+  const removeAttachment = (index: number) => {
+    updateAttachments(attachments().filter((_, i) => i !== index))
+  }
+
+  const handlePaste = async (e: ClipboardEvent) => {
+    if (source() !== 'local' || sending()) return
+    const items = e.clipboardData?.items
+    if (!items) return
+    const files: File[] = []
+    let hasOtherFile = false
+    for (const item of Array.from(items)) {
+      if (item.kind !== 'file') continue
+      if (SUPPORTED_IMAGE_TYPES.has(item.type)) {
+        const file = item.getAsFile()
+        if (file) files.push(file)
+      } else {
+        hasOtherFile = true
+      }
+    }
+    if (hasOtherFile) {
+      e.preventDefault()
+      const clip = await ipc.readClipboardPaste().catch(() => null)
+      if (clip?.kind === 'files') {
+        await addFilePaths(clip.paths)
+        return
+      }
+      if (files.length > 0) await addFiles(files)
+      return
+    }
+    if (files.length > 0) {
+      e.preventDefault()
+      await addFiles(files)
+    }
+  }
+
+  const isOverDropZone = (x?: number, y?: number) => {
+    if (source() !== 'local' || sending()) return false
+    if (!dropZoneEl?.getClientRects().length) return false
+    if (x === undefined || y === undefined) return true
+    const rect = dropZoneEl.getBoundingClientRect()
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+  }
+  const isNativeOverDropZone = (position?: { x: number; y: number }) => {
+    const scale = window.devicePixelRatio || 1
+    return position ? isOverDropZone(position.x / scale, position.y / scale) : isOverDropZone()
+  }
+  const fileTreeDragOver = () => {
+    const d = fileDrag()
+    return !!d && isOverDropZone(d.x, d.y)
+  }
+  const showDropTarget = () => dragOver() || fileTreeDragOver()
+
+  onMount(() => {
+    let target: { target: { kind: 'Webview'; label: string } } | undefined
+    try {
+      const label = getCurrentWebview().label
+      if (label) target = { target: { kind: 'Webview', label } }
+    } catch { /* non-Tauri test environment */ }
+
+    const unlisteners: Promise<UnlistenFn>[] = target
+      ? [
+          listen<{ paths: string[]; position?: { x: number; y: number } }>('tauri://drag-over', (ev) => {
+            setDragOver(isNativeOverDropZone(ev.payload.position))
+          }, target),
+          listen('tauri://drag-leave', () => setDragOver(false), target),
+          listen<{ paths: string[]; position?: { x: number; y: number } }>('tauri://drag-drop', (ev) => {
+            setDragOver(false)
+            const paths = ev.payload.paths ?? []
+            if (paths.length === 0 || !isNativeOverDropZone(ev.payload.position)) return
+            void addFilePaths(paths)
+          }, target),
+        ]
+      : []
+
+    onCleanup(onFileDrop((paths, x, y) => {
+      if (!isOverDropZone(x, y)) return false
+      void addFilePaths(paths)
+      return true
+    }))
+    onCleanup(() => { for (const u of unlisteners) u.then(fn => fn()).catch(() => {}) })
+  })
+
+  const handleDragOver = (e: DragEvent) => {
+    if (source() !== 'local' || sending()) return
+    e.preventDefault()
+    setDragOver(true)
+  }
+  const handleDragLeave = (e: DragEvent) => {
+    if (!e.currentTarget || (e.relatedTarget instanceof Node && (e.currentTarget as HTMLElement).contains(e.relatedTarget))) return
+    setDragOver(false)
+  }
+  const handleDrop = async (e: DragEvent) => {
+    if (source() !== 'local' || sending()) return
+    e.preventDefault()
+    setDragOver(false)
+    const files = e.dataTransfer?.files
+    if (files && files.length > 0) await addFiles(files)
+  }
 
   createEffect(on(() => [props.projectId, project()?.id], (_, previous) => {
     let cancelled = false
@@ -103,6 +282,7 @@ export function NewTaskView(props: {
   createEffect(() => {
     if (!isPalette()) return
     const unregister = registerDismissable(() => {
+      if (previewImage()) { setPreviewImage(null); return }
       if (!sending()) (props.onDismiss ?? props.onClose)()
     })
     onCleanup(unregister)
@@ -141,31 +321,50 @@ export function NewTaskView(props: {
     } catch (e) { setError(String(e)) }
     finally { setChoosing(false) }
   }
+  const hasContent = () => message().trim().length > 0 || attachments().length > 0
   /**
    * Starts the task with the prompt. The draft is consumed as the send starts: a
    * take that lands meanwhile is kept as the project's next draft, and rejoins
    * the prompt if the send fails.
    */
   const send = async () => {
-    if (!message().trim() || sending() || choosing() || unavailable()) return
+    if (!hasContent() || sending() || choosing() || unavailable()) return
     const sent = message()
+    const sentAttachments = attachments()
     const projectId = props.projectId
     const sentDraft = newTaskDraftId(projectId)
     setSending(true)
     setError('')
+    setAttachments([])
     clearDraft(sentDraft)
     try {
-      await startDraftTask({ projectId, baseBranch: baseBranch(), agentType: agent(), model: selectedModel(), directory: directory(), account: account(), message: sent.trim(), viewMode: agent() === 'claude' ? viewMode() : undefined })
+      await startDraftTask({
+        projectId,
+        baseBranch: baseBranch(),
+        agentType: agent(),
+        model: selectedModel(),
+        directory: directory(),
+        account: account(),
+        message: sent.trim(),
+        ...(sentAttachments.length > 0 ? { attachments: sentAttachments } : {}),
+        viewMode: agent() === 'claude' ? viewMode() : undefined,
+      })
       // Moved to another project while sending: that box stays open on its own draft.
       if (props.projectId === projectId) {
         setMessage(loadDraftMessage(sentDraft) ?? '')
+        setAttachments(loadDraftAttachments(sentDraft))
         props.onClose()
       }
     } catch (e) {
       const landed = loadDraftMessage(sentDraft)
       const back = landed ? insertDictation(sent, landed, null).text : sent
-      if (props.projectId === projectId) updateMessage(back)
-      else saveDraftMessage(sentDraft, back)
+      if (props.projectId === projectId) {
+        updateMessage(back)
+        if (sentAttachments.length > 0) updateAttachments(sentAttachments)
+      } else {
+        saveDraftMessage(sentDraft, back)
+        if (sentAttachments.length > 0) saveDraftAttachments(sentDraft, sentAttachments)
+      }
       // The account the task would run on can be unusable: that gets the account
       // toast, and the draft says what is wrong instead of printing the raw error.
       setError(failureText(e))
@@ -175,14 +374,16 @@ export function NewTaskView(props: {
   /** The header's project picker: the prompt moves with the draft to that project. */
   const changeProject = (id: string) => {
     if (id === props.projectId) return
-    if (message()) {
-      saveDraftMessage(newTaskDraftId(id), message())
+    if (message() || attachments().length > 0) {
+      if (message()) saveDraftMessage(newTaskDraftId(id), message())
+      if (attachments().length > 0) saveDraftAttachments(newTaskDraftId(id), attachments())
       clearDraft(draftId())
     }
     props.onProjectChange?.(id)
   }
   /** Close (X): the user is done with this draft. */
   const discard = () => {
+    setAttachments([])
     clearDraft(draftId())
     props.onClose()
   }
@@ -192,7 +393,7 @@ export function NewTaskView(props: {
     ;(props.onDismiss ?? props.onClose)()
   }
 
-  const sendBlocker = () => !message().trim() ? 'Write what the agent should do' : unavailable() ? `${agents.find(a => a.id === agent())?.name} is not installed` : choosing() ? 'Choosing a folder…' : ''
+  const sendBlocker = () => !hasContent() ? 'Write what the agent should do' : unavailable() ? `${agents.find(a => a.id === agent())?.name} is not installed` : choosing() ? 'Choosing a folder…' : ''
   const runInOptions = () => [
     ...(quick() ? [] : [{ value: 'worktree', label: 'New worktree' }, { value: 'project', label: 'Project folder' }]),
     ...(folder() ? [{ value: 'folder', label: folder()!.path.split('/').pop() || folder()!.path }] : []),
@@ -217,8 +418,51 @@ export function NewTaskView(props: {
     </p>
   )
 
+  const attachmentStrip = () => (
+    <Show when={attachments().length > 0}>
+      <div class="flex flex-wrap items-center gap-1.5 px-3.5 pb-2">
+        <For each={attachments()}>
+          {(att, idx) => (
+            <div class="group relative inline-flex items-center gap-1.5 pl-1 pr-1.5 py-1 rounded-md bg-surface-2 ring-1 ring-outline/10 max-w-48">
+              <button
+                type="button"
+                class="flex items-center gap-1.5 min-w-0 text-left"
+                title={att.name}
+                onClick={() => setPreviewImage(att)}
+              >
+                <BlobImage hash={att.hash} mimeType={att.mimeType} alt={att.name} class="w-6 h-6 rounded object-cover shrink-0 bg-surface-3" />
+                <span class="text-[11px] text-text-secondary truncate">{att.name}</span>
+              </button>
+              <button
+                type="button"
+                aria-label={`Remove ${att.name}`}
+                disabled={sending()}
+                onClick={() => removeAttachment(idx())}
+                class="p-0.5 rounded text-text-dim hover:text-text-primary hover:bg-surface-3 transition-colors shrink-0"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+        </For>
+      </div>
+    </Show>
+  )
+
   const composerControls = () => (
     <div class="flex items-end gap-2 px-3 pb-3">
+      <input
+        ref={fileInput}
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        class="hidden"
+        onChange={e => {
+          const files = e.currentTarget.files
+          if (files && files.length > 0) void addFiles(files)
+          e.currentTarget.value = ''
+        }}
+      />
       <div class="flex-1 min-w-0 flex flex-wrap items-center gap-1.5">
         <HarnessModelPicker agent={agent()} model={selectedModel()} account={account()} projectId={props.projectId} disabled={sending()}
           onPick={(nextAgent, nextModel, nextAccount) => { setAgent(nextAgent); setModel(nextModel); setAccount(nextAccount ?? PROJECT_DEFAULT) }} />
@@ -244,6 +488,16 @@ export function NewTaskView(props: {
           </div>
         </Show>
       </div>
+      <button
+        type="button"
+        aria-label="Attach image"
+        title="Attach image"
+        disabled={sending()}
+        onClick={() => fileInput?.click()}
+        class="w-7 h-7 shrink-0 rounded-md flex items-center justify-center text-text-muted hover:text-text-primary hover:bg-surface-2 disabled:opacity-40 transition-colors"
+      >
+        <Paperclip size={14} />
+      </button>
       <DictationControl available={dictationTarget()} />
       <button aria-label="Send" title={sendBlocker() || 'Start the task (Enter) · Shift+Enter for a new line'} disabled={!!sendBlocker() || sending()} onClick={send}
         class="w-8 h-8 shrink-0 rounded-lg flex items-center justify-center bg-accent text-accent-foreground disabled:bg-transparent disabled:ring-1 disabled:ring-outline/15 disabled:text-text-dim transition-colors">
@@ -253,10 +507,19 @@ export function NewTaskView(props: {
   )
 
   return (
+    <>
     <Show
       when={isPalette()}
       fallback={
-        <section class="flex flex-col h-full min-h-0 bg-surface-0" aria-label="New task">
+        <section
+          ref={el => { dropZoneEl = el }}
+          class="flex flex-col h-full min-h-0 bg-surface-0"
+          aria-label="New task"
+          onPaste={handlePaste}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+        >
           <header class="flex items-center justify-between pt-10 px-5 pb-3 drag-region" data-tauri-drag-region>
             <div class="min-w-0 flex items-center gap-2 text-xs text-text-muted"><span class="shrink-0">New task</span><span class="text-text-dim">/</span>
               <Show when={props.onProjectChange && props.projectOptions} fallback={<span class="text-text-secondary truncate">{project()?.name}</span>}>
@@ -284,11 +547,15 @@ export function NewTaskView(props: {
                 </div>
               </Show>
               <Show when={source() === 'local'}>
-                <div class="rounded-xl bg-surface-1 ring-1 ring-outline/10 focus-within:ring-accent/40 transition-colors">
-                  <textarea ref={textarea} data-dictation-target="true" aria-label="Task prompt" placeholder={quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`} value={message()} disabled={sending()}
+                <div
+                  class="rounded-xl ring-1 focus-within:ring-accent/40 transition-colors"
+                  classList={{ 'ring-accent/60 bg-accent/5': showDropTarget(), 'ring-outline/10 bg-surface-1': !showDropTarget() }}
+                >
+                  <textarea ref={textarea} data-dictation-target="true" aria-label="Task prompt" placeholder={showDropTarget() ? 'Drop files here...' : quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`} value={message()} disabled={sending()}
                     class="w-full min-h-20 max-h-64 resize-none bg-transparent text-sm text-text-primary p-4 outline-none leading-relaxed"
                     onInput={e => updateMessage(e.currentTarget.value)}
                     onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send() } }} />
+                  {attachmentStrip()}
                   {composerControls()}
                 </div>
                 <div class="mt-2.5">{footerHint()}</div>
@@ -322,10 +589,16 @@ export function NewTaskView(props: {
         onMouseDown={(e) => { if (e.target === e.currentTarget) dismiss() }}
       >
         <section
+          ref={el => { dropZoneEl = el }}
           role="dialog"
           aria-modal="true"
           aria-label="New task"
-          class="w-full max-w-[640px] max-h-[76vh] bg-surface-2 ring-1 ring-outline/12 rounded-xl shadow-2xl overflow-hidden flex flex-col"
+          class="w-full max-w-[640px] max-h-[76vh] bg-surface-2 ring-1 rounded-xl shadow-2xl overflow-hidden flex flex-col transition-colors"
+          classList={{ 'ring-accent/60': showDropTarget(), 'ring-outline/12': !showDropTarget() }}
+          onPaste={handlePaste}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
         >
           <header class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b-1 border-b-solid border-b-outline/8 bg-surface-2 shrink-0">
             <div class="min-w-0 flex items-center gap-2 text-xs text-text-muted">
@@ -367,19 +640,20 @@ export function NewTaskView(props: {
             </div>
           </header>
 
-          <div class="flex-1 min-h-0 overflow-y-auto bg-surface-1">
+          <div class="flex-1 min-h-0 overflow-y-auto transition-colors" classList={{ 'bg-accent/5': showDropTarget(), 'bg-surface-1': !showDropTarget() }}>
             <h1 class="sr-only">{quick() ? 'What should the agent look into?' : 'What should the agent do?'}</h1>
             <Show when={source() === 'local'}>
               <textarea
                 ref={textarea}
                 aria-label="Task prompt"
-                placeholder={quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`}
+                placeholder={showDropTarget() ? 'Drop files here...' : quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`}
                 value={message()}
                 disabled={sending()}
                 class="w-full min-h-24 max-h-60 resize-none bg-transparent text-sm text-text-primary px-4 pt-3.5 pb-2 outline-none leading-relaxed placeholder:text-text-dim"
                 onInput={e => updateMessage(e.currentTarget.value)}
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send() } }}
               />
+              {attachmentStrip()}
               {composerControls()}
               <Show when={unavailable()}>
                 <p class="px-4 pb-2.5 text-xs text-status-error">{agents.find(a => a.id === agent())?.name} is not installed. Choose an installed agent.</p>
@@ -417,5 +691,17 @@ export function NewTaskView(props: {
         </section>
       </div>
     </Show>
+    <Show when={previewImage()}>
+      {(img) => (
+        <ImageViewer
+          open={true}
+          hash={img().hash}
+          mimeType={img().mimeType}
+          name={img().name}
+          onClose={() => setPreviewImage(null)}
+        />
+      )}
+    </Show>
+    </>
   )
 }

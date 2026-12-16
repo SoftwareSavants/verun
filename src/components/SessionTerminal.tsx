@@ -75,6 +75,7 @@ export const SessionTerminal: Component<Props> = (props) => {
     const tid = terminalId()
     const paths = event.payload.paths ?? []
     if (disposed || !tid || paths.length === 0 || !root?.getClientRects().length) return
+    if (document.querySelector('[data-new-task-palette]')) return
     const position = event.payload.position
     if (position) {
       const scale = window.devicePixelRatio || 1

@@ -1517,6 +1517,7 @@ export const MessageInput: Component<Props> = (props) => {
   const dropZone = () => composerRoot?.closest<HTMLElement>('[data-chat-drop-zone]') ?? composerRoot
   /** Whether client point (x, y) is over the visible drop zone; no point means anywhere. */
   const isOverDropZone = (x?: number, y?: number) => {
+    if (document.querySelector('[data-new-task-palette]')) return false
     const zone = dropZone()
     if (!zone?.getClientRects().length) return false
     if (x === undefined || y === undefined) return true

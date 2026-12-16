@@ -148,4 +148,19 @@ describe('dropping files on the chat', () => {
     await flush()
     expect(container.textContent).not.toContain('Drop files here...')
   })
+
+  test('ignores drops while the new-task palette overlay is open', async () => {
+    const { container } = renderChat()
+    const overlay = document.createElement('div')
+    overlay.setAttribute('data-new-task-palette', '')
+    document.body.appendChild(overlay)
+    try {
+      await flush()
+      for (const h of drops['tauri://drag-drop'] ?? []) h({ payload: { paths: ['/Users/me/spec.pdf'], position: { x: 100, y: 100 } } })
+      await flush()
+      expect(editor(container).textContent).not.toContain('spec.pdf')
+    } finally {
+      overlay.remove()
+    }
+  })
 })
