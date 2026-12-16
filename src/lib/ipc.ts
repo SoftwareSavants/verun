@@ -837,3 +837,55 @@ export const voiceRequestMicrophone = () =>
   invoke<MicPermission>('voice_request_microphone')
 export const voiceOpenAccessibilitySettings = () =>
   invoke<void>('voice_open_accessibility_settings')
+
+// Mobile companion
+export interface CompanionQr {
+  url: string
+  svg: string
+  pairSessionId: string
+  expiresAt: number
+}
+
+export interface PairedDevice {
+  id: string
+  name: string
+  platform: string
+  pairedAt: number
+  lastSeenAt: number | null
+  pushToken: string | null
+  revokedAt: number | null
+}
+
+export interface CompanionStatus {
+  enabled: boolean
+  connected: boolean
+  pairedCount: number
+  deviceId: string
+  relayUrl: string
+}
+
+export interface CompanionIdentityStatus {
+  status: string
+  signingPkB64: string
+}
+
+export const companionStartPairing = () =>
+  invoke<CompanionQr>('companion_start_pairing')
+export const companionCancelPairing = (pairSessionId: string) =>
+  invoke<void>('companion_cancel_pairing', { pairSessionId })
+export const companionPollPairing = (pairSessionId: string) =>
+  invoke<PairedDevice | null>('companion_poll_pairing', { pairSessionId })
+export const companionListDevices = () =>
+  invoke<PairedDevice[]>('companion_list_devices')
+export const companionRevokeDevice = (id: string) =>
+  invoke<void>('companion_revoke_device', { id })
+export const companionGetStatus = () =>
+  invoke<CompanionStatus>('companion_get_status')
+export const companionSetEnabled = (enabled: boolean) =>
+  invoke<void>('companion_set_enabled', { enabled })
+export const companionSetRelayUrl = (url: string) =>
+  invoke<void>('companion_set_relay_url', { url })
+export const companionRegisterIdentity = () =>
+  invoke<CompanionIdentityStatus>('companion_register_identity')
+export const companionRotateIdentity = () =>
+  invoke<CompanionIdentityStatus>('companion_rotate_identity')

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Mobile companion backend and Settings UI: QR pairing over `Noise_IK_25519_ChaChaPoly_SHA256`, per-connection binary relay WebSocket sessions with automatic `SessionReset` re-handshake, offline encrypted push dispatch with dead-token eviction, relay-side `/pair/revoke`, chunked session output backfill, and Settings > Mobile Companion controls
 - Pasting, dropping, and attaching files in the **New task** dialog: images attach with preview thumbnails (and persist in drafts / forward to `sendMessage` and `queueMessage`), non-image files from Finder or the file tree insert `@path` mentions, and background chat/terminal panes ignore native drops while the New Task palette is open
 
 ## 0.23.0 - 2026-12-15

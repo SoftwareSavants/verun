@@ -11,6 +11,7 @@ mod claude_jsonl;
 mod claude_terminal;
 mod claude_transcript_tail;
 mod cloud_import;
+pub mod companion;
 mod db;
 mod env_path;
 mod fd_limit;
@@ -238,6 +239,26 @@ pub fn run() {
                 voice_handle.state::<voice::runtime::VoiceService>().attach_listener();
             });
             app.manage(blob::AppDataDir(app_data_dir.clone()));
+
+            // Mobile companion: load/create long-term identity, install event
+            // bridge, and auto-start WS + router if enabled in app_meta.
+            match companion::keys::load_or_create() {
+                Ok(keys) => {
+                    let companion_state = companion::CompanionState::new(keys);
+                    let bridge = companion::bridge::Bridge::new();
+                    bridge.install(app.handle());
+                    app.manage(bridge);
+                    app.manage(companion_state.clone());
+                    let companion_app = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        companion::runtime::restore_from_persisted(&companion_app, &companion_state)
+                            .await;
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[verun] companion key init failed: {e}");
+                }
+            }
 
             // Reattach any surviving detached `verun-shim` sessions & PTYs from
             // a live update restart BEFORE `.setup()` returns (and before
@@ -800,6 +821,17 @@ pub fn run() {
             // Resource monitor
             ipc::set_resource_monitor_overlay_open,
             ipc::get_resource_usage_now,
+            // Mobile companion
+            ipc::companion_start_pairing,
+            ipc::companion_cancel_pairing,
+            ipc::companion_poll_pairing,
+            ipc::companion_list_devices,
+            ipc::companion_revoke_device,
+            ipc::companion_get_status,
+            ipc::companion_set_enabled,
+            ipc::companion_set_relay_url,
+            ipc::companion_register_identity,
+            ipc::companion_rotate_identity,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Verun")

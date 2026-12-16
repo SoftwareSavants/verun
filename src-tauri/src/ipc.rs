@@ -4559,6 +4559,319 @@ pub async fn voice_open_accessibility_settings(app: AppHandle) -> Result<(), Voi
     voice_blocking(app, VoiceService::open_accessibility_settings).await
 }
 
+// ---------------------------------------------------------------------------
+// Mobile companion
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionQr {
+    pub url: String,
+    pub svg: String,
+    pub pair_session_id: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    pub paired_count: usize,
+    pub device_id: String,
+    pub relay_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionIdentityStatus {
+    pub status: String,
+    pub signing_pk_b64: String,
+}
+
+fn relay_client_from_keys(
+    relay_url: String,
+    keys: &crate::companion::keys::CompanionKeys,
+) -> crate::companion::relay::RelayClient {
+    let creds = crate::companion::relay::RelayCreds {
+        device_id: keys.device_id.clone(),
+        signing_sk: keys.ed_secret,
+    };
+    crate::companion::relay::RelayClient::new(relay_url, creds)
+}
+
+#[tauri::command]
+pub async fn companion_start_pairing(
+    state: State<'_, crate::companion::CompanionState>,
+) -> Result<CompanionQr, String> {
+    let (raw_code, display_code, commit_b64) = crate::companion::pair::generate_pairing_code();
+    let relay_url = state.relay_url.read().await.clone();
+    let keys = state.keys.read().await.clone();
+    let client = relay_client_from_keys(relay_url.clone(), &keys);
+
+    // Ensure our Ed25519 identity is registered on the relay before calling
+    // X-Verun-Auth signed `/pair/init` (idempotent).
+    crate::companion::identity::register(&client, &keys, None)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let init = client
+        .pair_init(&commit_b64)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let pending = crate::companion::pair::PendingPair::new(
+        keys.device_id.clone(),
+        raw_code,
+        init.pair_session_id.clone(),
+        init.expires_at,
+        &keys,
+    )?;
+    state
+        .pending_pairs
+        .lock()
+        .await
+        .insert(init.pair_session_id.clone(), pending);
+
+    let qr = crate::companion::pair::QrPayload {
+        relay: relay_url,
+        desktop_device_id: keys.device_id.clone(),
+        desktop_static_pk: keys.x_public,
+        desktop_signing_pk: keys.ed_public,
+        pairing_code: display_code,
+        pair_session_id: init.pair_session_id.clone(),
+        expires_at: init.expires_at,
+    };
+    let url = qr.url();
+    let code = qrcode::QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(256, 256)
+        .dark_color(qrcode::render::svg::Color("#ffffff"))
+        .light_color(qrcode::render::svg::Color("#000000"))
+        .build();
+    Ok(CompanionQr {
+        url,
+        svg,
+        pair_session_id: init.pair_session_id,
+        expires_at: init.expires_at,
+    })
+}
+
+#[tauri::command]
+pub async fn companion_cancel_pairing(
+    state: State<'_, crate::companion::CompanionState>,
+    pair_session_id: String,
+) -> Result<(), String> {
+    state.pending_pairs.lock().await.remove(&pair_session_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn companion_poll_pairing(
+    app: AppHandle,
+    state: State<'_, crate::companion::CompanionState>,
+    pool: State<'_, SqlitePool>,
+    pair_session_id: String,
+) -> Result<Option<crate::companion::paired::PairedDevice>, String> {
+    let relay_url = state.relay_url.read().await.clone();
+    let keys = state.keys.read().await.clone();
+    let client = relay_client_from_keys(relay_url, &keys);
+
+    let fetch = client
+        .pair_fetch(&pair_session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(handshake_b64) = fetch.handshake else {
+        return Ok(None);
+    };
+    let phone_did = fetch
+        .phone_device_id
+        .ok_or_else(|| "missing_phone_device_id".to_string())?;
+    let msg1 = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        handshake_b64.as_bytes(),
+    )
+    .map_err(|e| format!("handshake_b64: {e}"))?;
+
+    let mut pending = match state.pending_pairs.lock().await.remove(&pair_session_id) {
+        Some(p) => p,
+        None => return Err("pair_session_unknown".to_string()),
+    };
+    if pending.expires_at != 0 && pending.expires_at < task::epoch_ms() {
+        return Err("pair_session_expired".to_string());
+    }
+
+    let completion = pending.finalize(&msg1)?;
+
+    if completion.phone_device_id != phone_did {
+        return Err("phone_device_id_mismatch".to_string());
+    }
+
+    client
+        .pair_complete(&pair_session_id, &phone_did, &completion.msg2)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    crate::companion::paired::insert(
+        &pool,
+        &completion.phone_device_id,
+        &completion.name,
+        &completion.platform,
+        &completion.static_pk,
+        &completion.signing_pk,
+        task::epoch_ms(),
+        completion.push_token.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let devices = crate::companion::paired::list(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::companion::events::emit(&app).await;
+    Ok(devices
+        .into_iter()
+        .find(|d| d.id == completion.phone_device_id))
+}
+
+#[tauri::command]
+pub async fn companion_list_devices(
+    pool: State<'_, SqlitePool>,
+) -> Result<Vec<crate::companion::paired::PairedDevice>, String> {
+    crate::companion::paired::list(&pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn companion_revoke_device(
+    app: AppHandle,
+    state: State<'_, crate::companion::CompanionState>,
+    pool: State<'_, SqlitePool>,
+    id: String,
+) -> Result<(), String> {
+    // Evict live Noise session + subscription immediately.
+    {
+        let slot = state.runtime.lock().await;
+        if let Some(rt) = slot.as_ref() {
+            rt.evict_peer(&id);
+        }
+    }
+    // Best-effort relay-side revocation so pair_edges is removed in D1.
+    let relay_url = state.relay_url.read().await.clone();
+    let keys = state.keys.read().await.clone();
+    let client = relay_client_from_keys(relay_url, &keys);
+    let _ = client.revoke_pair(&id).await;
+
+    crate::companion::paired::revoke(&pool, &id, task::epoch_ms())
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::companion::events::emit(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn companion_get_status(
+    state: State<'_, crate::companion::CompanionState>,
+    pool: State<'_, SqlitePool>,
+) -> Result<CompanionStatus, String> {
+    let status = state.status.read().await.clone();
+    let devices = crate::companion::paired::list(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let relay_url = state.relay_url.read().await.clone();
+    let device_id = state.keys.read().await.device_id.clone();
+    Ok(CompanionStatus {
+        enabled: status.enabled,
+        connected: status.connected,
+        paired_count: devices.len(),
+        device_id,
+        relay_url,
+    })
+}
+
+#[tauri::command]
+pub async fn companion_set_enabled(
+    app: AppHandle,
+    state: State<'_, crate::companion::CompanionState>,
+    pool: State<'_, SqlitePool>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.status.write().await.enabled = enabled;
+    let _ = crate::db::write_meta(
+        pool.inner(),
+        "companion.enabled",
+        if enabled { "1" } else { "0" },
+    )
+    .await;
+    let mut slot = state.runtime.lock().await;
+    if enabled {
+        if slot.is_none() {
+            *slot = crate::companion::runtime::start(&app, state.inner()).await;
+        }
+    } else if let Some(rt) = slot.take() {
+        rt.shutdown();
+        state.status.write().await.connected = false;
+    }
+    drop(slot);
+    crate::companion::events::emit(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn companion_set_relay_url(
+    app: AppHandle,
+    state: State<'_, crate::companion::CompanionState>,
+    pool: State<'_, SqlitePool>,
+    url: String,
+) -> Result<(), String> {
+    *state.relay_url.write().await = url.clone();
+    let _ = crate::db::write_meta(pool.inner(), "companion.relay_url", &url).await;
+    crate::companion::runtime::restart_if_running(&app, state.inner()).await;
+    crate::companion::events::emit(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn companion_register_identity(
+    state: State<'_, crate::companion::CompanionState>,
+) -> Result<CompanionIdentityStatus, String> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    let relay_url = state.relay_url.read().await.clone();
+    let keys = state.keys.read().await.clone();
+    let client = relay_client_from_keys(relay_url, &keys);
+    let res = crate::companion::identity::register(&client, &keys, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(CompanionIdentityStatus {
+        status: res.status,
+        signing_pk_b64: B64.encode(keys.ed_public),
+    })
+}
+
+#[tauri::command]
+pub async fn companion_rotate_identity(
+    app: AppHandle,
+    state: State<'_, crate::companion::CompanionState>,
+    pool: State<'_, SqlitePool>,
+) -> Result<CompanionIdentityStatus, String> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    let relay_url = state.relay_url.read().await.clone();
+    let current = state.keys.read().await.clone();
+    let client = relay_client_from_keys(relay_url, &current);
+    let new_keys = crate::companion::identity::rotate(&client, &pool, &current).await?;
+    let signing_pk_b64 = B64.encode(new_keys.ed_public);
+    *state.keys.write().await = new_keys;
+    crate::companion::runtime::restart_if_running(&app, state.inner()).await;
+    Ok(CompanionIdentityStatus {
+        status: "rotated".into(),
+        signing_pk_b64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
