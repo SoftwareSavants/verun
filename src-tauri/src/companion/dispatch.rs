@@ -254,7 +254,7 @@ async fn send_message(
             task_name: t.name,
             agent_type: session.agent_type.clone(),
             account_id: session.account_id,
-            external: false,
+            external: true,
             wakeup_reason: None,
         },
     )
