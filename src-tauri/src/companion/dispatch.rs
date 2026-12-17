@@ -458,13 +458,42 @@ pub fn parse_output_lines_to_items(lines: &[db::OutputLine]) -> Vec<Value> {
     let mut items = Vec::new();
     for row in lines {
         if let Ok(parsed) = serde_json::from_str::<Value>(&row.line) {
-            if parsed.get("type").and_then(|v| v.as_str()) == Some("verun_items") {
-                if let Some(arr) = parsed.get("items").and_then(|v| v.as_array()) {
-                    for it in arr {
-                        items.push(normalize_output_item(it.clone()));
+            match parsed.get("type").and_then(|v| v.as_str()) {
+                Some("verun_items") => {
+                    if let Some(arr) = parsed.get("items").and_then(|v| v.as_array()) {
+                        for it in arr {
+                            items.push(normalize_output_item(it.clone()));
+                        }
+                        continue;
+                    }
+                }
+                Some("verun_user_message") => {
+                    let text = parsed
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        items.push(serde_json::json!({
+                            "kind": "userMessage",
+                            "text": text,
+                            "timestamp": row.emitted_at,
+                        }));
                     }
                     continue;
                 }
+                Some("verun_turn_snapshot") => {
+                    let uuid = parsed
+                        .get("messageUuid")
+                        .or_else(|| parsed.get("message_uuid"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    items.push(serde_json::json!({
+                        "kind": "turnSnapshot",
+                        "messageUuid": uuid,
+                    }));
+                    continue;
+                }
+                _ => {}
             }
             if parsed.get("kind").is_some() {
                 items.push(normalize_output_item(parsed));
@@ -608,6 +637,41 @@ mod tests {
                 _ => panic!("expected Backfill"),
             }
         }
+    }
+
+    #[test]
+    fn parse_verun_user_message_and_turn_snapshot_envelopes() {
+        let lines = vec![
+            db::OutputLine {
+                id: 1,
+                session_id: "s1".into(),
+                line: serde_json::json!({
+                    "type": "verun_user_message",
+                    "text": "we need a better name",
+                    "attachments": [],
+                    "plan_mode": false
+                })
+                .to_string(),
+                emitted_at: 1234,
+            },
+            db::OutputLine {
+                id: 2,
+                session_id: "s1".into(),
+                line: serde_json::json!({
+                    "type": "verun_turn_snapshot",
+                    "messageUuid": "uuid-1"
+                })
+                .to_string(),
+                emitted_at: 1235,
+            },
+        ];
+        let items = parse_output_lines_to_items(&lines);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["kind"], "userMessage");
+        assert_eq!(items[0]["text"], "we need a better name");
+        assert_eq!(items[0]["timestamp"], 1234);
+        assert_eq!(items[1]["kind"], "turnSnapshot");
+        assert_eq!(items[1]["messageUuid"], "uuid-1");
     }
 
     #[tokio::test]
