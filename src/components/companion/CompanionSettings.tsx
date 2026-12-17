@@ -141,7 +141,11 @@ export const CompanionSettings: Component = () => {
         onClose={() => setPairOpen(false)}
         onPaired={() => {
           setRefreshToken((n) => n + 1)
-          void loadStatus()
+          if (!status()?.enabled) {
+            void toggleEnabled(true)
+          } else {
+            void loadStatus()
+          }
         }}
       />
 

@@ -1,5 +1,5 @@
-import { Component, Show, createSignal, createEffect, onCleanup } from 'solid-js'
-import { Loader2, Smartphone, Copy, Check } from 'lucide-solid'
+import { Component, Show, createSignal, createEffect, on, onCleanup } from 'solid-js'
+import { Loader2, Smartphone, Copy, Check, X } from 'lucide-solid'
 import { Dialog } from '../Dialog'
 import * as ipc from '../../lib/ipc'
 import { addToast } from '../../store/ui'
@@ -20,6 +20,10 @@ export const PairDialog: Component<Props> = (props) => {
     setLoading(true)
     try {
       const result = await ipc.companionStartPairing()
+      if (!props.open) {
+        void ipc.companionCancelPairing(result.pairSessionId).catch(() => {})
+        return
+      }
       setQr(result)
     } catch (e) {
       addToast(`Pairing failed: ${e}`, 'error')
@@ -29,13 +33,24 @@ export const PairDialog: Component<Props> = (props) => {
     }
   }
 
-  createEffect(() => {
-    if (props.open && !qr()) startPairing()
-  })
+  // Only start a pairing session when `open` transitions to true, and clear on close.
+  createEffect(
+    on(
+      () => props.open,
+      (isOpen) => {
+        if (isOpen) {
+          void startPairing()
+        } else {
+          setQr(null)
+          setCopied(false)
+        }
+      },
+    ),
+  )
 
   createEffect(() => {
     const current = qr()
-    if (!current) return
+    if (!current || !props.open) return
     const tick = () => {
       const left = Math.max(0, Math.ceil((current.expiresAt - Date.now()) / 1000))
       setRemaining(left)
@@ -49,7 +64,7 @@ export const PairDialog: Component<Props> = (props) => {
   // call returns null until msg1 lands. Stop on success, expiry, or close.
   createEffect(() => {
     const current = qr()
-    if (!current) return
+    if (!current || !props.open) return
     let stopped = false
     const id = setInterval(async () => {
       if (stopped) return
@@ -59,17 +74,13 @@ export const PairDialog: Component<Props> = (props) => {
           stopped = true
           addToast(`Paired with ${device.name}`, 'success')
           props.onPaired?.()
-          setQr(null)
           props.onClose()
         }
       } catch (e) {
-        // Silent on transient errors; the user can cancel manually.
-        // A 410 (expired) bubbles up; surface it once.
         const msg = String(e)
         if (msg.includes('expired') || msg.includes('not_found')) {
           stopped = true
-          addToast(`Pairing expired`, 'error')
-          setQr(null)
+          addToast('Pairing expired', 'error')
           props.onClose()
         }
       }
@@ -82,12 +93,14 @@ export const PairDialog: Component<Props> = (props) => {
 
   const handleClose = async () => {
     const current = qr()
-    if (current) {
-      try { await ipc.companionCancelPairing(current.pairSessionId) } catch {}
-    }
-    setQr(null)
-    setCopied(false)
     props.onClose()
+    if (current) {
+      try {
+        await ipc.companionCancelPairing(current.pairSessionId)
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   const copyUrl = async () => {
@@ -98,37 +111,60 @@ export const PairDialog: Component<Props> = (props) => {
     setTimeout(() => setCopied(false), 1500)
   }
 
+  const formattedRemaining = () => {
+    const s = remaining()
+    const m = Math.floor(s / 60)
+    const sec = s % 60
+    return `${m}:${sec.toString().padStart(2, '0')}`
+  }
+
   return (
-    <Dialog open={props.open} onClose={handleClose} width="24rem">
-      <div class="flex items-center gap-2 mb-4">
-        <Smartphone size={16} class="text-accent" />
-        <h2 class="text-sm font-semibold text-text-primary">Pair a phone</h2>
+    <Dialog open={props.open} onClose={handleClose} width="22rem">
+      <div class="flex items-center justify-between mb-3">
+        <div class="flex items-center gap-2">
+          <Smartphone size={15} class="text-accent" />
+          <h2 class="text-sm font-semibold text-text-primary">Pair a phone</h2>
+        </div>
+        <button
+          onClick={handleClose}
+          class="p-1 rounded-md text-text-dim hover:text-text-primary hover:bg-surface-3 transition-colors"
+          aria-label="Close"
+        >
+          <X size={14} />
+        </button>
       </div>
 
-      <Show when={!loading() && qr()} fallback={
-        <div class="flex items-center justify-center py-12">
-          <Loader2 size={24} class="text-text-dim animate-spin" />
-        </div>
-      }>
-        <div class="text-xs text-text-dim mb-3">
-          Scan with the Verun mobile app. The code expires in {remaining()}s.
-        </div>
+      <Show
+        when={!loading() && qr()}
+        fallback={
+          <div class="flex flex-col items-center justify-center py-16 gap-2">
+            <Loader2 size={22} class="text-text-dim animate-spin" />
+            <span class="text-xs text-text-dim">Generating pairing code…</span>
+          </div>
+        }
+      >
+        <p class="text-xs text-text-dim mb-4 leading-relaxed">
+          Scan with the Verun mobile app. Expires in{' '}
+          <span class="font-mono text-text-secondary">{formattedRemaining()}</span>.
+        </p>
 
-        <div class="flex items-center justify-center bg-white rounded-lg p-3 mb-4 ring-1 ring-white/10">
-          <div
-            class="w-64 h-64"
-            innerHTML={qr()!.svg}
-          />
+        <div class="flex items-center justify-center mb-4">
+          <div class="bg-white rounded-xl p-4 ring-1 ring-border shadow-sm">
+            <div
+              class="w-52 h-52 [&>svg]:w-full [&>svg]:h-full [&>svg]:block"
+              innerHTML={qr()!.svg}
+            />
+          </div>
         </div>
 
         <button
-          class="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-xs bg-surface-2 ring-1 ring-white/8 hover:ring-accent/40 text-text-muted hover:text-text-secondary transition-colors mb-1"
+          class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium bg-surface-1 border border-border hover:border-border-active text-text-secondary hover:text-text-primary transition-colors"
           onClick={copyUrl}
         >
-          <Show when={copied()} fallback={<Copy size={12} />}>
-            <Check size={12} class="text-accent" />
+          <Show when={copied()} fallback={<Copy size={13} />}>
+            <Check size={13} class="text-accent" />
           </Show>
-          {copied() ? 'Copied' : 'Copy pairing URL'}
+          {copied() ? 'Copied pairing URL' : 'Copy pairing URL'}
         </button>
       </Show>
     </Dialog>

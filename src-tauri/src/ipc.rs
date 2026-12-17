@@ -4646,9 +4646,9 @@ pub async fn companion_start_pairing(
     let code = qrcode::QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
     let svg = code
         .render::<qrcode::render::svg::Color>()
-        .min_dimensions(256, 256)
-        .dark_color(qrcode::render::svg::Color("#ffffff"))
-        .light_color(qrcode::render::svg::Color("#000000"))
+        .quiet_zone(false)
+        .dark_color(qrcode::render::svg::Color("#111114"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
         .build();
     Ok(CompanionQr {
         url,

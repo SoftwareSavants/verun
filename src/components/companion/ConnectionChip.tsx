@@ -14,7 +14,7 @@ export const ConnectionChip: Component<Props> = (props) => {
   }
 
   const tone = () => {
-    if (!props.enabled) return 'bg-surface-2 text-text-dim ring-white/8'
+    if (!props.enabled) return 'bg-surface-2 text-text-dim ring-border'
     if (!props.connected) return 'bg-amber-500/10 text-amber-400 ring-amber-500/20'
     return 'bg-green-500/10 text-green-400 ring-green-500/20'
   }

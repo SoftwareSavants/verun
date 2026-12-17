@@ -55,7 +55,7 @@ export const PairedDevicesList: Component<Props> = (props) => {
         <ul class="space-y-1.5">
           <For each={devices()}>
             {(d) => (
-              <li class="flex items-center gap-3 px-3 py-2 rounded-lg bg-surface-2 ring-1 ring-white/5">
+              <li class="flex items-center gap-3 px-3 py-2 rounded-lg bg-surface-2 ring-1 ring-border">
                 <Smartphone size={14} class="text-text-dim shrink-0" />
                 <div class="flex-1 min-w-0">
                   <div class="text-xs text-text-primary truncate">{d.name}</div>

@@ -51,18 +51,23 @@ describe('PairDialog poll-for-completion', () => {
     await waitFor(() => expect(pollMock).toHaveBeenCalledWith('session-1'))
   })
 
-  test('when poll returns a paired device, fires onPaired and onClose', async () => {
+  test('when poll returns a paired device, fires onPaired and onClose without restarting pairing', async () => {
     pollMock.mockResolvedValueOnce(fakeDevice())
-    const onClose = vi.fn()
     const onPaired = vi.fn()
+    const { createSignal } = await import('solid-js')
+    const [open, setOpen] = createSignal(true)
+    const onClose = vi.fn(() => setOpen(false))
     render(() => (
-      <PairDialog open={true} onClose={onClose} onPaired={onPaired} />
+      <PairDialog open={open()} onClose={onClose} onPaired={onPaired} />
     ))
-    await vi.waitFor(() => expect(startMock).toHaveBeenCalled())
+    await vi.waitFor(() => expect(startMock).toHaveBeenCalledTimes(1))
     await Promise.resolve()
     await Promise.resolve()
     vi.advanceTimersByTime(2000)
     await waitFor(() => expect(onPaired).toHaveBeenCalled())
     await waitFor(() => expect(onClose).toHaveBeenCalled())
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(startMock).toHaveBeenCalledTimes(1)
   })
 })
