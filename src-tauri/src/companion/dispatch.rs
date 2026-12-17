@@ -197,7 +197,14 @@ pub async fn dispatch_call(
             encode(&entries)
         }
         PhoneCommand::GetActiveSessions => {
-            let ids = task::get_active_session_ids(&deps.active);
+            // Only report sessions with an active turn in flight (`busy == true`),
+            // not persistent CLI processes sitting warm/idle between turns.
+            let ids: Vec<String> = deps
+                .active
+                .iter()
+                .filter(|e| e.value().busy.load(std::sync::atomic::Ordering::SeqCst))
+                .map(|e| e.key().clone())
+                .collect();
             encode(&ids)
         }
     }
