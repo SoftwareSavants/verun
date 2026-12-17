@@ -100,10 +100,20 @@ export function NewTaskView(props: {
   let fileInput: HTMLInputElement | undefined
   let dropZoneEl: HTMLElement | undefined
 
+  const appendAttachmentsToDraft = (originDraftId: string, added: AttachmentRef[]) => {
+    if (added.length === 0) return
+    if (draftId() === originDraftId) {
+      updateAttachments([...attachments(), ...added])
+    } else {
+      saveDraftAttachments(originDraftId, [...loadDraftAttachments(originDraftId), ...added])
+    }
+  }
+
   const addFiles = async (files: FileList | File[]) => {
+    const originDraftId = draftId()
     const results = await Promise.all(Array.from(files).map(fileToAttachmentRef))
     const valid = results.filter((a): a is AttachmentRef => a !== null)
-    if (valid.length > 0) updateAttachments([...attachments(), ...valid])
+    appendAttachmentsToDraft(originDraftId, valid)
   }
 
   /** Insert @-mention tokens at the textarea caret (or at the end if unfocused). */
@@ -127,6 +137,7 @@ export function NewTaskView(props: {
   /** Native file paths (drop / Finder paste): images attach, everything else becomes an @-mention. */
   const addFilePaths = async (paths: string[]) => {
     if (paths.length === 0) return
+    const originDraftId = draftId()
     const images = paths.filter(isImagePath)
     const others = paths.filter(p => !isImagePath(p))
     const base = mentionBasePath()
@@ -141,7 +152,7 @@ export function NewTaskView(props: {
       }
     }))
     const valid = refs.filter((a): a is AttachmentRef => a !== null)
-    if (valid.length > 0) updateAttachments([...attachments(), ...valid])
+    appendAttachmentsToDraft(originDraftId, valid)
   }
 
   const removeAttachment = (index: number) => {

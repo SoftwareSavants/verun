@@ -7,7 +7,10 @@ import { render, cleanup, screen } from '@solidjs/testing-library'
 // section can be asked for again. A project's id stands in for the section here:
 // it is a real section today, and the page names it in its header.
 // Settings reads the accounts when it opens.
-vi.mock('../lib/ipc', () => ({ listAccounts: vi.fn(() => Promise.resolve({ accounts: [], defaults: [], projectAccounts: [] })) }))
+vi.mock('../lib/ipc', () => ({
+  listAccounts: vi.fn(() => Promise.resolve({ accounts: [], defaults: [], projectAccounts: [] })),
+  refreshAgents: vi.fn(() => Promise.resolve()),
+}))
 vi.mock('../store/tasks', () => ({ createTask: vi.fn(), activeTasksForProject: () => [] }))
 vi.mock('../store/sessions', () => ({ sendMessage: vi.fn(), setSessions: vi.fn(), setOutputItems: vi.fn() }))
 vi.mock('../lib/notifications', () => ({ notificationsEnabled: () => false, setNotificationsEnabledAndPersist: vi.fn() }))

@@ -2282,11 +2282,14 @@ pub async fn stream_and_capture(
                         // PERSIST_INTERVAL (1 s) for compact SQLite storage. On turn end
                         // we ALWAYS flush both so TurnEnd reaches the frontend and DB
                         // before the session goes idle and before any turn-snapshot marker.
-                        if is_turn_end || last_flush.elapsed() >= FLUSH_INTERVAL {
+                        // Whenever we persist, also drain `buffer` first so `report_ack`
+                        // never advances past unpersisted items still sitting in `buffer`.
+                        let should_persist = is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL;
+                        if should_persist || last_flush.elapsed() >= FLUSH_INTERVAL {
                             emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                             last_flush = Instant::now();
                         }
-                        if is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL {
+                        if should_persist {
                             flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
                             last_persist = Instant::now();
                             report_ack(bytes_consumed, &mut approval_hold_offset);
@@ -2510,11 +2513,12 @@ pub async fn stream_and_capture_rpc(
                         for item in items {
                             push_coalesced(&mut buffer, item);
                         }
-                        if is_turn_end || last_flush.elapsed() >= FLUSH_INTERVAL {
+                        let should_persist = is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL;
+                        if should_persist || last_flush.elapsed() >= FLUSH_INTERVAL {
                             emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
                             last_flush = Instant::now();
                         }
-                        if is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL {
+                        if should_persist {
                             flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
                             last_persist = Instant::now();
                         }

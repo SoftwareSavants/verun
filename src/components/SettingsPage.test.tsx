@@ -5,8 +5,8 @@ import { render, cleanup, fireEvent, screen } from '@solidjs/testing-library'
 // and on Cmd+3 (Cmd+1 General, Cmd+2 Appearance, Cmd+4 and up the projects).
 // Opening Settings re-reads the accounts, and a project's page lists the accounts
 // its new sessions can use between the repository and the hooks.
-const mocks = vi.hoisted(() => ({ listAccounts: vi.fn() }))
-vi.mock('../lib/ipc', () => ({ listAccounts: mocks.listAccounts }))
+const mocks = vi.hoisted(() => ({ listAccounts: vi.fn(), refreshAgents: vi.fn(() => Promise.resolve()) }))
+vi.mock('../lib/ipc', () => ({ listAccounts: mocks.listAccounts, refreshAgents: mocks.refreshAgents }))
 vi.mock('../store/tasks', () => ({ createTask: vi.fn(), activeTasksForProject: () => [] }))
 vi.mock('../store/sessions', () => ({ sendMessage: vi.fn(), setSessions: vi.fn(), setOutputItems: vi.fn() }))
 vi.mock('../lib/notifications', () => ({ notificationsEnabled: () => false, setNotificationsEnabledAndPersist: vi.fn() }))

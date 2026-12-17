@@ -7,7 +7,10 @@ import { render, cleanup, fireEvent, screen, waitFor } from '@solidjs/testing-li
 // an account problem creating the task gets the account toast, not the raw error.
 const mocks = vi.hoisted(() => ({ createTask: vi.fn(), sendMessage: vi.fn() }))
 // Settings reads the accounts when it opens.
-vi.mock('../lib/ipc', () => ({ listAccounts: vi.fn(() => Promise.resolve({ accounts: [], defaults: [], projectAccounts: [] })) }))
+vi.mock('../lib/ipc', () => ({
+  listAccounts: vi.fn(() => Promise.resolve({ accounts: [], defaults: [], projectAccounts: [] })),
+  refreshAgents: vi.fn(() => Promise.resolve()),
+}))
 vi.mock('../store/tasks', () => ({ createTask: mocks.createTask, activeTasksForProject: () => [] }))
 vi.mock('../store/sessions', () => ({ sendMessage: mocks.sendMessage, setSessions: vi.fn(), setOutputItems: vi.fn() }))
 vi.mock('../lib/notifications', () => ({ notificationsEnabled: () => false, setNotificationsEnabledAndPersist: vi.fn() }))
