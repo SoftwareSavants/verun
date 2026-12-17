@@ -32,6 +32,9 @@ const ipcMocks = vi.hoisted(() => ({
   claudeTerminalOpen: vi.fn(),
   claudeTerminalClose: vi.fn(() => Promise.resolve()),
   ptyWrite: vi.fn(() => Promise.resolve()),
+  listPendingWakeups: vi.fn(() => Promise.resolve([])),
+  scheduleSessionWakeup: vi.fn(),
+  cancelSessionWakeups: vi.fn(() => Promise.resolve()),
 }))
 vi.mock('../lib/ipc', () => ipcMocks)
 
@@ -92,6 +95,25 @@ describe('SessionTerminal', () => {
     setOutputItems('s-1', items => [...items, { kind: 'transcriptUserMessage', text: 'hi' } as never])
     await flush()
     expect(queryByRole('button', { name: 'Continue on Beta' })).toBeNull()
+  })
+
+  test('floats Continue after reset on a usage limit even when no other account is configured', async () => {
+    const { setOutputItems, setSessions } = await import('../store/sessions')
+    const { setTasks } = await import('../store/tasks')
+    const { applySnapshot } = await import('../store/accounts')
+    const { makeSnapshot } = await import('../test/accountFixtures')
+    applySnapshot(makeSnapshot({ accounts: [] }))
+    setTasks([{ id: 't-1', projectId: 'p-1' } as never])
+    setSessions([{ id: 's-1', taskId: 't-1', agentType: 'claude', accountId: null } as never])
+    setOutputItems('s-1', [{
+      kind: 'errorMessage',
+      message: "You've hit your 5-hour limit · resets 9:20pm (UTC)",
+      raw: '{"error":"rate_limit"}',
+    }])
+    ipcMocks.claudeTerminalOpen.mockResolvedValue({ terminalId: 'term-1', sessionId: 's-1' })
+    const { findByRole, getByText } = render(() => <SessionTerminal sessionId="s-1" />)
+    await findByRole('button', { name: 'Continue after reset' })
+    expect(getByText('Usage limit reached')).toBeTruthy()
   })
 
   test('opens the claude terminal on mount and renders ShellTerminal', async () => {

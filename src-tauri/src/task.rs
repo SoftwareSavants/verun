@@ -1787,6 +1787,22 @@ pub async fn send_message(
     let agent = AgentKind::parse(&agent_type).implementation();
     let is_first_turn = resume_session_id.as_ref().is_none_or(|s| s.is_empty());
 
+    // A manual user send supersedes any pending scheduled wakeup for this session.
+    if !external {
+        let _ = db_tx
+            .send(db::DbWrite::CancelPendingWakeupsForSession {
+                session_id: session_id.clone(),
+            })
+            .await;
+        let _ = app.emit(
+            "wakeup-changed",
+            crate::wakeup::WakeupChangedEvent {
+                session_id: session_id.clone(),
+                wakeup: None,
+            },
+        );
+    }
+
     // A Claude terminal open on this session holds its own in-memory history.
     // Retire it (and any chat process warmed before its turns) so this turn
     // resumes from the transcript instead of forking it.

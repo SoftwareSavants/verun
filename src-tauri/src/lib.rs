@@ -776,6 +776,10 @@ pub fn run() {
             // Notifications (debug-only: test click navigation from devtools)
             #[cfg(debug_assertions)]
             ipc::debug_navigate_to_task,
+            // Scheduled wakeups
+            ipc::list_pending_wakeups,
+            ipc::schedule_session_wakeup,
+            ipc::cancel_session_wakeups,
             // Steps
             ipc::list_steps,
             ipc::add_step,

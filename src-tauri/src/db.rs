@@ -809,11 +809,14 @@ pub enum DbWrite {
         session_id: String,
     },
 
-    // Scheduled wakeups (ScheduleWakeup tool)
+    // Scheduled wakeups (ScheduleWakeup tool + continue-after-limit-reset)
     InsertScheduledWakeup(ScheduledWakeup),
     MarkWakeupFired {
         id: String,
         fired_at: i64,
+    },
+    CancelPendingWakeupsForSession {
+        session_id: String,
     },
 
     // Accounts. Each confirms through `done`, like `InsertTaskWithSession`,
@@ -1613,6 +1616,12 @@ pub(crate) async fn process_write(pool: &SqlitePool, write: DbWrite) -> Result<(
                 .execute(pool)
                 .await?;
         }
+        DbWrite::CancelPendingWakeupsForSession { session_id } => {
+            sqlx::query("DELETE FROM scheduled_wakeups WHERE session_id = ? AND fired_at IS NULL")
+                .bind(session_id)
+                .execute(pool)
+                .await?;
+        }
 
         // -- Accounts --
         DbWrite::UpsertAccount { account, done } => {
@@ -2307,6 +2316,18 @@ pub async fn list_due_wakeups(
          ORDER BY fire_at ASC",
     )
     .bind(now_ms)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Every unfired scheduled wakeup across all sessions, soonest first.
+pub async fn list_pending_wakeups(pool: &SqlitePool) -> Result<Vec<ScheduledWakeup>, String> {
+    sqlx::query_as::<_, ScheduledWakeup>(
+        "SELECT * FROM scheduled_wakeups \
+         WHERE fired_at IS NULL \
+         ORDER BY fire_at ASC",
+    )
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())

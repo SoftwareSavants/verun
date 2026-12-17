@@ -10,7 +10,9 @@ import type { PtyExitedEvent } from '../types'
 import { terminalShowsOutput } from '../store/terminals'
 import { outputItems } from '../store/sessions'
 import { pendingUsageLimit } from '../lib/usageLimit'
+import { pendingWakeupFor } from '../store/wakeups'
 import { ContinueOnAccount, continueChoices } from './ContinueOnAccount'
+import { ContinueAfterReset, resetTimeForSession } from './ContinueAfterReset'
 
 interface TauriDragDropPayload {
   paths: string[]
@@ -140,11 +142,20 @@ export const SessionTerminal: Component<Props> = (props) => {
                 <ShellTerminal terminalId={id()} />
                 {/* Claude ran out of usage on this account: the terminal can't
                     offer a way out, so float one, styled like the side question pill. */}
-                <Show when={continueChoices(props.sessionId).length > 0 && pendingUsageLimit(outputItems[props.sessionId] ?? [])}>
+                <Show when={(() => {
+                  const limit = pendingUsageLimit(outputItems[props.sessionId] ?? [])
+                  if (!limit) return null
+                  const hasAction =
+                    continueChoices(props.sessionId).length > 0
+                    || resetTimeForSession(props.sessionId, limit) !== null
+                    || pendingWakeupFor(props.sessionId) !== null
+                  return hasAction ? limit : null
+                })()}>
                   {(limit) => (
-                    <div class="absolute top-3 right-4 z-10 flex items-center gap-1.5 animate-in" title={limit()}>
+                    <div class="absolute top-3 right-4 z-10 flex items-center gap-1.5 flex-wrap justify-end animate-in" title={limit()}>
                       <span class="h-7 px-2.5 flex items-center rounded-full bg-surface-2 ring-1 ring-status-waiting/30 shadow-lg text-[11px] text-status-waiting whitespace-nowrap">Usage limit reached</span>
                       <ContinueOnAccount sessionId={props.sessionId} message="continue" variant="floating" />
+                      <ContinueAfterReset sessionId={props.sessionId} limitMessage={limit()} prompt="continue" variant="floating" />
                     </div>
                   )}
                 </Show>
