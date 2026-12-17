@@ -99,7 +99,11 @@ describe('<Sidebar /> UX improvements', () => {
     render(() => <Sidebar />)
     expect(screen.getByText('Fix oauth redirect')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: /Collapse Alpha/i }))
+    const headerBtn = screen.getByRole('button', { name: /Collapse Alpha/i })
+    expect(within(headerBtn).queryByText('A')).toBeNull()
+    expect(within(headerBtn).getByText('Alpha')).toBeTruthy()
+
+    fireEvent.click(headerBtn)
     expect(screen.queryByText('Fix oauth redirect')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: /Expand Alpha/i }))
