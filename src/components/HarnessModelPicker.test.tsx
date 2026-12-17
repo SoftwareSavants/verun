@@ -1,9 +1,13 @@
 import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+vi.mock('../lib/ipc', () => ({
+  refreshAgents: vi.fn(() => Promise.resolve()),
+}))
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }))
 vi.mock('../store/agents', () => ({ agents: [
   { id: 'claude', name: 'Claude Code', installed: true, cliVersion: '1.0.0', supportsModelSelection: true, models: [{ id: 'opus', label: 'Opus', description: 'Deep work' }, { id: 'future', label: 'Future', description: '', minVersion: '9.0.0' }] },
   { id: 'codex', name: 'Codex', installed: true, supportsModelSelection: true, models: [{ id: 'gpt', label: 'GPT', description: 'Coding' }] },
-  { id: 'antigravity', name: 'Antigravity', installed: false, models: [] },
+  { id: 'antigravity', name: 'Antigravity', installed: false, models: [], installHint: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', docsUrl: 'https://antigravity.google/docs/cli/reference' },
   { id: 'cursor', name: 'Cursor', installed: true, supportsModelSelection: false, models: [] },
 ] }))
 import { HarnessModelPicker } from './HarnessModelPicker'
@@ -21,11 +25,16 @@ test('browsing harnesses only commits a choice when a model is selected', () => 
   expect(pick).toHaveBeenCalledWith('codex', 'gpt', undefined)
   expect(screen.queryByRole('dialog')).toBeNull()
 })
-test('uninstalled harnesses and models requiring newer CLIs cannot be selected', () => {
-  render(() => <HarnessModelPicker agent="claude" onPick={() => {}} />)
+test('uninstalled harnesses show install instructions and cannot be picked; models requiring newer CLIs are disabled', () => {
+  const pick = vi.fn()
+  render(() => <HarnessModelPicker agent="claude" onPick={pick} />)
   fireEvent.click(screen.getByRole('button', { name: 'Choose model: Opus' }))
-  expect((screen.getByRole('button', { name: /Antigravity/ }) as HTMLButtonElement).disabled).toBe(true)
   expect((screen.getByRole('button', { name: /Future/ }) as HTMLButtonElement).disabled).toBe(true)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Antigravity' }))
+  expect(pick).not.toHaveBeenCalled()
+  expect(screen.getByText('curl -fsSL https://antigravity.google/cli/install.sh | bash')).toBeTruthy()
+  expect(screen.getByRole('button', { name: /Re-check/i })).toBeTruthy()
 })
 test('harnesses without model selection use their CLI default', () => {
   const pick = vi.fn()

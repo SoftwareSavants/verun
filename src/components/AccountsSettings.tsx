@@ -1,6 +1,7 @@
 import { Component, For, Show, createSignal, createUniqueId } from 'solid-js'
 import { Plus } from 'lucide-solid'
 import SvgIcon from './SvgIcon'
+import { AgentInstallHint } from './AgentInstallHint'
 import { AccountDialog } from './AccountDialog'
 import { AccountTerminalDialog } from './AccountTerminalDialog'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -56,8 +57,9 @@ export const AccountsSettings: Component = () => {
   // Escape closes the question, not Settings behind it.
   useDismissable(() => removing() !== null, () => setRemoving(null))
 
-  // An agent whose CLI is gone keeps its accounts in the list, so they can be removed.
-  const groups = () => agents.filter((a) => a.accountSupport && (a.installed || liveAccountsFor(a.id).length > 0))
+  // Show installed agents first, followed by uninstalled supported agents so users can discover and install them.
+  const groups = () =>
+    [...agents.filter((a) => a.accountSupport)].sort((a, b) => Number(b.installed) - Number(a.installed))
 
   const askToRemove = (account: Account) => {
     setDeleteDir(false)
@@ -100,7 +102,7 @@ export const AccountsSettings: Component = () => {
 
       <Show
         when={groups().length > 0}
-        fallback={<p class="text-sm text-text-dim">None of your installed agents support added accounts.</p>}
+        fallback={<p class="text-sm text-text-dim">None of your agents support added accounts.</p>}
       >
         <For each={groups()}>
           {(agent) => (
@@ -209,6 +211,11 @@ const HarnessGroup: Component<GroupProps> = (props) => {
             />
           )}
         </For>
+        <Show when={!props.agent.installed}>
+          <li>
+            <AgentInstallHint agent={props.agent} variant="inline" />
+          </li>
+        </Show>
       </ul>
 
       <Show when={props.agent.installed}>

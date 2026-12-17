@@ -13,6 +13,7 @@ import * as ipc from '../lib/ipc'
 import SvgIcon from './SvgIcon'
 import { AccountDot } from './AccountDot'
 import { AgentRowName } from './AgentRowName'
+import { AgentInstallHint } from './AgentInstallHint'
 import { ModelRow } from './ModelRow'
 import { UpdateRequiredDialog } from './UpdateRequiredDialog'
 import { ImportByIdPanel } from './ImportByIdPanel'
@@ -59,13 +60,16 @@ export const NewSessionMenu: Component<Props> = (props) => {
     })
   }
 
+  const uninstalledAgents = () =>
+    agents.filter(a => !a.installed).sort((a, b) => a.name.localeCompare(b.name))
+
   const rows = createMemo(() => agentRows(installedAgents(), props.projectId))
 
   const openMenu = () => {
     setTab('new')
     setModelQuery('')
     setRecentQuery('')
-    setHoveredAgent(rows()[0]?.key ?? null)
+    setHoveredAgent(rows()[0]?.key ?? uninstalledAgents()[0]?.id ?? null)
     setOpen(true)
     const tid = props.taskId
     if (tid && props.onReopen) {
@@ -158,6 +162,10 @@ export const NewSessionMenu: Component<Props> = (props) => {
   const hoveredRow = () => {
     const key = hoveredAgent()
     return key ? rows().find(r => r.key === key) : undefined
+  }
+  const hoveredUninstalled = () => {
+    const key = hoveredAgent()
+    return key ? uninstalledAgents().find(a => a.id === key) : undefined
   }
   const hoveredAgentInfo = () => hoveredRow()?.agent
   const hoveredModels = () => hoveredAgentInfo()?.models ?? []
@@ -256,8 +264,8 @@ export const NewSessionMenu: Component<Props> = (props) => {
               <div class="flex-1 min-h-0 overflow-hidden bg-surface-1 flex flex-col">
                 <Show when={tab() === 'new'}>
                   <Show
-                    when={installedAgents().length > 0}
-                    fallback={<div class="px-4 py-8 text-center text-xs text-text-dim">No agents installed</div>}
+                    when={installedAgents().length > 0 || uninstalledAgents().length > 0}
+                    fallback={<div class="px-4 py-8 text-center text-xs text-text-dim">No agents available</div>}
                   >
                     <div class="flex min-h-[260px] max-h-[56vh] overflow-hidden">
                       <div
@@ -273,6 +281,7 @@ export const NewSessionMenu: Component<Props> = (props) => {
                             return (
                               <button
                                 type="button"
+                                data-installed-agent
                                 title={row.choice ? row.name : undefined}
                                 class={clsx(
                                   'w-full text-left px-2.5 py-2 rounded-md text-xs flex items-center gap-2 transition-colors',
@@ -303,71 +312,107 @@ export const NewSessionMenu: Component<Props> = (props) => {
                             )
                           }}
                         </For>
+                        <Show when={uninstalledAgents().length > 0}>
+                          <div class={clsx(rows().length > 0 && 'mt-1.5 pt-1.5 border-t-1 border-t-solid border-t-outline/8')}>
+                            <div class="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-wider text-text-dim">
+                              Not installed
+                            </div>
+                            <For each={uninstalledAgents()}>
+                              {(agent) => {
+                                const isSelected = () => hoveredAgent() === agent.id
+                                return (
+                                  <button
+                                    type="button"
+                                    data-uninstalled-agent
+                                    class={clsx(
+                                      'w-full text-left px-2.5 py-1.5 rounded-md text-xs flex items-center gap-2 transition-colors',
+                                      isSelected()
+                                        ? 'text-text-secondary bg-surface-3'
+                                        : 'text-text-dim hover:text-text-secondary hover:bg-surface-2',
+                                    )}
+                                    onMouseEnter={() => selectAgentRow(agent.id)}
+                                    onClick={() => selectAgentRow(agent.id)}
+                                  >
+                                    <SvgIcon svg={agentIcon(agent.id)} size={13} class="opacity-50" />
+                                    <span class="flex-1 min-w-0 truncate">{agent.name}</span>
+                                  </button>
+                                )
+                              }}
+                            </For>
+                          </div>
+                        </Show>
                       </div>
 
                       <div data-model-submenu class="flex-1 min-w-0 flex flex-col overflow-hidden py-1.5">
                         <Show
-                          when={hoveredAgentInfo() && hoveredAgentInfo()!.models.length > 0}
+                          when={hoveredUninstalled()}
                           fallback={
-                            <div class="flex-1 flex flex-col items-center justify-center px-6 text-center gap-2">
-                              <Show when={hoveredRow()}>
+                            <Show
+                              when={hoveredAgentInfo() && hoveredAgentInfo()!.models.length > 0}
+                              fallback={
+                                <div class="flex-1 flex flex-col items-center justify-center px-6 text-center gap-2">
+                                  <Show when={hoveredRow()}>
+                                    {(row) => (
+                                      <>
+                                        <p class="text-xs text-text-secondary">
+                                          <AgentRowName row={row()} class="font-medium text-text-primary" /> uses its default model.
+                                        </p>
+                                        <button
+                                          type="button"
+                                          class="btn-primary text-xs px-3 py-1.5"
+                                          onClick={() => handleSelect(row().agent.id, undefined, row().choice?.selection)}
+                                        >
+                                          Start session
+                                        </button>
+                                      </>
+                                    )}
+                                  </Show>
+                                </div>
+                              }
+                            >
+                              <Show when={hoveredRow()?.choice ? hoveredRow() : undefined}>
                                 {(row) => (
-                                  <>
-                                    <p class="text-xs text-text-secondary">
-                                      <AgentRowName row={row()} class="font-medium text-text-primary" /> uses its default model.
-                                    </p>
-                                    <button
-                                      type="button"
-                                      class="btn-primary text-xs px-3 py-1.5"
-                                      onClick={() => handleSelect(row().agent.id, undefined, row().choice?.selection)}
-                                    >
-                                      Start session
-                                    </button>
-                                  </>
+                                  <div
+                                    data-submenu-header
+                                    title={row().name}
+                                    class="px-3 pb-1.5 mb-1 shrink-0 text-[11px] font-semibold text-text-primary border-b-1 border-b-solid border-b-outline/8"
+                                  >
+                                    <AgentRowName row={row()} />
+                                  </div>
                                 )}
                               </Show>
-                            </div>
+                              <Show when={showModelSearch()}>
+                                <div class="px-2.5 pb-1.5 shrink-0">
+                                  <div class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-surface-0 ring-1 ring-outline/8 focus-within:ring-accent/50">
+                                    <Search size={11} class="text-text-dim shrink-0" />
+                                    <input
+                                      type="text"
+                                      class="bg-transparent text-xs text-text-primary outline-none w-full placeholder:text-text-dim"
+                                      placeholder="Search models…"
+                                      value={modelQuery()}
+                                      onInput={(e) => setModelQuery(e.currentTarget.value)}
+                                    />
+                                  </div>
+                                </div>
+                              </Show>
+                              <div class="flex-1 overflow-y-auto px-1">
+                                <For each={filteredHoveredModels()}>
+                                  {(model) => (
+                                    <ModelRow
+                                      model={model}
+                                      locked={!meetsVersionReq(hoveredAgentInfo()?.cliVersion, model.minVersion)}
+                                      onClick={() => handleModelClick(model)}
+                                    />
+                                  )}
+                                </For>
+                                <Show when={modelQuery() && filteredHoveredModels().length === 0}>
+                                  <div class="px-3 py-2 text-xs text-text-dim">No matches</div>
+                                </Show>
+                              </div>
+                            </Show>
                           }
                         >
-                          <Show when={hoveredRow()?.choice ? hoveredRow() : undefined}>
-                            {(row) => (
-                              <div
-                                data-submenu-header
-                                title={row().name}
-                                class="px-3 pb-1.5 mb-1 shrink-0 text-[11px] font-semibold text-text-primary border-b-1 border-b-solid border-b-outline/8"
-                              >
-                                <AgentRowName row={row()} />
-                              </div>
-                            )}
-                          </Show>
-                          <Show when={showModelSearch()}>
-                            <div class="px-2.5 pb-1.5 shrink-0">
-                              <div class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-surface-0 ring-1 ring-outline/8 focus-within:ring-accent/50">
-                                <Search size={11} class="text-text-dim shrink-0" />
-                                <input
-                                  type="text"
-                                  class="bg-transparent text-xs text-text-primary outline-none w-full placeholder:text-text-dim"
-                                  placeholder="Search models…"
-                                  value={modelQuery()}
-                                  onInput={(e) => setModelQuery(e.currentTarget.value)}
-                                />
-                              </div>
-                            </div>
-                          </Show>
-                          <div class="flex-1 overflow-y-auto px-1">
-                            <For each={filteredHoveredModels()}>
-                              {(model) => (
-                                <ModelRow
-                                  model={model}
-                                  locked={!meetsVersionReq(hoveredAgentInfo()?.cliVersion, model.minVersion)}
-                                  onClick={() => handleModelClick(model)}
-                                />
-                              )}
-                            </For>
-                            <Show when={modelQuery() && filteredHoveredModels().length === 0}>
-                              <div class="px-3 py-2 text-xs text-text-dim">No matches</div>
-                            </Show>
-                          </div>
+                          {(agent) => <AgentInstallHint agent={agent()} variant="panel" />}
                         </Show>
                       </div>
                     </div>

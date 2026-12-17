@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   removeAccount: vi.fn(),
   startAccountTerminal: vi.fn(),
   ptyClose: vi.fn(),
+  refreshAgents: vi.fn(() => Promise.resolve()),
   exitedHandlers: [] as Array<(event: { payload: { terminalId: string; exitCode?: number | null } }) => void>,
 }))
 vi.mock('../lib/ipc', () => ({
@@ -21,7 +22,9 @@ vi.mock('../lib/ipc', () => ({
   removeAccount: mocks.removeAccount,
   startAccountTerminal: mocks.startAccountTerminal,
   ptyClose: mocks.ptyClose,
+  refreshAgents: mocks.refreshAgents,
 }))
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn((_event: string, handler: (event: { payload: { terminalId: string } }) => void) => {
     mocks.exitedHandlers.push(handler)
@@ -240,30 +243,40 @@ describe('AccountsSettings list', () => {
     expect(screen.getByText('dev@acme.com · Acme Inc · Max')).toBeTruthy()
   })
 
-  test('a harness without account support has no group, and nothing installed says so', async () => {
-    show({}, [makeAgent('codex', 'Codex', { accountSupport: null }), makeAgent('claude', 'Claude Code', { installed: false })])
+  test('a harness without account support has no group, and none with support shows the empty message', async () => {
+    show({}, [makeAgent('codex', 'Codex', { accountSupport: null })])
     await flush()
 
     expect(screen.queryAllByRole('region')).toHaveLength(0)
-    expect(screen.getByText('None of your installed agents support added accounts.')).toBeTruthy()
+    expect(screen.getByText('None of your agents support added accounts.')).toBeTruthy()
   })
 
   describe('a harness that is not installed', () => {
-    const cursor = makeAgent('cursor', 'Cursor', { installed: false, cliVersion: undefined })
+    const cursor = makeAgent('cursor', 'Cursor', {
+      installed: false,
+      cliVersion: undefined,
+      installHint: 'curl https://cursor.com/install -fsS | bash',
+      docsUrl: 'https://cursor.com/docs/cli',
+    })
 
-    test('has no group while it has no accounts', async () => {
+    test('still shows its group with Not installed and install instructions even with no saved accounts', async () => {
       show({}, [cursor])
       await flush()
 
-      expect(screen.queryByRole('region', { name: 'Cursor' })).toBeNull()
+      const cursorGroup = group('Cursor')
+      expect(cursorGroup.getByText('Not installed')).toBeTruthy()
+      expect(cursorGroup.getByText('curl https://cursor.com/install -fsS | bash')).toBeTruthy()
+      expect(cursorGroup.queryByRole('button', { name: 'Add account' })).toBeNull()
+      expect(cursorGroup.queryByText('Default')).toBeNull()
     })
 
-    test('still lists the accounts it has, to edit or remove, but offers nothing that needs the CLI', async () => {
+    test('still lists the accounts it has, to edit or remove, along with install instructions', async () => {
       show({ accounts: [makeAccount({ agentType: 'cursor', label: 'Legacy' })] }, [cursor])
       await flush()
 
       const cursorGroup = group('Cursor')
       expect(cursorGroup.getByText('Not installed')).toBeTruthy()
+      expect(cursorGroup.getByText('curl https://cursor.com/install -fsS | bash')).toBeTruthy()
       expect(cursorGroup.getByText('Legacy')).toBeTruthy()
       expect(cursorGroup.getByRole('button', { name: 'Edit Legacy' })).toBeTruthy()
       expect(cursorGroup.getByRole('button', { name: 'Remove Legacy' })).toBeTruthy()
