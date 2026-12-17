@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Terminal link click popover: plain-clicking any URL (plain text or OSC 8 hyperlink) or file path in a terminal now opens a cursor-anchored popover with **Open** / **Copy link** (or **Open file** / **Reveal in Finder** / **Copy path**), while `⌘`-click / `Ctrl`-click continues to open immediately and drag-selecting stays uninterrupted
 - New task defaults to **Project folder** with a segmented **Folder / Worktree / Custom folder** switch matching the Chat/Terminal toggle (and a compact folder button for Quick tasks)
 - System-wide dictation HUD pill (`voice-hud`) now renders reliably above external apps: fixed `#root` staying at `opacity: 0` / opaque background, loaded theme CSS variables into the standalone HUD window (with light/dark sync), prewarmed the hidden HUD window when global dictation is enabled for instant display, and positioned it on the active cursor monitor
 - Uninstalled agent discovery & install instructions: **New session** (`NewSessionMenu`), **New task** (`HarnessModelPicker`), and **Settings → Accounts** (`AccountsSettings`) now surface uninstalled supported CLIs (such as Antigravity) with copyable install commands, docs links, and a **Re-check** button (and opening Settings refreshes CLI detection automatically)
