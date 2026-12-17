@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New task defaults to **Project folder** with a segmented **Folder / Worktree / Custom folder** switch matching the Chat/Terminal toggle (and a compact folder button for Quick tasks)
+- System-wide dictation HUD pill (`voice-hud`) now renders reliably above external apps: fixed `#root` staying at `opacity: 0` / opaque background, loaded theme CSS variables into the standalone HUD window (with light/dark sync), prewarmed the hidden HUD window when global dictation is enabled for instant display, and positioned it on the active cursor monitor
 - Uninstalled agent discovery & install instructions: **New session** (`NewSessionMenu`), **New task** (`HarnessModelPicker`), and **Settings → Accounts** (`AccountsSettings`) now surface uninstalled supported CLIs (such as Antigravity) with copyable install commands, docs links, and a **Re-check** button (and opening Settings refreshes CLI detection automatically)
 - Fork terminal sessions: added a **Fork session** button (with account picker, **Fork in this task**, and **Fork in new task**) on active Claude terminal session tabs, added **Fork in this task** / **Fork in new task** to the session tab right-click menu, and preserved the source session's view mode (`terminal` / `ui`) on both in-task and new-task forks
 - Continue after usage-limit reset: usage-limit error banners (in both chat and terminal modes) now offer a **Continue after reset** button that parses the reset timestamp (with timezone + 1-minute safety buffer, falling back to account `rate_limit_event`), persists a scheduled wakeup in SQLite that survives app restarts/updates, shows a live countdown + cancel button, and auto-cancels if you send a message manually first
