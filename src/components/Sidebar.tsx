@@ -65,6 +65,7 @@ import { loadSessions } from "../store/sessions";
 import { isStartCommandRunning, spawnStartCommand, stopStartCommand } from "../store/terminals";
 import { isSetupRunning } from "../store/setup";
 import { deleteProject, projectById } from "../store/projects";
+import { loadProjectFavicons, markProjectFaviconBroken, projectFavicon } from "../store/projectFavicons";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { buildAddProjectMenuItems } from "../lib/addProjectMenu";
@@ -204,7 +205,7 @@ export const Sidebar: Component = () => {
     }),
   );
 
-  // Load tasks for projects not yet fetched (avoids duplicate startup IPC when App.tsx already loaded them).
+  // Load tasks + favicons for projects not yet fetched (avoids duplicate startup IPC when App.tsx already loaded them).
   const loadedProjects = new Set<string>()
   createEffect(
     on(
@@ -215,6 +216,7 @@ export const Sidebar: Component = () => {
           loadedProjects.add(pid)
           loadTasks(pid)
         }
+        void loadProjectFavicons(projects.map(p => p.repoPath))
       },
     ),
   );
@@ -617,8 +619,24 @@ export const Sidebar: Component = () => {
                         when={collapsed()}
                         fallback={
                           <>
-                            <Folder size={13} class="group-hover:hidden" />
-                            <ChevronDown size={12} class="hidden group-hover:block" />
+                            <span class="flex items-center justify-center group-hover:hidden">
+                              <Show
+                                when={projectFavicon(project.repoPath)}
+                                fallback={<Folder size={13} />}
+                              >
+                                {(src) => (
+                                  <img
+                                    src={src()}
+                                    alt=""
+                                    class="w-3.5 h-3.5 rounded-[3px] object-contain"
+                                    onError={() => markProjectFaviconBroken(project.repoPath)}
+                                  />
+                                )}
+                              </Show>
+                            </span>
+                            <span class="hidden group-hover:flex items-center justify-center">
+                              <ChevronDown size={12} />
+                            </span>
                           </>
                         }
                       >

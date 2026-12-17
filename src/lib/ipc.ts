@@ -48,6 +48,11 @@ export const cloneGithubRepoAndAdd = (args: {
 export const listProjects = (): Promise<Project[]> =>
   DEMO ? seed().then(d => d.DEMO_PROJECTS) : invoke<Project[]>('list_projects')
 
+export const getProjectFavicons = (repoPaths: string[]): Promise<Record<string, string>> =>
+  DEMO || repoPaths.length === 0
+    ? Promise.resolve({})
+    : invoke<Record<string, string>>('get_project_favicons', { repoPaths })
+
 export const deleteProject = (id: string) =>
   invoke<void>('delete_project', { id })
 

@@ -27,6 +27,7 @@ mod markdown_skills;
 #[cfg(unix)]
 pub mod mcp;
 mod policy;
+mod project_favicon;
 mod outside_sessions;
 mod pty;
 mod quick_tasks;
@@ -603,6 +604,7 @@ pub fn run() {
             ipc::fetch_github_repo,
             ipc::clone_github_repo_and_add,
             ipc::list_projects,
+            ipc::get_project_favicons,
             ipc::delete_project,
             ipc::update_project_base_branch,
             ipc::update_project_hooks,

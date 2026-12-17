@@ -237,6 +237,17 @@ pub async fn list_projects(pool: State<'_, SqlitePool>) -> Result<Vec<Project>, 
     db::list_projects(pool.inner()).await
 }
 
+/// Resolve local favicons/app icons for the given project repo paths in a
+/// single `spawn_blocking` batch, returning `repoPath -> data:<mime>;base64,...`.
+#[tauri::command]
+pub async fn get_project_favicons(
+    repo_paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    tokio::task::spawn_blocking(move || crate::project_favicon::find_project_favicons(&repo_paths))
+        .await
+        .map_err(|e| format!("Failed to resolve project favicons: {e}"))
+}
+
 #[tauri::command]
 pub async fn delete_project(
     app: AppHandle,
