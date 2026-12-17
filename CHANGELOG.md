@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fork terminal sessions: added a **Fork session** button (with account picker, **Fork in this task**, and **Fork in new task**) on active Claude terminal session tabs, added **Fork in this task** / **Fork in new task** to the session tab right-click menu, and preserved the source session's view mode (`terminal` / `ui`) on both in-task and new-task forks
 - Continue after usage-limit reset: usage-limit error banners (in both chat and terminal modes) now offer a **Continue after reset** button that parses the reset timestamp (with timezone + 1-minute safety buffer, falling back to account `rate_limit_event`), persists a scheduled wakeup in SQLite that survives app restarts/updates, shows a live countdown + cancel button, and auto-cancels if you send a message manually first
 - Project favicons in sidebar headers: automatically discovers each project's local favicon/app icon in Rust (`get_project_favicons`, supporting Next.js, Vite/HTML `<link rel="icon">`, `public/`, `static/`, `assets/`, Tauri/Flutter/Electron icons, and monorepo `apps/*`) with a clean folder fallback and hover collapse chevron
 - Sidebar `+` dropdown menu now consolidates project actions and **New group…** at the top of the sidebar, removing the standalone folder-plus icon between the project-group dropdown and the Projects/Recent view toggle
