@@ -16,11 +16,12 @@
           if (mode === 'system') {
             mode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
           }
+          var windowType = new URLSearchParams(location.search).get('windowType')
           document.documentElement.dataset.theme = mode
           if (prefs.density) document.documentElement.dataset.density = prefs.density
           if (prefs.reducedMotion) document.documentElement.dataset.reducedMotion = 'true'
-          // Inline body bg so the splash doesn't flash the wrong color
-          document.documentElement.style.background = mode === 'light' ? '#fafafa' : '#09090b'
+          // Inline body bg so the splash doesn't flash the wrong color (except transparent HUD)
+          document.documentElement.style.background = windowType === 'voice-hud' ? 'transparent' : (mode === 'light' ? '#fafafa' : '#09090b')
         } catch (e) { /* ignore */ }
       })()
     </script>
@@ -56,11 +57,22 @@
     </div>
     <div id="root" style="opacity:0;transition:opacity 0.3s ease"></div>
     <script>
-      // Skip splash screen for task windows — they load fast enough
-      if (new URLSearchParams(location.search).get('windowType') === 'task') {
-        document.getElementById('splash')?.remove()
-        document.getElementById('root').style.opacity = '1'
-      }
+      // Skip splash screen for task and voice-hud windows
+      (function () {
+        var wt = new URLSearchParams(location.search).get('windowType')
+        if (wt === 'task' || wt === 'voice-hud') {
+          document.getElementById('splash')?.remove()
+          var root = document.getElementById('root')
+          if (root) {
+            root.style.opacity = '1'
+            if (wt === 'voice-hud') {
+              document.documentElement.style.background = 'transparent'
+              document.body.style.background = 'transparent'
+              root.style.background = 'transparent'
+            }
+          }
+        }
+      })()
     </script>
     <script src="/src/index.tsx" type="module"></script>
   </body>
