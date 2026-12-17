@@ -85,7 +85,7 @@ export const CompanionSettings: Component = () => {
             type="text"
             value={relayUrl()}
             onInput={(e) => setRelayUrl(e.currentTarget.value)}
-            placeholder="https://relay.verun.app"
+            placeholder="https://relay.verun.dev"
             class="flex-1 px-2.5 py-1.5 rounded-lg text-xs bg-surface-2 text-text-primary border border-border focus:border-accent outline-none font-mono"
           />
           <button

@@ -8,7 +8,7 @@ use super::keys::CompanionKeys;
 use super::pair::PendingPair;
 use super::runtime::{new_runtime_slot, CompanionRuntimeSlot};
 
-pub const DEFAULT_RELAY_URL: &str = "http://localhost:8787";
+pub const DEFAULT_RELAY_URL: &str = "https://relay.verun.dev";
 
 #[derive(Clone, Default)]
 pub struct CompanionStatus {
