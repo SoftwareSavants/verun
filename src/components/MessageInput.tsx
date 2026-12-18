@@ -2298,7 +2298,7 @@ export const MessageInput: Component<Props> = (props) => {
         {/* CodeMirror 6 composer — native macOS editing, undo/redo, inline mention chips */}
         <div class="relative">
           <Show when={!message()}>
-            <div class="absolute inset-0 text-sm text-text-dim leading-normal px-3.5 pt-3 pb-2 pointer-events-none select-none z-10">
+            <div class="absolute inset-0 text-sm text-text-dim leading-normal px-3.5 pt-3 pb-2 pointer-events-none select-none">
               {showDropTarget()
                 ? 'Drop files here...'
                 : props.sessionId

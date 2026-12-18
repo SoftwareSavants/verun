@@ -176,4 +176,29 @@ describe('<ComposerEditor />', () => {
     fireEvent.click(removeBtn)
     expect(onRemoveImage).toHaveBeenCalledWith(1)
   })
+
+  test('uses drawSelection() cursor layer and resets caret & scroll to 0 when cleared on send', () => {
+    let handle!: ComposerEditorHandle
+    const { container } = render(() => (
+      <ComposerEditor
+        sessionId="s-caret"
+        value="Okay great he said done he thinks let's see"
+        onChange={() => {}}
+        ref={h => { handle = h }}
+      />
+    ))
+
+    // drawSelection() mounts a dedicated .cm-cursorLayer and hides WebKit's native
+    // contenteditable caret (which otherwise leaves a ghost caret at the old X offset on clear).
+    expect(container.querySelector('.cm-cursorLayer')).toBeTruthy()
+
+    const scroller = container.querySelector('.cm-scroller') as HTMLElement
+    scroller.scrollTop = 40
+    handle.setSelection(43)
+    handle.setValue('', { moveCursorToEnd: false })
+
+    expect(handle.getValue()).toBe('')
+    expect(handle.getSelection()).toEqual({ from: 0, to: 0 })
+    expect(scroller.scrollTop).toBe(0)
+  })
 })

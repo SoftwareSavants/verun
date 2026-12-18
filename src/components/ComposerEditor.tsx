@@ -7,6 +7,7 @@ import {
   Decoration,
   EditorView,
   WidgetType,
+  drawSelection,
   keymap,
   type Command as CmCommand,
   type DecorationSet,
@@ -404,8 +405,14 @@ const composerTheme = EditorView.theme({
   },
   '.cm-content': {
     padding: '12px 14px 8px 14px',
-    caretColor: 'var(--text-primary)',
     minHeight: '4.5em',
+  },
+  '.cm-cursor, .cm-dropCursor': {
+    borderLeftColor: 'var(--text-primary)',
+    borderLeftWidth: '1.5px',
+  },
+  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
+    backgroundColor: 'color-mix(in srgb, var(--accent) 24%, transparent)',
   },
   '.cm-line': { padding: '0' },
   '.cm-placeholder': { color: 'var(--text-dim)' },
@@ -567,6 +574,7 @@ export const ComposerEditor: Component<Props> = (props) => {
 
   const createExtensions = () => [
     composerTheme,
+    drawSelection(),
     EditorView.lineWrapping,
     EditorView.contentAttributes.of({
       spellcheck: 'true',
@@ -717,8 +725,15 @@ export const ComposerEditor: Component<Props> = (props) => {
       try {
         view.dispatch({
           changes: { from: 0, to: current.length, insert: normalized },
-          selection: opts?.moveCursorToEnd ? { anchor: normalized.length } : undefined,
+          selection: opts?.moveCursorToEnd
+            ? { anchor: normalized.length }
+            : normalized.length === 0
+              ? { anchor: 0 }
+              : undefined,
         })
+        if (normalized.length === 0) {
+          view.scrollDOM.scrollTop = 0
+        }
       } finally {
         suppressChange = false
       }

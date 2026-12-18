@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Composer ghost caret fix: enabled CodeMirror `drawSelection()` in `ComposerEditor` (removing WebKit's native `contenteditable` caret) and explicitly reset selection and scroll to `0` on clear, eliminating the stale second cursor left behind after sending a message
 - Terminal link click popover: plain-clicking any URL (plain text or OSC 8 hyperlink) or file path in a terminal now opens a cursor-anchored popover with **Open** / **Copy link** (or **Open file** / **Reveal in Finder** / **Copy path**), while `⌘`-click / `Ctrl`-click continues to open immediately and drag-selecting stays uninterrupted
 - New task defaults to **Project folder** with a segmented **Folder / Worktree / Custom folder** switch matching the Chat/Terminal toggle (and a compact folder button for Quick tasks)
 - System-wide dictation HUD pill (`voice-hud`) now renders reliably above external apps: fixed `#root` staying at `opacity: 0` / opaque background, loaded theme CSS variables into the standalone HUD window (with light/dark sync), prewarmed the hidden HUD window when global dictation is enabled for instant display, and positioned it on the active cursor monitor
