@@ -1,0 +1,323 @@
+//! Event bridge: subscribes to the same Tauri emit events the frontend
+//! consumes, and exposes a cross-process channel for forwarding them to
+//! paired phones via the relay.
+//!
+//! For MVP the transport is a thin stub: we keep an in-memory tokio broadcast
+//! channel. A future commit wires this into the relay WS client.
+
+use sqlx::sqlite::SqlitePool;
+use tauri::{AppHandle, Listener};
+use tokio::sync::broadcast;
+
+use super::protocol::{EventKind, Frame};
+use super::subscriptions::SubscriptionMap;
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "kind")]
+pub enum BridgeEvent {
+    #[serde(rename = "session-output")]
+    SessionOutput { session_id: String, payload: serde_json::Value },
+    #[serde(rename = "session-status")]
+    SessionStatus { payload: serde_json::Value },
+    #[serde(rename = "session-name")]
+    SessionName { payload: serde_json::Value },
+    #[serde(rename = "task-name")]
+    TaskName { payload: serde_json::Value },
+    #[serde(rename = "task-created")]
+    TaskCreated { payload: serde_json::Value },
+    /// Phone task lists go stale without this — emitted on both delete
+    /// (`reason: "deleted"`) and archive (`reason: "archived"`). The
+    /// `taskId` payload field is required for fanout to find subscribers.
+    #[serde(rename = "task-removed")]
+    TaskRemoved { payload: serde_json::Value },
+    #[serde(rename = "tool-approval-request")]
+    ToolApprovalRequest { payload: serde_json::Value },
+    #[serde(rename = "rate-limit-info")]
+    RateLimitInfo { payload: serde_json::Value },
+    #[serde(rename = "policy-auto-approved")]
+    PolicyAutoApproved { payload: serde_json::Value },
+    #[serde(rename = "session-aborted")]
+    SessionAborted { payload: serde_json::Value },
+}
+
+#[derive(Clone)]
+pub struct Bridge {
+    pub tx: broadcast::Sender<BridgeEvent>,
+}
+
+impl Bridge {
+    pub fn new() -> Self {
+        let (tx, _rx) = broadcast::channel(1024);
+        Self { tx }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<BridgeEvent> {
+        self.tx.subscribe()
+    }
+
+    /// Wire up Tauri event listeners. Safe to call on startup.
+    pub fn install(&self, app: &AppHandle) {
+        type Wrap = fn(serde_json::Value) -> BridgeEvent;
+        let forwards: &[(&str, Wrap)] = &[
+            ("session-status", |p| BridgeEvent::SessionStatus { payload: p }),
+            ("session-name", |p| BridgeEvent::SessionName { payload: p }),
+            ("task-name", |p| BridgeEvent::TaskName { payload: p }),
+            ("task-created", |p| BridgeEvent::TaskCreated { payload: p }),
+            ("task-removed", |p| BridgeEvent::TaskRemoved { payload: p }),
+            ("tool-approval-request", |p| BridgeEvent::ToolApprovalRequest { payload: p }),
+            ("rate-limit-info", |p| BridgeEvent::RateLimitInfo { payload: p }),
+            ("policy-auto-approved", |p| BridgeEvent::PolicyAutoApproved { payload: p }),
+            ("session-aborted", |p| BridgeEvent::SessionAborted { payload: p }),
+        ];
+        for (name, wrap) in forwards {
+            let tx = self.tx.clone();
+            let wrap = *wrap;
+            let name = *name;
+            app.listen(name, move |ev| {
+                let json: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+                let _ = tx.send(wrap(json));
+            });
+        }
+
+        // session-output needs to carry the session_id explicitly because
+        // the frontend payload structure puts items under sessionId.
+        let tx = self.tx.clone();
+        app.listen("session-output", move |ev| {
+            let json: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+            let session_id = json
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let _ = tx.send(BridgeEvent::SessionOutput {
+                session_id,
+                payload: json,
+            });
+        });
+    }
+}
+
+impl Default for Bridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Best-effort task lookup for a session. Returns `None` for sessions the
+/// caller doesn't recognize (e.g. an event for a session that closed before
+/// the lookup ran). Errors are silently treated as `None` so a flaky DB
+/// doesn't drop the routing decision entirely — task-scoped subscribers
+/// just won't get the event for that one tick.
+async fn task_id_for_session(pool: &SqlitePool, session_id: &str) -> Option<String> {
+    crate::db::get_session(pool, session_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.task_id)
+}
+
+fn pick_session_id(payload: &serde_json::Value) -> Option<&str> {
+    payload.get("sessionId").and_then(|v| v.as_str())
+}
+
+fn pick_task_id(payload: &serde_json::Value) -> Option<&str> {
+    payload.get("taskId").and_then(|v| v.as_str())
+}
+
+/// Resolve a `BridgeEvent` to the set of `(phone_device_id, Frame::Event)`
+/// pairs that should go out, given current subscriptions. The wire frame is
+/// constructed once per event and cloned per recipient — cheap because the
+/// payload is already a `serde_json::Value`.
+///
+/// Routing rules:
+/// - `session-*` and `tool-approval-request` and `policy-auto-approved` and
+///   `rate-limit-info`: filter by `Session(s)` or `Task(t)` where the session
+///   belongs to `t`. Dashboard subscribers do NOT get session-scoped traffic.
+/// - `task-name`, `task-created`: filter by `Task(t)` plus all dashboard
+///   subscribers (they're following the task list).
+pub async fn fanout_event(
+    event: &BridgeEvent,
+    subs: &SubscriptionMap,
+    pool: &SqlitePool,
+) -> Vec<(String, Frame)> {
+    let (kind, payload, recipients) = match event {
+        BridgeEvent::SessionOutput { session_id, payload } => {
+            let task_id = task_id_for_session(pool, session_id).await;
+            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            (EventKind::SessionOutput, payload, r)
+        }
+        BridgeEvent::SessionStatus { payload } => {
+            let session_id = pick_session_id(payload).unwrap_or("");
+            let task_id = task_id_for_session(pool, session_id).await;
+            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            (EventKind::SessionStatus, payload, r)
+        }
+        BridgeEvent::SessionName { payload } => {
+            let session_id = pick_session_id(payload).unwrap_or("");
+            let task_id = task_id_for_session(pool, session_id).await;
+            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            (EventKind::SessionName, payload, r)
+        }
+        BridgeEvent::SessionAborted { payload } => {
+            let session_id = pick_session_id(payload).unwrap_or("");
+            let task_id = task_id_for_session(pool, session_id).await;
+            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            (EventKind::SessionAborted, payload, r)
+        }
+        BridgeEvent::ToolApprovalRequest { payload } => {
+            let session_id = pick_session_id(payload).unwrap_or("");
+            let task_id = task_id_for_session(pool, session_id).await;
+            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            (EventKind::ToolApprovalRequest, payload, r)
+        }
+        BridgeEvent::PolicyAutoApproved { payload } => {
+            let session_id = pick_session_id(payload).unwrap_or("");
+            let task_id = task_id_for_session(pool, session_id).await;
+            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            (EventKind::PolicyAutoApproved, payload, r)
+        }
+        BridgeEvent::RateLimitInfo { payload } => {
+            let session_id = pick_session_id(payload).unwrap_or("");
+            let task_id = task_id_for_session(pool, session_id).await;
+            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            (EventKind::RateLimitInfo, payload, r)
+        }
+        BridgeEvent::TaskName { payload } => {
+            let task_id = pick_task_id(payload).unwrap_or("");
+            let r = subs.recipients_for_task(task_id);
+            (EventKind::TaskName, payload, r)
+        }
+        BridgeEvent::TaskCreated { payload } => {
+            let task_id = pick_task_id(payload).unwrap_or("");
+            let r = subs.recipients_for_task(task_id);
+            (EventKind::TaskCreated, payload, r)
+        }
+        BridgeEvent::TaskRemoved { payload } => {
+            let task_id = pick_task_id(payload).unwrap_or("");
+            let r = subs.recipients_for_task(task_id);
+            (EventKind::TaskRemoved, payload, r)
+        }
+    };
+
+    recipients
+        .into_iter()
+        .map(|phone| {
+            (
+                phone,
+                Frame::Event {
+                    kind,
+                    payload: payload.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::companion::subscriptions::Scope;
+    use crate::db::migrations;
+    use serde_json::json;
+
+    async fn pool() -> SqlitePool {
+        let p = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for m in migrations() {
+            sqlx::query(m.sql).execute(&p).await.unwrap();
+        }
+        p
+    }
+
+    fn make_subs(entries: &[(&str, Scope)]) -> SubscriptionMap {
+        let m = SubscriptionMap::new();
+        for (id, s) in entries {
+            m.set(*id, s.clone());
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn task_event_reaches_dashboard_and_matching_task_scope() {
+        let p = pool().await;
+        let subs = make_subs(&[
+            ("phone-dash", Scope::Dashboard),
+            ("phone-t1", Scope::Task("t1".into())),
+            ("phone-t9", Scope::Task("t9".into())),
+        ]);
+        let ev = BridgeEvent::TaskName {
+            payload: json!({ "taskId": "t1", "name": "x" }),
+        };
+        let mut out = fanout_event(&ev, &subs, &p).await;
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids, vec!["phone-dash".to_string(), "phone-t1".to_string()]);
+        for (_, frame) in &out {
+            match frame {
+                Frame::Event { kind, .. } => assert_eq!(*kind, EventKind::TaskName),
+                _ => panic!("expected event frame"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_output_skips_dashboard_subscribers() {
+        let p = pool().await;
+        let subs = make_subs(&[
+            ("phone-dash", Scope::Dashboard),
+            ("phone-s1", Scope::Session("s1".into())),
+        ]);
+        let ev = BridgeEvent::SessionOutput {
+            session_id: "s1".into(),
+            payload: json!({ "sessionId": "s1" }),
+        };
+        let out = fanout_event(&ev, &subs, &p).await;
+        let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids, vec!["phone-s1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn task_removed_reaches_dashboard_and_matching_task_scope() {
+        // Mobile task lists need this — without forwarding `task-removed`,
+        // an archive/delete on desktop leaves the phone showing a ghost row
+        // until the next manual refresh.
+        let p = pool().await;
+        let subs = make_subs(&[
+            ("phone-dash", Scope::Dashboard),
+            ("phone-t1", Scope::Task("t1".into())),
+            ("phone-t9", Scope::Task("t9".into())),
+        ]);
+        let ev = BridgeEvent::TaskRemoved {
+            payload: json!({ "taskId": "t1", "reason": "archived" }),
+        };
+        let mut out = fanout_event(&ev, &subs, &p).await;
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids, vec!["phone-dash".to_string(), "phone-t1".to_string()]);
+        for (_, frame) in &out {
+            match frame {
+                Frame::Event { kind, payload } => {
+                    assert_eq!(*kind, EventKind::TaskRemoved);
+                    assert_eq!(payload["reason"], "archived");
+                }
+                _ => panic!("expected event frame"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_session_falls_back_to_session_only_recipients() {
+        // No DB rows: task_id_for_session returns None. Task-scoped phones
+        // should not receive the event; session-scoped phones still do.
+        let p = pool().await;
+        let subs = make_subs(&[
+            ("phone-t1", Scope::Task("t1".into())),
+            ("phone-s9", Scope::Session("s9".into())),
+        ]);
+        let ev = BridgeEvent::SessionStatus {
+            payload: json!({ "sessionId": "s9", "status": "running" }),
+        };
+        let out = fanout_event(&ev, &subs, &p).await;
+        let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids, vec!["phone-s9".to_string()]);
+    }
+}

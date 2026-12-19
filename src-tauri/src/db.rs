@@ -349,6 +349,34 @@ pub fn migrations() -> Vec<Migration> {
             CREATE INDEX IF NOT EXISTS idx_sessions_resume_id ON sessions(resume_session_id);
         "#,
         kind: MigrationKind::Up,
+    },
+    Migration {
+        version: 29,
+        description: "add paired_devices and identity_rotations for mobile companion",
+        sql: r#"
+            CREATE TABLE IF NOT EXISTS paired_devices (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                static_pk BLOB NOT NULL,
+                signing_pk BLOB NOT NULL,
+                paired_at INTEGER NOT NULL,
+                last_seen_at INTEGER,
+                push_token TEXT,
+                revoked_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS identity_rotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                old_signing_sk BLOB NOT NULL,
+                old_signing_pk BLOB NOT NULL,
+                new_signing_pk BLOB NOT NULL,
+                rotated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_identity_rotations_pk
+                ON identity_rotations(old_signing_pk, expires_at);
+        "#,
+        kind: MigrationKind::Up,
     }]
 }
 
@@ -2620,7 +2648,7 @@ pub(crate) mod tests {
     #[test]
     fn migration_versions_are_sequential() {
         let m = migrations();
-        assert_eq!(m.len(), 28);
+        assert_eq!(m.len(), 29);
         for (i, mig) in m.iter().enumerate() {
             assert_eq!(
                 mig.version,

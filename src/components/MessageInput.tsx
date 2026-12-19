@@ -12,7 +12,7 @@ import { openFile } from '../store/editorView'
 import { renderMarkdown, handleMarkdownLinkClick, getWorktreePath } from '../lib/markdown'
 import { primeSkills, type Command, type SkillContext } from '../store/commands'
 import { projectById } from '../store/projects'
-import { ArrowUp, Square, X, Plus, ShieldAlert, HelpCircle, Shield, ShieldCheck, ListChecks, Zap, Brain, Minimize2, Maximize2, Loader2, Activity, ListPlus, Check } from 'lucide-solid'
+import { ArrowUp, Square, X, Plus, ShieldAlert, HelpCircle, Shield, ShieldCheck, ListChecks, Brain, Minimize2, Maximize2, Loader2, Activity, ListPlus, Check } from 'lucide-solid'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -2378,30 +2378,26 @@ export const MessageInput: Component<Props> = (props) => {
                     : 'text-text-muted hover:text-text-secondary hover:bg-surface-2',
                   'disabled:opacity-30'
                 )}
-                onClick={() => setThinking(!thinkingMode())}
+                onClick={() => {
+                  // Cycle reasoning effort: Max (--effort max) -> Med (default) -> Low (--effort low) -> Max
+                  if (thinkingMode()) {
+                    setThinking(false)
+                    setFast(false)
+                  } else if (!fastMode()) {
+                    setThinking(false)
+                    setFast(true)
+                  } else {
+                    setFast(false)
+                    setThinking(true)
+                  }
+                }}
                 disabled={!props.sessionId}
-                title="Thinking mode - extended thinking for complex tasks"
+                title="Reasoning effort (Max / Med / Low)"
               >
                 <Brain size={13} />
-                <span>Think</span>
-              </button>
-            </Show>
-
-            <Show when={sessionAgent()?.supportsEffort !== false}>
-              <button
-                class={clsx(
-                  'flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors',
-                  fastMode()
-                    ? 'text-accent'
-                    : 'text-text-muted hover:text-text-secondary hover:bg-surface-2',
-                  'disabled:opacity-30'
-                )}
-                onClick={() => setFast(!fastMode())}
-                disabled={!props.sessionId}
-                title="Fast mode - less thinking, quicker responses"
-              >
-                <Zap size={13} />
-                <span>Fast</span>
+                <span>
+                  {thinkingMode() ? 'Effort: Max' : fastMode() ? 'Effort: Low' : 'Effort: Med'}
+                </span>
               </button>
             </Show>
 

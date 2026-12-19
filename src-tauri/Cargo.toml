@@ -1,6 +1,6 @@
 [package]
 name = "verun"
-version = "0.23.0"
+version = "0.24.0"
 description = "Parallel Claude Code Agent Orchestrator for macOS"
 authors = ["SoftwareSavants"]
 edition = "2021"
@@ -53,12 +53,23 @@ notify = "7"
 notify-debouncer-mini = "0.5"
 yash-syntax = "0.19"
 sha2 = "0.10"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 base64 = "0.22"
 tempfile = "3"
 vt100 = "0.15"
 unicode-normalization = "0.1"
+# Mobile companion
+snow = "0.9"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rand = "0.8"
+data-encoding = "2"
+chacha20poly1305 = "0.10"
+qrcode = "0.14"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+urlencoding = "2"
 
 # macOS: native UNUserNotificationCenter (click routing + Notification Center clearing).
 # The plugin's build.rs invokes `swift build` with no --arch flag, so Swift compiles for the
@@ -101,6 +112,7 @@ keyring = { version = "3.6", features = ["linux-native"] }
 plist = "1"
 rstest = "0.18"
 insta = { version = "1", features = ["json", "toml"] }
+wiremock = "0.6"
 
 # Dev builds run unbundled, so the native macOS notifications backend can't
 # initialize (UNUserNotificationCenter requires a .app). Enable this feature

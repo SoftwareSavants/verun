@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.24.0 - 2026-12-19
 
+- Mobile companion backend and Settings UI: QR pairing over `Noise_IK_25519_ChaChaPoly_SHA256`, per-connection binary relay WebSocket sessions (`https://relay.verun.dev` default) with automatic `SessionReset` re-handshake, offline encrypted push dispatch with dead-token eviction, relay-side `/pair/revoke`, chunked session output backfill, live mobile prompt echo, and Settings > Mobile Companion controls
+- Claude Effort control: unified **Think** and **Fast** into a single cycling **Effort** (`Max` / `Med` / `Low`) button in the chat composer
 - Composer ghost caret fix: enabled CodeMirror `drawSelection()` in `ComposerEditor` (removing WebKit's native `contenteditable` caret) and explicitly reset selection and scroll to `0` on clear, eliminating the stale second cursor left behind after sending a message
 - Terminal link click popover: plain-clicking any URL (plain text or OSC 8 hyperlink) or file path in a terminal now opens a cursor-anchored popover with **Open** / **Copy link** (or **Open file** / **Reveal in Finder** / **Copy path**), while `⌘`-click / `Ctrl`-click continues to open immediately and drag-selecting stays uninterrupted
 - New task defaults to **Project folder** with a segmented **Folder / Worktree / Custom folder** switch matching the Chat/Terminal toggle (and a compact folder button for Quick tasks)

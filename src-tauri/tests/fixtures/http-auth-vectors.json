@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "spec": "verun:http:v1",
+  "description": "Test vectors for the canonical signed-HTTP message format used by the companion <-> relay transport. Regenerate with `bun run packages/protocol/scripts/gen-http-auth-vectors.ts`.",
+  "vectors": [
+    {
+      "name": "empty body GET /health",
+      "method": "GET",
+      "path": "/health",
+      "body": "",
+      "nonceHex": "000102030405060708090a0b0c0d0e0f",
+      "timestampMs": 1700000000000,
+      "deviceId": "00000000-0000-0000-0000-000000000001",
+      "signingSkHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "bodyHashHex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "messageHex": "766572756e3a687474703a76311f4745541f2f6865616c74681fe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8551f000102030405060708090a0b0c0d0e0f1f313730303030303030303030301f30303030303030302d303030302d303030302d303030302d303030303030303030303031",
+      "signingPkHex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "signatureHex": "a0d2320272c984c3ec5d3120d856fb265a637f6a51511ff8eb2a96a431847e8f70879744eb4f10063397dbf1140b266a1d9c21383a7c14cad2f1f968ac35590d",
+      "authHeader": "v=1;id=00000000-0000-0000-0000-000000000001;ts=1700000000000;n=AAECAwQFBgcICQoLDA0ODw==;s=oNIyAnLJhMPsXTEg2Fb7Jlpjf2pRUR/46yqWpDGEfo9wh5dE608QBjOX2/EUCyZqHZwhODp8FMrS8florDVZDQ=="
+    },
+    {
+      "name": "POST /pair/init with json body",
+      "method": "POST",
+      "path": "/pair/init",
+      "body": "{\"pairingCommit\":\"AAAA\",\"desktopDeviceId\":\"d1\"}",
+      "nonceHex": "101112131415161718191a1b1c1d1e1f",
+      "timestampMs": 1700000123456,
+      "deviceId": "11111111-1111-1111-1111-111111111111",
+      "signingSkHex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "bodyHashHex": "001258496c66a471d9ea2e45bce7525bc5c680fe128956c18ebf72cbb7e03766",
+      "messageHex": "766572756e3a687474703a76311f504f53541f2f706169722f696e69741f001258496c66a471d9ea2e45bce7525bc5c680fe128956c18ebf72cbb7e037661f101112131415161718191a1b1c1d1e1f1f313730303030303132333435361f31313131313131312d313131312d313131312d313131312d313131313131313131313131",
+      "signingPkHex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "signatureHex": "b22b76eae0c80b702f033705c13a7e063008bb8cf93a58b2cc930a16f374c17bf856ebc619f74bc87f34ee6330a375c911b9542959a8a95e6975b4d7feed300e",
+      "authHeader": "v=1;id=11111111-1111-1111-1111-111111111111;ts=1700000123456;n=EBESExQVFhcYGRobHB0eHw==;s=sit26uDIC3AvAzcFwTp+BjAIu4z5OliyzJMKFvN0wXv4VuvGGfdLyH807mMwo3XJEblUKVmoqV5pdbTX/u0wDg=="
+    },
+    {
+      "name": "POST /devices/register-push-token with query string",
+      "method": "POST",
+      "path": "/devices/register-push-token?v=1",
+      "body": "{\"platform\":\"ios\",\"token\":\"abc\"}",
+      "nonceHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "timestampMs": 1700000999999,
+      "deviceId": "22222222-2222-2222-2222-222222222222",
+      "signingSkHex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "bodyHashHex": "48becec2760c21fe6789380db62d9f68c085a93fee9c1424e170d9835ae6a242",
+      "messageHex": "766572756e3a687474703a76311f504f53541f2f646576696365732f72656769737465722d707573682d746f6b656e3f763d311f48becec2760c21fe6789380db62d9f68c085a93fee9c1424e170d9835ae6a2421f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f1f313730303030303939393939391f32323232323232322d323232322d323232322d323232322d323232323232323232323232",
+      "signingPkHex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+      "signatureHex": "a5e2bbd533c6ddc1db1cecc7f0e8c76434b64462331a36c3e7b82ca63781dc80f387e78a00b135383bffab8b9f22b1c6b5c5260a7c6f35a2e62ed62ff75cad0e",
+      "authHeader": "v=1;id=22222222-2222-2222-2222-222222222222;ts=1700000999999;n=ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=;s=peK71TPG3cHbHOzH8OjHZDS2RGIzGjbD57gspjeB3IDzh+eKALE1ODv/q4ufIrHGtcUmCnxvNaLmLtYv91ytDg=="
+    },
+    {
+      "name": "POST /push with utf-8 body",
+      "method": "POST",
+      "path": "/push",
+      "body": "{\"msg\":\"héllo 🌍\"}",
+      "nonceHex": "deadbeefdeadbeefdeadbeefdeadbeef",
+      "timestampMs": 1700001000000,
+      "deviceId": "33333333-3333-3333-3333-333333333333",
+      "signingSkHex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "bodyHashHex": "2b99aa4956a053bd67c3f232f05260461f7d5634ed589773c355347dd64990e4",
+      "messageHex": "766572756e3a687474703a76311f504f53541f2f707573681f2b99aa4956a053bd67c3f232f05260461f7d5634ed589773c355347dd64990e41fdeadbeefdeadbeefdeadbeefdeadbeef1f313730303030313030303030301f33333333333333332d333333332d333333332d333333332d333333333333333333333333",
+      "signingPkHex": "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+      "signatureHex": "3eeba399edac051049e686bb9885d3fd6932d7b829b7c80bab1cee29abd73ec2f26c70046b564d13ccfe3f12b257253d0d31582fe0748b23d4a563554a75ef0b",
+      "authHeader": "v=1;id=33333333-3333-3333-3333-333333333333;ts=1700001000000;n=3q2+796tvu/erb7v3q2+7w==;s=Puujme2sBRBJ5oa7mIXT/Wky17gpt8gLqxzuKavXPsLybHAEa1ZNE8z+PxKyVyU9DTFYL+B0iyPUpWNVSnXvCw=="
+    }
+  ]
+}

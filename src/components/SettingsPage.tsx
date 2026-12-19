@@ -1,5 +1,5 @@
 import { Component, createSignal, createEffect, on, onMount, For, Show, type JSX } from 'solid-js'
-import { ChevronDown, ChevronRight, X, Check, Settings, FolderGit2, Loader2, Sparkles, Download, Upload, GitBranch, Palette, ArrowUp, RotateCcw, ListChecks, Users, Mic } from 'lucide-solid'
+import { ChevronDown, ChevronRight, X, Check, Settings, FolderGit2, Loader2, Sparkles, Download, Upload, GitBranch, Palette, ArrowUp, RotateCcw, ListChecks, Users, Mic, Smartphone } from 'lucide-solid'
 import {
   appearance, setAppearance,
   THEME_PRESETS, findThemePreset,
@@ -22,6 +22,7 @@ import { QuantityStepper } from './QuantityStepper'
 import { StorageSettings } from './StorageSettings'
 import { AccountsSettings } from './AccountsSettings'
 import { DictationSettings } from './DictationSettings'
+import { CompanionSettings } from './companion/CompanionSettings'
 import { dictationAvailable } from '../store/voice'
 import { ProjectAccountsSettings } from './ProjectAccountsSettings'
 import { ColorPicker } from './ColorPicker'
@@ -36,6 +37,7 @@ const BUILT_IN_LABELS: Record<string, string> = {
   appearance: 'Appearance',
   accounts: 'Accounts',
   dictation: 'Dictation',
+  companion: 'Mobile Companion',
 }
 const builtInLabel = (section: string): string | undefined =>
   Object.prototype.hasOwnProperty.call(BUILT_IN_LABELS, section) ? BUILT_IN_LABELS[section] : undefined
@@ -251,6 +253,19 @@ export const SettingsPage: Component = () => {
           </button>
         </Show>
 
+        {/* Mobile Companion */}
+        <button
+          class={`flex items-center gap-2.5 mx-2 mt-0.5 px-3 py-2 rounded-md text-sm transition-colors ${
+            activeSection() === 'companion'
+              ? 'bg-surface-3 text-text-secondary'
+              : 'text-text-muted hover:text-text-secondary hover:bg-surface-2'
+          }`}
+          onClick={() => setActiveSection('companion')}
+        >
+          <Smartphone size={15} />
+          <span>Mobile Companion</span>
+        </button>
+
         {/* Projects header */}
         <Show when={projects.length > 0}>
           <div class="px-3 pt-4 pb-2">
@@ -373,6 +388,11 @@ export const SettingsPage: Component = () => {
           {/* Accounts section */}
           <Show when={activeSection() === 'accounts'}>
             <AccountsSettings />
+          </Show>
+
+          {/* Mobile Companion section */}
+          <Show when={activeSection() === 'companion'}>
+            <CompanionSettings />
           </Show>
 
           {/* Per-project settings */}
