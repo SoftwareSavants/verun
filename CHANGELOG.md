@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.24.0 - 2026-12-19
 
 - Mobile companion backend and Settings UI: QR pairing over `Noise_IK_25519_ChaChaPoly_SHA256`, per-connection binary relay WebSocket sessions (`https://relay.verun.dev` default) with automatic `SessionReset` re-handshake, offline encrypted push dispatch with dead-token eviction, relay-side `/pair/revoke`, chunked session output backfill, live mobile prompt echo, and Settings > Mobile Companion controls
 - Claude Effort control: unified **Think** and **Fast** into a single cycling **Effort** (`Max` / `Med` / `Low`) button in the chat composer
