@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Mobile companion `list_tasks` now excludes archived tasks and bounds each response under Noise_IK's 65 KB single-message ceiling so projects with many archived tasks load reliably on mobile
+
 ## 0.24.0 - 2026-12-19
 
 - Mobile companion backend and Settings UI: QR pairing over `Noise_IK_25519_ChaChaPoly_SHA256`, per-connection binary relay WebSocket sessions (`https://relay.verun.dev` default) with automatic `SessionReset` re-handshake, offline encrypted push dispatch with dead-token eviction, relay-side `/pair/revoke`, chunked session output backfill, live mobile prompt echo, and Settings > Mobile Companion controls

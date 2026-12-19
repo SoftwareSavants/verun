@@ -25,6 +25,31 @@ use super::protocol::{Frame, PhoneCommand};
 /// Noise's 65,535-byte single-message ceiling and the relay's 64 KiB cap.
 const MAX_BACKFILL_CHUNK_BYTES: usize = 32 * 1024;
 
+/// Max serialized JSON bytes for a single `ListTasks` RPC result frame so large
+/// projects never exceed Noise_IK's 65,535-byte transport message limit.
+const MAX_LIST_TASKS_BYTES: usize = 56 * 1024;
+
+fn select_companion_tasks(tasks: Vec<db::Task>, max_bytes: usize) -> Vec<db::Task> {
+    let mut out = Vec::new();
+    // Account for JSON array framing `[]` and `,` separators.
+    let mut total_bytes: usize = 2;
+    for task in tasks {
+        if task.archived {
+            continue;
+        }
+        let Ok(item_len) = serde_json::to_vec(&task).map(|b| b.len()) else {
+            continue;
+        };
+        let sep = if out.is_empty() { 0 } else { 1 };
+        if !out.is_empty() && total_bytes + sep + item_len > max_bytes {
+            break;
+        }
+        total_bytes += sep + item_len;
+        out.push(task);
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct BridgeDeps {
     pub pool: SqlitePool,
@@ -135,7 +160,8 @@ pub async fn dispatch_call(
         PhoneCommand::ListTasks => {
             let a: ListTasksArgs = decode(args)?;
             let tasks = db::list_tasks_for_project(&deps.pool, &a.project_id).await?;
-            encode(&tasks)
+            let active = select_companion_tasks(tasks, MAX_LIST_TASKS_BYTES);
+            encode(&active)
         }
         PhoneCommand::ListSessions => {
             let a: ListSessionsArgs = decode(args)?;
@@ -700,5 +726,39 @@ mod tests {
             }
             _ => panic!("expected Backfill"),
         }
+    }
+
+    #[test]
+    fn select_companion_tasks_filters_archived_and_respects_noise_budget() {
+        let make = |id: &str, archived: bool, pad: usize| db::Task {
+            id: id.into(),
+            project_id: "p1".into(),
+            name: Some("x".repeat(pad)),
+            worktree_path: "/tmp/wt".into(),
+            existing_directory: false,
+            is_git: true,
+            branch: format!("branch-{id}"),
+            created_at: 100,
+            merge_base_sha: None,
+            port_offset: 0,
+            archived,
+            archived_at: if archived { Some(200) } else { None },
+            last_commit_message: None,
+            parent_task_id: None,
+            agent_type: "claude".into(),
+            last_pushed_sha: None,
+        };
+        let input = vec![
+            make("a1", false, 100),
+            make("arch1", true, 100),
+            make("a2", false, 100),
+            make("a3", false, 100),
+        ];
+        // Excludes archived tasks, preserves order, and caps serialized bytes.
+        let filtered = select_companion_tasks(input, 900);
+        assert!(filtered.iter().all(|t| !t.archived));
+        assert!(filtered.len() >= 1 && filtered.len() < 3);
+        let bytes = serde_json::to_vec(&filtered).unwrap().len();
+        assert!(bytes <= 900);
     }
 }
