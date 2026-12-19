@@ -2648,7 +2648,7 @@ pub(crate) mod tests {
     #[test]
     fn migration_versions_are_sequential() {
         let m = migrations();
-        assert_eq!(m.len(), 28);
+        assert_eq!(m.len(), 29);
         for (i, mig) in m.iter().enumerate() {
             assert_eq!(
                 mig.version,
