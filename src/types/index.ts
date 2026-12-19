@@ -779,3 +779,19 @@ export type ClipboardPaste =
   | { kind: 'files'; paths: string[] }
   | { kind: 'image'; path: string }
   | { kind: 'text'; text: string }
+
+/** Persisted delayed follow-up wakeup for a session (see `scheduled_wakeups`). */
+export interface ScheduledWakeup {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  reason: string | null;
+  fireAt: number;
+  createdAt: number;
+  firedAt: number | null;
+}
+
+export interface WakeupChangedEvent {
+  sessionId: string;
+  wakeup: ScheduledWakeup | null;
+}

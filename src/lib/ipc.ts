@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { HoldKey, Language, MicPermission, ModelId, VoiceStatus } from '../types/voice'
-import type { Project, Task, TaskWithSession, Session, OutputLine, RepoInfo, AttachmentRef, AgentSkill, AgentInfo, AgentType, GitStatus, FileDiff, DiffContents, BranchCommit, GitHubRepo, PrInfo, CiCheck, WorkflowRun, WorkflowJob, ToolApprovalRequest, McpServerStatus, TrustLevel, AuditEntry, PtySpawnResult, PtyListEntry, FileEntry, Step, BlobRef, StorageStats, GitHubOverviewSnapshot, GitHubActionsSnapshot, WorkflowJobsSnapshot, WorkflowLogSnapshot, RemoteFetchMode, SideQuestionResponse, GhStatus, RemoteRepo, ClipboardPaste, AccountSelection, AccountsSnapshot, NewAccountInput, UpdateAccountInput, AccountTerminal, AccountTerminalAction, SessionHandoff } from '../types'
+import type { Project, Task, TaskWithSession, Session, OutputLine, RepoInfo, AttachmentRef, AgentSkill, AgentInfo, AgentType, GitStatus, FileDiff, DiffContents, BranchCommit, GitHubRepo, PrInfo, CiCheck, WorkflowRun, WorkflowJob, ToolApprovalRequest, McpServerStatus, TrustLevel, AuditEntry, PtySpawnResult, PtyListEntry, FileEntry, Step, BlobRef, StorageStats, GitHubOverviewSnapshot, GitHubActionsSnapshot, WorkflowJobsSnapshot, WorkflowLogSnapshot, RemoteFetchMode, SideQuestionResponse, GhStatus, RemoteRepo, ClipboardPaste, AccountSelection, AccountsSnapshot, NewAccountInput, UpdateAccountInput, AccountTerminal, AccountTerminalAction, SessionHandoff, ScheduledWakeup } from '../types'
 
 const DEMO = import.meta.env.VITE_DEMO_MODE === 'true'
 
@@ -47,6 +47,11 @@ export const cloneGithubRepoAndAdd = (args: {
 
 export const listProjects = (): Promise<Project[]> =>
   DEMO ? seed().then(d => d.DEMO_PROJECTS) : invoke<Project[]>('list_projects')
+
+export const getProjectFavicons = (repoPaths: string[]): Promise<Record<string, string>> =>
+  DEMO || repoPaths.length === 0
+    ? Promise.resolve({})
+    : invoke<Record<string, string>>('get_project_favicons', { repoPaths })
 
 export const deleteProject = (id: string) =>
   invoke<void>('delete_project', { id })
@@ -889,3 +894,23 @@ export const companionRegisterIdentity = () =>
   invoke<CompanionIdentityStatus>('companion_register_identity')
 export const companionRotateIdentity = () =>
   invoke<CompanionIdentityStatus>('companion_rotate_identity')
+
+// Scheduled session wakeups (e.g. continue after usage limit resets)
+export const listPendingWakeups = () =>
+  invoke<ScheduledWakeup[]>('list_pending_wakeups')
+
+export const scheduleSessionWakeup = (
+  sessionId: string,
+  fireAtMs: number,
+  prompt: string,
+  reason?: string | null,
+) =>
+  invoke<ScheduledWakeup>('schedule_session_wakeup', {
+    sessionId,
+    fireAtMs,
+    prompt,
+    reason: reason ?? null,
+  })
+
+export const cancelSessionWakeups = (sessionId: string) =>
+  invoke<void>('cancel_session_wakeups', { sessionId })

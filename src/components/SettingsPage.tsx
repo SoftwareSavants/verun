@@ -115,9 +115,12 @@ export const SettingsPage: Component = () => {
     }
   }
 
-  // Opening Settings re-reads every identity, so a login the user did in a
-  // terminal of their own shows in Accounts and in the selects of each project.
-  onMount(() => { void loadAccounts() })
+  // Opening Settings re-reads every identity and refreshes CLI detection so a
+  // login or CLI install done in an external terminal appears right away.
+  onMount(() => {
+    void loadAccounts()
+    void ipc.refreshAgents().catch(() => {})
+  })
 
   // Trigger save from keyboard shortcut (CMD+S)
   createEffect(on(settingsSaveRequested, (count) => {

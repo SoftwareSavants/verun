@@ -28,6 +28,7 @@ mod markdown_skills;
 #[cfg(unix)]
 pub mod mcp;
 mod policy;
+mod project_favicon;
 mod outside_sessions;
 mod pty;
 mod quick_tasks;
@@ -374,11 +375,15 @@ pub fn run() {
                                             )
                                             .await
                                             {
-                                                Ok(true) => {
-                                                    eprintln!("[verun][shim] reattached session {sid}");
+                                                Ok(task::ReattachOutcome::ReattachedActive) => {
+                                                    eprintln!("[verun][shim] reattached active session {sid}");
                                                     Some(sid)
                                                 }
-                                                Ok(false) => None,
+                                                Ok(task::ReattachOutcome::ReattachedIdle) => {
+                                                    eprintln!("[verun][shim] reattached idle session {sid}");
+                                                    None
+                                                }
+                                                Ok(task::ReattachOutcome::Dropped) => None,
                                                 Err(e) => {
                                                     eprintln!("[verun][shim] dropping stale session {sid}: {e}");
                                                     let _ = std::fs::remove_file(&meta_path);
@@ -620,6 +625,7 @@ pub fn run() {
             ipc::fetch_github_repo,
             ipc::clone_github_repo_and_add,
             ipc::list_projects,
+            ipc::get_project_favicons,
             ipc::delete_project,
             ipc::update_project_base_branch,
             ipc::update_project_hooks,
@@ -791,6 +797,10 @@ pub fn run() {
             // Notifications (debug-only: test click navigation from devtools)
             #[cfg(debug_assertions)]
             ipc::debug_navigate_to_task,
+            // Scheduled wakeups
+            ipc::list_pending_wakeups,
+            ipc::schedule_session_wakeup,
+            ipc::cancel_session_wakeups,
             // Steps
             ipc::list_steps,
             ipc::add_step,

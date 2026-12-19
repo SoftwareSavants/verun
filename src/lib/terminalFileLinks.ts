@@ -35,7 +35,12 @@ export function findFileLinks(text: string): FileLink[] {
   return links
 }
 
-export function createFileLinkProvider(term: Terminal, open: (link: FileLink) => void, validate?: (link: FileLink) => Promise<boolean>): ILinkProvider {
+export function createFileLinkProvider(
+  term: Terminal,
+  open: (link: FileLink) => void,
+  validate?: (link: FileLink) => Promise<boolean>,
+  onPlainClick?: (e: MouseEvent, link: FileLink) => void,
+): ILinkProvider {
   return { provideLinks(y, callback) {
     const buffer = term.buffer.active
     let first = y - 1
@@ -96,9 +101,15 @@ export function createFileLinkProvider(term: Terminal, open: (link: FileLink) =>
       text: text.slice(link.start, link.end),
       range: { start: starts[link.start], end: ends[link.end - 1] },
       decorations: { pointerCursor: true, underline: true },
-      // Cmd/Ctrl-click opens, like every editor and terminal; a plain click
-      // stays free for selecting text.
-      activate: (e: MouseEvent) => { if (modPressed(e)) open(link) },
+      // Cmd/Ctrl-click opens immediately; a plain click without an active
+      // drag-selection shows a compact action popover at the cursor.
+      activate: (e: MouseEvent) => {
+        if (modPressed(e)) {
+          open(link)
+        } else if (!term.hasSelection?.()) {
+          onPlainClick?.(e, link)
+        }
+      },
     })))
     if (!validate) { publish(candidates); return }
     // Validation uses Rust IPC, never browser filesystem access. Missing files

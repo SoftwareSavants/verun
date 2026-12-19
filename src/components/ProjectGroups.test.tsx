@@ -1,16 +1,20 @@
+import { createSignal } from 'solid-js'
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { GroupToolbar, GroupHeading } from './ProjectGroups'
 import { addGroup, groupState, resetGroupState, setGroupScope } from '../store/projectGroups'
 beforeEach(() => { localStorage.clear(); resetGroupState() })
 afterEach(cleanup)
-test('creates a named group inline and rejects duplicate names', () => {
-  render(() => <GroupToolbar attention={[]} onAttention={() => {}} />)
-  fireEvent.click(screen.getByRole('button', { name: 'New group' }))
+test('does not render an inline New group button in the toolbar and creates a named group when addingGroup is opened', () => {
+  const [adding, setAdding] = createSignal(false)
+  render(() => <GroupToolbar attention={[]} onAttention={() => {}} addingGroup={adding()} onCloseAddingGroup={() => setAdding(false)} />)
+  expect(screen.queryByRole('button', { name: 'New group' })).toBeNull()
+  setAdding(true)
   fireEvent.input(screen.getByRole('textbox', { name: 'Group name' }), { target: { value: 'Products' } })
   fireEvent.click(screen.getByRole('button', { name: 'Save group' }))
   expect(groupState().groups[0].name).toBe('Products')
-  fireEvent.click(screen.getByRole('button', { name: 'New group' }))
+  expect(adding()).toBe(false)
+  setAdding(true)
   fireEvent.input(screen.getByRole('textbox', { name: 'Group name' }), { target: { value: 'Products' } })
   fireEvent.click(screen.getByRole('button', { name: 'Save group' }))
   expect(screen.getByRole('alert').textContent).toContain('unique')

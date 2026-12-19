@@ -14,6 +14,8 @@ vi.mock('../lib/ipc', async (importOriginal) => ({
   listSteps: vi.fn(() => Promise.resolve([])),
   prewarmSession: vi.fn(() => Promise.resolve()),
   createSessionHandoff: vi.fn(),
+  forkSessionInTask: vi.fn(),
+  forkSessionToNewTask: vi.fn(),
   renameSession: vi.fn(() => Promise.resolve()),
   moveSessionToNewTask: vi.fn(),
 }))
@@ -125,12 +127,28 @@ describe('<TaskPanel /> session handoff', () => {
     setAgents([agent('claude', 'Claude Code'), agent('codex', 'Codex'), agent('antigravity', 'Antigravity'), agent('cursor', 'Cursor', false)])
   })
 
-  test('right-clicking a session tab offers Rename, Move to new task, and Hand off', async () => {
-    const tab = await show([makeSession({ id: 's1', agentType: 'claude' })])
+  test('right-clicking a session tab offers Rename, Fork, Move to new task, and Hand off', async () => {
+    const tab = await show([makeSession({ id: 's1', agentType: 'claude', resumeSessionId: 'r1' })])
     fireEvent.contextMenu(tab('s1').getByText('Claude Code'))
 
     const labels = screen.getAllByRole('button').filter(b => b.hasAttribute('data-menu-item')).map(b => b.textContent)
-    expect(labels).toEqual(['Rename', 'Move to new task', 'Hand off\u2026'])
+    expect(labels).toEqual(['Rename', 'Fork in this task', 'Fork in new task', 'Move to new task', 'Hand off\u2026'])
+  })
+
+  test('Fork menu items are disabled before a session has a resumeSessionId, and fork calls IPC when ready', async () => {
+    const tab = await show([makeSession({ id: 's1', agentType: 'claude', resumeSessionId: null })])
+    fireEvent.contextMenu(tab('s1').getByText('Claude Code'))
+    expect(screen.getByText('Fork in this task').hasAttribute('disabled')).toBe(true)
+    expect(screen.getByText('Fork in new task').hasAttribute('disabled')).toBe(true)
+    cleanup()
+
+    const forked = makeSession({ id: 's2', taskId: 't1', parentSessionId: 's1', resumeSessionId: 'r2' })
+    vi.mocked(ipc.forkSessionInTask).mockResolvedValue(forked)
+    const tab2 = await show([makeSession({ id: 's1', agentType: 'claude', resumeSessionId: 'r1' })])
+    fireEvent.contextMenu(tab2('s1').getByText('Claude Code'))
+    fireEvent.click(screen.getByText('Fork in this task'))
+
+    await waitFor(() => expect(ipc.forkSessionInTask).toHaveBeenCalledWith('s1', null, undefined))
   })
 
   test('renaming a session saves on Enter and cancels on Escape', async () => {

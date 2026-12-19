@@ -79,24 +79,27 @@ function select(label: string, option: string) {
   fireEvent.click(screen.getByRole('combobox', { name: label }))
   fireEvent.click(screen.getByRole('option', { name: option }))
 }
-test('opening a draft creates nothing; first send creates task and sends the prompt', async () => {
+test('opening a draft creates nothing; first send defaults to project folder and sends the prompt', async () => {
   const close = vi.fn()
   render(() => <NewTaskView projectId="p" onClose={close} />)
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(mocks.start).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'Run in project folder' }).getAttribute('aria-pressed')).toBe('true')
+  expect(screen.queryByRole('combobox', { name: 'Base branch' })).toBeNull()
   expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(true)
   fireEvent.input(screen.getByRole('textbox', { name: 'Task prompt' }), { target: { value: 'Fix the bug' } })
   fireEvent.click(screen.getByRole('button', { name: 'Send' }))
-  await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p', message: 'Fix the bug', baseBranch: 'main', directory: undefined })))
+  await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p', message: 'Fix the bug', baseBranch: 'main', directory: '/repo' })))
   expect(close).toHaveBeenCalledOnce()
 })
-test('project folder is sent explicitly without an isolated worktree', async () => {
+test('switching to worktree runs in an isolated worktree from the selected base branch', async () => {
   render(() => <NewTaskView projectId="p" onClose={() => {}} />)
-  select('Run in', 'Project folder')
-  expect(screen.queryByRole('combobox', { name: 'Base branch' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Run in new worktree' }))
+  expect(screen.getByRole('button', { name: 'Run in new worktree' }).getAttribute('aria-pressed')).toBe('true')
+  expect(screen.getByRole('combobox', { name: 'Base branch' })).toBeTruthy()
   fireEvent.input(screen.getByRole('textbox', { name: 'Task prompt' }), { target: { value: 'Investigate' } })
   fireEvent.click(screen.getByRole('button', { name: 'Send' }))
-  await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ directory: '/repo' })))
+  await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ directory: undefined, baseBranch: 'main' })))
 })
 test('a selected non-Git folder is shown and creation errors preserve the prompt', async () => {
   mocks.open.mockResolvedValue('/notes')
@@ -104,7 +107,7 @@ test('a selected non-Git folder is shown and creation errors preserve the prompt
   mocks.start.mockRejectedValue(new Error('Agent unavailable'))
   const close = vi.fn()
   render(() => <NewTaskView projectId="p" onClose={close} />)
-  select('Run in', 'Choose folder…')
+  fireEvent.click(screen.getByRole('button', { name: 'Choose custom folder' }))
   await screen.findByText('/notes')
   fireEvent.input(screen.getByRole('textbox', { name: 'Task prompt' }), { target: { value: 'Organize notes' } })
   fireEvent.click(screen.getByRole('button', { name: 'Send' }))
@@ -212,13 +215,13 @@ test('the pick is dropped when the project changes', async () => {
 
 test('project folder names the checked-out branch and says there is no isolation', async () => {
   render(() => <NewTaskView projectId="p" onClose={() => {}} />)
-  select('Run in', 'Project folder')
   expect(await screen.findByText('develop')).toBeTruthy()
   expect(screen.getByText(/no isolation/i)).toBeTruthy()
   expect(screen.getByText(/shared with other tasks/i)).toBeTruthy()
 })
 test('a worktree says where its isolated branch starts', () => {
   render(() => <NewTaskView projectId="p" onClose={() => {}} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Run in new worktree' }))
   expect(screen.getByText(/new branch from/i)).toBeTruthy()
 })
 test('a quick task runs in a folder, starting at home, with no worktree or project options', async () => {
@@ -226,9 +229,9 @@ test('a quick task runs in a folder, starting at home, with no worktree or proje
   mocks.inspect.mockResolvedValue({ path: '/Users/me', branch: '', isGit: false })
   render(() => <NewTaskView projectId="quick-tasks" onClose={() => {}} />)
   await screen.findByText('/Users/me')
-  fireEvent.click(screen.getByRole('combobox', { name: 'Run in' }))
-  expect(screen.queryByRole('option', { name: 'New worktree' })).toBeNull()
-  expect(screen.queryByRole('option', { name: 'Project folder' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Run in new worktree' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Run in project folder' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Choose folder' })).toBeTruthy()
   fireEvent.input(screen.getByRole('textbox', { name: 'Task prompt' }), { target: { value: 'Find stale branches across repos' } })
   fireEvent.click(screen.getByRole('button', { name: 'Send' }))
   await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ directory: '/Users/me' })))
@@ -416,16 +419,16 @@ test('a send that lands after the draft moved to another project leaves that dra
   expect(close).not.toHaveBeenCalled()
 })
 
-test('moving a quick task to a project runs it in a new worktree again', async () => {
+test('moving a quick task to a project resets to the project folder default', async () => {
   mocks.byId = { 'quick-tasks': { id: 'quick-tasks', name: 'Quick tasks', repoPath: '/Users/me', baseBranch: '', defaultAgentType: 'claude' } }
   mocks.inspect.mockResolvedValue({ path: '/Users/me', branch: '', isGit: false })
   const [projectId, setProjectId] = createSignal('quick-tasks')
   render(() => <NewTaskView projectId={projectId()} onClose={() => {}} />)
   await screen.findByText('/Users/me')
   setProjectId('p')
-  expect(screen.getByText(/new branch from/i)).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Run in project folder' }).getAttribute('aria-pressed')).toBe('true')
   send('Fix the bug')
-  await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p', directory: undefined })))
+  await waitFor(() => expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p', directory: '/repo' })))
 })
 
 test('palette variant renders a centered dialog overlay, keeps draft on backdrop/Escape dismiss, and stays a dictation target over a selected task', () => {

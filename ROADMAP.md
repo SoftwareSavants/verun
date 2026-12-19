@@ -24,7 +24,7 @@ Track progress and discuss priorities in [Issues](https://github.com/SoftwareSav
 
 Bigger bets we're thinking about but haven't committed to.
 
-- Mobile companion app
+- [X] Mobile companion app
 - [X] Voice mode (inside Verun and system-wide on macOS)
 - Integrations (Linear, GitHub Issues, etc.)
 

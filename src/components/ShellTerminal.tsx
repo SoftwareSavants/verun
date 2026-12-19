@@ -2,7 +2,7 @@ import { Component, onMount, onCleanup, createSignal, Show, type Accessor } from
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
-import { createWebLinksAddon } from '../lib/terminalWebLinks'
+import { createWebLinksAddon, openWebLink } from '../lib/terminalWebLinks'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { registerXterm, getXtermEntry, consumeInitialReplay, markSeqWritten, rejoinXterm, releaseXterm } from '../store/terminals'
@@ -15,6 +15,7 @@ import { createFileLinkProvider } from '../lib/terminalFileLinks'
 import { openTerminalFile } from '../lib/openTerminalFile'
 import { terminalPasteText } from '../lib/terminalMode'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { TerminalLinkPopover, showTerminalLinkPopover, closeTerminalLinkPopover } from './TerminalLinkPopover'
 import { Copy, ClipboardPaste, Search, CheckSquare, Trash2 } from 'lucide-solid'
 import '@xterm/xterm/css/xterm.css'
 
@@ -363,11 +364,38 @@ export const ShellTerminal: Component<Props> = (props) => {
     attachResultsListener(searchAddon)
     term.loadAddon(fitAddon)
     term.loadAddon(searchAddon)
-    term.loadAddon(createWebLinksAddon())
+    const openLinkPopover = (state: Parameters<typeof showTerminalLinkPopover>[0]) => {
+      // xterm invokes link `activate` during `mouseup`; defer past the paired
+      // `click` event so Popover's backdrop `onClick` doesn't close it immediately.
+      setTimeout(() => showTerminalLinkPopover(state), 0)
+    }
+    const onWebPlainClick = (e: MouseEvent, uri: string) => {
+      if (term.hasSelection()) return
+      openLinkPopover({
+        terminalId: props.terminalId,
+        kind: 'web',
+        uri,
+        x: e.clientX,
+        y: e.clientY + 6,
+      })
+    }
+    term.options.linkHandler = {
+      activate: (e, uri) => openWebLink(e, uri, onWebPlainClick),
+    }
+    term.loadAddon(createWebLinksAddon(onWebPlainClick))
     term.registerLinkProvider(createFileLinkProvider(
       term,
       link => { void openTerminalFile(props.terminalId, link) },
       async link => { await ipc.resolveTerminalFile(props.terminalId, link.path); return true },
+      (e, link) => {
+        openLinkPopover({
+          terminalId: props.terminalId,
+          kind: 'file',
+          link,
+          x: e.clientX,
+          y: e.clientY + 6,
+        })
+      },
     ))
     const unicode11 = new Unicode11Addon()
     term.loadAddon(unicode11)
@@ -544,9 +572,11 @@ export const ShellTerminal: Component<Props> = (props) => {
         style={{ "background-color": "var(--surface-0)", cursor: "default" }}
         onContextMenu={(e) => {
           e.preventDefault()
+          closeTerminalLinkPopover(props.terminalId)
           setContextMenu({ x: e.clientX, y: e.clientY })
         }}
       />
+      <TerminalLinkPopover terminalId={props.terminalId} />
       <ContextMenu
         open={!!contextMenu()}
         pos={contextMenu() ?? undefined}

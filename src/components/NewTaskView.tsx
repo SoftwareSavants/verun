@@ -2,7 +2,7 @@ import { For, Show, createSignal, createEffect, on, onMount, onCleanup } from 's
 import { open } from '@tauri-apps/plugin-dialog'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { ArrowUp, X, Loader2, Cloud, SquarePen, FolderOpen, GitBranch, TriangleAlert, MessageSquare, Terminal, Hash, Paperclip } from 'lucide-solid'
+import { ArrowUp, X, Loader2, Cloud, SquarePen, FolderOpen, FolderSearch, GitBranch, TriangleAlert, MessageSquare, Terminal, Hash, Paperclip } from 'lucide-solid'
 import { projectById } from '../store/projects'
 import { isQuickProject } from '../store/quickTasks'
 import { claudeDefaultViewMode, type SessionViewMode } from '../store/sessionViewMode'
@@ -84,7 +84,7 @@ export function NewTaskView(props: {
   const [baseBranch, setBaseBranch] = createSignal('main')
   const [branches, setBranches] = createSignal<string[]>([])
   const [currentBranch, setCurrentBranch] = createSignal('')
-  const [workspace, setWorkspace] = createSignal('worktree')
+  const [workspace, setWorkspace] = createSignal('project')
   const [folder, setFolder] = createSignal<ipc.DirectoryInfo | null>(null)
   const [source, setSource] = createSignal('local')
   const [cloud, setCloud] = createSignal(false)
@@ -100,10 +100,20 @@ export function NewTaskView(props: {
   let fileInput: HTMLInputElement | undefined
   let dropZoneEl: HTMLElement | undefined
 
+  const appendAttachmentsToDraft = (originDraftId: string, added: AttachmentRef[]) => {
+    if (added.length === 0) return
+    if (draftId() === originDraftId) {
+      updateAttachments([...attachments(), ...added])
+    } else {
+      saveDraftAttachments(originDraftId, [...loadDraftAttachments(originDraftId), ...added])
+    }
+  }
+
   const addFiles = async (files: FileList | File[]) => {
+    const originDraftId = draftId()
     const results = await Promise.all(Array.from(files).map(fileToAttachmentRef))
     const valid = results.filter((a): a is AttachmentRef => a !== null)
-    if (valid.length > 0) updateAttachments([...attachments(), ...valid])
+    appendAttachmentsToDraft(originDraftId, valid)
   }
 
   /** Insert @-mention tokens at the textarea caret (or at the end if unfocused). */
@@ -127,6 +137,7 @@ export function NewTaskView(props: {
   /** Native file paths (drop / Finder paste): images attach, everything else becomes an @-mention. */
   const addFilePaths = async (paths: string[]) => {
     if (paths.length === 0) return
+    const originDraftId = draftId()
     const images = paths.filter(isImagePath)
     const others = paths.filter(p => !isImagePath(p))
     const base = mentionBasePath()
@@ -141,7 +152,7 @@ export function NewTaskView(props: {
       }
     }))
     const valid = refs.filter((a): a is AttachmentRef => a !== null)
-    if (valid.length > 0) updateAttachments([...attachments(), ...valid])
+    appendAttachmentsToDraft(originDraftId, valid)
   }
 
   const removeAttachment = (index: number) => {
@@ -264,9 +275,9 @@ export function NewTaskView(props: {
     } else if (previous && isQuickProject(previous[0])) {
       // The quick task's folder was its default, not a choice for this project.
       setFolder(null)
-      setWorkspace('worktree')
+      setWorkspace('project')
     } else if (workspace() === 'folder' && !folder()) {
-      setWorkspace('worktree')
+      setWorkspace('project')
     }
     ipc.refreshAgents().catch(() => {})
     if (p && !isQuickProject(props.projectId)) ipc.getRepoInfo(p.repoPath).then(info => { if (!cancelled) { setBranches(info.branches); setCurrentBranch(info.currentBranch ?? '') } }).catch(() => {})
@@ -394,11 +405,6 @@ export function NewTaskView(props: {
   }
 
   const sendBlocker = () => !hasContent() ? 'Write what the agent should do' : unavailable() ? `${agents.find(a => a.id === agent())?.name} is not installed` : choosing() ? 'Choosing a folder…' : ''
-  const runInOptions = () => [
-    ...(quick() ? [] : [{ value: 'worktree', label: 'New worktree' }, { value: 'project', label: 'Project folder' }]),
-    ...(folder() ? [{ value: 'folder', label: folder()!.path.split('/').pop() || folder()!.path }] : []),
-    { value: 'choose', label: 'Choose folder…' },
-  ]
 
   const footerHint = () => (
     <p class="flex items-center gap-1.5 text-[11px] min-w-0">
@@ -467,10 +473,75 @@ export function NewTaskView(props: {
         <HarnessModelPicker agent={agent()} model={selectedModel()} account={account()} projectId={props.projectId} disabled={sending()}
           onPick={(nextAgent, nextModel, nextAccount) => { setAgent(nextAgent); setModel(nextModel); setAccount(nextAccount ?? PROJECT_DEFAULT) }} />
         <span class="w-px h-4 bg-outline/10" aria-hidden="true" />
-        <div class="min-w-0 flex items-center gap-1 pl-2 rounded-md bg-surface-2 ring-1 ring-outline/8">
-          <Show when={workspace() === 'worktree'} fallback={<FolderOpen size={12} class="shrink-0" classList={{ 'text-status-waiting': workspace() === 'project', 'text-text-dim': workspace() !== 'project' }} />}><GitBranch size={12} class="shrink-0 text-text-dim" /></Show>
-          <Select size="compact" label="Run in" value={workspace()} disabled={sending() || choosing()} onChange={chooseWorkspace} options={runInOptions()} />
-        </div>
+        <Show
+          when={!quick()}
+          fallback={
+            <button
+              type="button"
+              aria-label="Choose folder"
+              title={folder()?.path ?? 'Choose folder'}
+              disabled={sending() || choosing()}
+              onClick={() => void chooseWorkspace('choose')}
+              class="h-6 px-2 flex items-center gap-1.5 rounded-md bg-surface-2 ring-1 ring-outline/8 text-[11px] text-text-secondary hover:text-text-primary transition-colors disabled:opacity-50"
+            >
+              <FolderOpen size={11} class="shrink-0 text-text-dim" />
+              <span class="truncate max-w-36">{folder()?.path.split('/').pop() || 'Choose folder…'}</span>
+            </button>
+          }
+        >
+          <div role="group" aria-label="Run in" class="flex items-center rounded-md bg-surface-2 ring-1 ring-outline/8 p-0.5">
+            <button
+              type="button"
+              aria-label="Run in project folder"
+              aria-pressed={workspace() === 'project'}
+              title="Run directly in the project folder"
+              disabled={sending() || choosing()}
+              onClick={() => setWorkspace('project')}
+              class="h-5 px-1.5 flex items-center gap-1 rounded text-[11px] transition-colors disabled:opacity-50"
+              classList={{
+                'bg-surface-0 text-text-primary ring-1 ring-outline/10': workspace() === 'project',
+                'text-text-muted hover:text-text-secondary': workspace() !== 'project',
+              }}
+            >
+              <FolderOpen size={11} />
+              Folder
+            </button>
+            <button
+              type="button"
+              aria-label="Run in new worktree"
+              aria-pressed={workspace() === 'worktree'}
+              title="Run in an isolated git worktree"
+              disabled={sending() || choosing()}
+              onClick={() => setWorkspace('worktree')}
+              class="h-5 px-1.5 flex items-center gap-1 rounded text-[11px] transition-colors disabled:opacity-50"
+              classList={{
+                'bg-surface-0 text-text-primary ring-1 ring-outline/10': workspace() === 'worktree',
+                'text-text-muted hover:text-text-secondary': workspace() !== 'worktree',
+              }}
+            >
+              <GitBranch size={11} />
+              Worktree
+            </button>
+            <button
+              type="button"
+              aria-label="Choose custom folder"
+              aria-pressed={workspace() === 'folder'}
+              title={workspace() === 'folder' && folder() ? `Custom folder: ${folder()!.path}` : 'Choose custom folder…'}
+              disabled={sending() || choosing()}
+              onClick={() => void chooseWorkspace('choose')}
+              class="h-5 px-1.5 flex items-center gap-1 rounded text-[11px] transition-colors disabled:opacity-50"
+              classList={{
+                'bg-surface-0 text-text-primary ring-1 ring-outline/10': workspace() === 'folder',
+                'text-text-muted hover:text-text-secondary': workspace() !== 'folder',
+              }}
+            >
+              <FolderSearch size={11} />
+              <Show when={workspace() === 'folder' && folder()}>
+                <span class="max-w-20 truncate">{folder()!.path.split('/').pop()}</span>
+              </Show>
+            </button>
+          </div>
+        </Show>
         <Show when={workspace() === 'worktree'}>
           <div class="min-w-0 flex items-center gap-1 pl-2 rounded-md bg-surface-2 ring-1 ring-outline/8" title="Base branch">
             <span class="text-[11px] text-text-dim shrink-0">from</span>

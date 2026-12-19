@@ -2,6 +2,7 @@ import { initActivityListeners } from '../store/activity'
 import { initLastActive } from '../store/lastActive'
 import { initKeepAwake } from '../store/keepAwake'
 import { initSessionNotifications } from '../store/sessionNotifications'
+import { initWakeupListeners } from '../store/wakeups'
 import { createSignal } from 'solid-js'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -85,6 +86,7 @@ export async function initListeners() {
     initResourceMonitor(),
     initKeepAwake(),
     initLastActive(),
+    initWakeupListeners(),
   ])
   initSessionNotifications()
   initWindowFocusRefresh()

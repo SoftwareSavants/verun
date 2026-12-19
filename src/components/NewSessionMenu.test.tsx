@@ -13,7 +13,9 @@ vi.mock('../lib/ipc', () => ({
   importSessionById: vi.fn(),
   reopenSession: vi.fn(),
   openTaskWindow: vi.fn(),
+  refreshAgents: vi.fn(() => Promise.resolve()),
 }))
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }))
 // The harness icons are images titled with the harness; a row is named by its text.
 vi.mock('./SvgIcon', () => ({ default: () => <span data-testid="agent-icon" /> }))
 vi.mock('../store/agents', () => ({
@@ -27,7 +29,11 @@ vi.mock('../store/agents', () => ({
     },
     { id: 'codex', name: 'Codex', installed: true, models: [{ id: 'gpt', label: 'GPT', description: 'Coding' }] },
     { id: 'cursor', name: 'Cursor', installed: true, models: [] },
-    { id: 'antigravity', name: 'Antigravity', installed: false, models: [] },
+    {
+      id: 'antigravity', name: 'Antigravity', installed: false, models: [],
+      installHint: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+      docsUrl: 'https://antigravity.google/docs/cli/reference',
+    },
   ],
 }))
 
@@ -54,7 +60,7 @@ function show(props: { projectId?: string; defaultAgent?: 'claude' | 'codex'; on
 
 /** The open menu: its agent rows are its buttons, top to bottom. */
 const menu = () => document.querySelector('[data-new-session-menu]') as HTMLElement
-const rowNames = () => Array.from(menu().querySelectorAll('button')).map((b) => b.textContent)
+const rowNames = () => Array.from(menu().querySelectorAll('button[data-installed-agent]')).map((b) => b.textContent)
 const row = (name: string | RegExp) => within(menu()).getByRole('button', { name })
 
 /** Hovers an agent row, which opens its models next to the menu. */
@@ -105,6 +111,19 @@ describe('<NewSessionMenu />', () => {
     show({ defaultAgent: 'codex' })
 
     expect(rowNames()).toEqual(['Codex', 'Claude Code', 'Cursor'])
+  })
+
+  test('lists uninstalled agents under Not installed and shows install instructions without starting a session', async () => {
+    show()
+
+    expect(within(menu()).getByText('Not installed')).toBeTruthy()
+    const agyRow = row('Antigravity')
+    fireEvent.click(agyRow)
+
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(within(submenu()).getByText('curl -fsSL https://antigravity.google/cli/install.sh | bash')).toBeTruthy()
+    fireEvent.click(within(submenu()).getByRole('button', { name: /Re-check/i }))
+    expect(ipc.refreshAgents).toHaveBeenCalledTimes(1)
   })
 
   describe('with accounts', () => {

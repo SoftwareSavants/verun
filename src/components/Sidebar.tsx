@@ -4,7 +4,6 @@ import { TaskStatusIcon } from './TaskStatusIcon';
 import { KeepAwakeButton } from './KeepAwakeButton';
 import { StatusKey } from './StatusKey';
 import { openQuickTask } from '../store/quickTasks';
-import { projectColor } from '../lib/projectColor';
 import { Columns3 } from 'lucide-solid';
 import {
   Component,
@@ -66,6 +65,7 @@ import { loadSessions } from "../store/sessions";
 import { isStartCommandRunning, spawnStartCommand, stopStartCommand } from "../store/terminals";
 import { isSetupRunning } from "../store/setup";
 import { deleteProject, projectById } from "../store/projects";
+import { loadProjectFavicons, markProjectFaviconBroken, projectFavicon } from "../store/projectFavicons";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { buildAddProjectMenuItems } from "../lib/addProjectMenu";
@@ -73,6 +73,7 @@ import { buildTaskMenuItems } from "../lib/taskMenu";
 import { selectSettingsSection } from "../store/settingsNav";
 import {
   Plus,
+  Folder,
   FolderOpen,
   Trash2,
   Archive,
@@ -134,6 +135,7 @@ export const Sidebar: Component = () => {
   const [archiveTaskTarget, setArchiveTaskTarget] = createSignal<string | null>(null);
   const [renamingTaskId, setRenamingTaskId] = createSignal<string | null>(null);
 
+  const [addingGroup, setAddingGroup] = createSignal(false);
   const [movingProject, setMovingProject] = createSignal<string | null>(null);
   const [moveTarget, setMoveTarget] = createSignal('ungrouped');
   const [groupError, setGroupError] = createSignal('');
@@ -203,7 +205,7 @@ export const Sidebar: Component = () => {
     }),
   );
 
-  // Load tasks for projects not yet fetched (avoids duplicate startup IPC when App.tsx already loaded them).
+  // Load tasks + favicons for projects not yet fetched (avoids duplicate startup IPC when App.tsx already loaded them).
   const loadedProjects = new Set<string>()
   createEffect(
     on(
@@ -214,6 +216,7 @@ export const Sidebar: Component = () => {
           loadedProjects.add(pid)
           loadTasks(pid)
         }
+        void loadProjectFavicons(projects.map(p => p.repoPath))
       },
     ),
   );
@@ -519,19 +522,25 @@ export const Sidebar: Component = () => {
                   onAddExisting: pickAndAddProject,
                   onCreateNew: () => setShowBtsBuilder(true),
                   onCloneRepo: () => setShowCloneRepo(true),
+                  onNewGroup: () => setAddingGroup(true),
                   onQuickTask: () => { void openQuickTask() },
                 }),
               });
             }}
-            title="Add Project (⌘O)"
-            aria-label="Add project"
+            title="Add project or group"
+            aria-label="Add project or group"
           >
             <Plus size={14} />
           </button>
         </div>
         <div class="px-2 pb-1.5 no-drag"><NewTaskButton /></div>
 
-        <GroupToolbar attention={otherAttention()} onAttention={jumpToAttention} />
+        <GroupToolbar
+          attention={otherAttention()}
+          onAttention={jumpToAttention}
+          addingGroup={addingGroup()}
+          onCloseAddingGroup={() => setAddingGroup(false)}
+        />
         {/* Project + task list */}
         <div class="flex-1 overflow-y-auto overflow-x-hidden px-2 no-drag">
           <Show when={!projectQuery().trim() && unknownCount() > 0}>
@@ -595,29 +604,46 @@ export const Sidebar: Component = () => {
               return (
               <div class="mb-2">
                 <div
-                  class="w-full text-left px-1.5 py-1 rounded-md flex items-center justify-between gap-1 group min-w-0 hover:bg-surface-2"
+                  class="w-full text-left px-2 py-1 rounded-md flex items-center justify-between gap-1 group min-w-0 hover:bg-surface-2/60 transition-colors"
                   onContextMenu={(e) => showProjectMenu(e, project.id)}
                 >
                   <button
                     type="button"
-                    class="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer focus-visible:ring-2 focus-visible:ring-accent rounded"
+                    class="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer focus-visible:ring-2 focus-visible:ring-accent rounded"
                     aria-expanded={!collapsed()}
                     aria-label={`${collapsed() ? 'Expand' : 'Collapse'} ${project.name}`}
                     onClick={() => toggleProjectCollapsed(project.id)}
                   >
-                    <span class="shrink-0 text-text-dim transition-opacity" classList={{ 'opacity-0 group-hover:opacity-100': !collapsed() }}>
-                      <Show when={collapsed()} fallback={<ChevronDown size={11} />}><ChevronRight size={11} /></Show>
+                    <span class="w-3.5 h-3.5 shrink-0 flex items-center justify-center text-text-dim group-hover:text-text-secondary transition-colors">
+                      <Show
+                        when={collapsed()}
+                        fallback={
+                          <>
+                            <span class="flex items-center justify-center group-hover:hidden">
+                              <Show
+                                when={projectFavicon(project.repoPath)}
+                                fallback={<Folder size={13} />}
+                              >
+                                {(src) => (
+                                  <img
+                                    src={src()}
+                                    alt=""
+                                    class="w-3.5 h-3.5 rounded-[3px] object-contain"
+                                    onError={() => markProjectFaviconBroken(project.repoPath)}
+                                  />
+                                )}
+                              </Show>
+                            </span>
+                            <span class="hidden group-hover:flex items-center justify-center">
+                              <ChevronDown size={12} />
+                            </span>
+                          </>
+                        }
+                      >
+                        <ChevronRight size={12} />
+                      </Show>
                     </span>
-                    <span
-                      class="shrink-0 w-4 h-4 rounded-sm text-[10px] font-semibold uppercase flex items-center justify-center"
-                      style={{
-                        'background-color': projectColor(project.id) + '26',
-                        color: projectColor(project.id),
-                      }}
-                    >
-                      {project.name.charAt(0)}
-                    </span>
-                    <span class="text-[11px] font-semibold text-text-primary truncate">
+                    <span class="text-xs font-medium text-text-secondary group-hover:text-text-primary truncate transition-colors">
                       {project.name}
                     </span>
                     <Show when={collapsed() && projectTasks().length > 0}>
@@ -629,7 +655,7 @@ export const Sidebar: Component = () => {
                   </button>
                   <button
                     type="button"
-                    class="p-0.5 rounded opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-text-muted hover:text-text-secondary shrink-0"
+                    class="w-5 h-5 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-text-dim hover:text-text-primary hover:bg-surface-3 shrink-0"
                     onClick={(e) => {
                       e.stopPropagation();
                       requestNewTaskForProject(project.id);
@@ -642,9 +668,9 @@ export const Sidebar: Component = () => {
 
                 <Show when={!collapsed()}>
                   <Show when={projectTasks().length === 0}>
-                    <div class="px-2 pt-1">
+                    <div class="pl-4.5 pr-2 pt-1">
                       <button
-                        class="text-[10px] text-text-dim hover:text-text-muted transition-colors cursor-pointer"
+                        class="text-[11px] text-text-dim hover:text-text-muted transition-colors cursor-pointer"
                         onClick={() => requestNewTaskForProject(project.id)}
                       >
                         + New task
@@ -653,7 +679,7 @@ export const Sidebar: Component = () => {
                   </Show>
 
                   <Show when={projectTasks().length > 0}>
-                    <div class="mt-1 flex flex-col gap-0.5">
+                    <div class="mt-0.5 pl-2.5 flex flex-col gap-0.5">
                       <For each={projectTasks()}>
                         {(task) => renderTaskRow(() => task)}
                       </For>

@@ -8,6 +8,7 @@ import { accountChoicesFor, agentRows, PROJECT_DEFAULT, selectedChoice } from '.
 import { registerDismissable } from '../lib/dismissable'
 import SvgIcon from './SvgIcon'
 import { AgentRowName } from './AgentRowName'
+import { AgentInstallHint } from './AgentInstallHint'
 
 interface Props {
   agent: AgentType
@@ -106,37 +107,52 @@ export function HarnessModelPicker(props: Props) {
         style={{ left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px`, height: `${position().height}px` }}>
         <div class="shrink-0 bg-surface-1 p-2 overflow-y-auto border-r-1 border-r-solid border-r-outline/8"
           classList={{ 'w-34': !hasAccounts(), 'w-64': hasAccounts() }}>
-          <For each={rows()}>{row => <button type="button" disabled={!row.agent.installed} aria-label={row.name} aria-pressed={browsing() === row.key}
+          <For each={rows()}>{row => <button type="button" aria-label={row.name} aria-pressed={browsing() === row.key}
             title={!row.agent.installed ? `${row.name} is not installed` : row.name}
-            class="w-full flex items-center gap-2 text-left rounded-md px-2 py-2 text-xs disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-accent"
-            classList={{ 'bg-surface-3 text-text-primary': browsing() === row.key, 'text-text-muted hover:bg-surface-2': browsing() !== row.key }}
+            class="w-full flex items-center gap-2 text-left rounded-md px-2 py-2 text-xs focus-visible:ring-2 focus-visible:ring-accent"
+            classList={{
+              'bg-surface-3 text-text-primary': browsing() === row.key,
+              'text-text-muted hover:bg-surface-2': browsing() !== row.key,
+              'opacity-60': !row.agent.installed && browsing() !== row.key,
+            }}
             onClick={() => { setBrowsing(row.key); setQuery('') }}>
-            <SvgIcon svg={agentIcon(row.agent.id)} size={13} />
+            <SvgIcon svg={agentIcon(row.agent.id)} size={13} class={!row.agent.installed ? 'opacity-60' : undefined} />
             <span class="min-w-0 flex-1">
               <AgentRowName row={row} />
-              <Show when={row.detail}><span class="block truncate text-[10px] text-text-dim">{row.detail}</span></Show>
+              <Show when={row.detail || !row.agent.installed}>
+                <span class="block truncate text-[10px] text-text-dim">{row.detail ?? 'Not installed'}</span>
+              </Show>
             </span>
           </button>}</For>
         </div>
         <div class="min-w-0 flex-1 flex flex-col">
-          <div class="p-2 pb-1">
-            <div class="flex items-center gap-2 rounded-md bg-surface-1 px-2.5 py-2 text-text-muted focus-within:ring-1 focus-within:ring-accent/40"><Search size={13} /><input aria-label="Search models" placeholder="Search models…" value={query()} onInput={e => setQuery(e.currentTarget.value)} class="min-w-0 w-full bg-transparent text-xs text-text-primary outline-none" /></div>
-          </div>
-          <div class="flex-1 overflow-y-auto p-1.5">
-            <Show when={harness()?.supportsModelSelection && harness()?.models.length} fallback={<button class="w-full text-left rounded-md p-2 text-xs text-text-primary hover:bg-surface-3 focus-visible:ring-2 focus-visible:ring-accent" disabled={!harness()?.installed} onClick={() => pick()}>CLI default<span class="block text-text-muted mt-1">Use the harness’s configured model</span></button>}>
-              <For each={models()}>{model => {
-                const locked = () => !meetsVersionReq(harness()?.cliVersion, model.minVersion)
-                const selected = () => currentKey() === browsing() && currentModel()?.id === model.id
-                return <button type="button" disabled={locked()} aria-label={model.label} aria-pressed={selected()} onClick={() => pick(model)}
-                  class="w-full flex items-center gap-2 text-left rounded-md p-2 hover:bg-surface-3 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent">
-                  <span class="min-w-0 flex-1"><span class="block text-xs text-text-primary font-medium">{model.label}</span>
-                    <span class="block text-[11px] text-text-muted mt-0.5">{locked() ? `Requires CLI ${model.minVersion}` : model.description}</span></span>
-                  <Show when={selected()}><Check size={13} class="shrink-0 text-accent" /></Show>
-                </button>
-              }}</For>
-              <Show when={!models().length}><p class="p-3 text-xs text-text-muted">No matching models.</p></Show>
-            </Show>
-          </div>
+          <Show
+            when={harness() && !harness()!.installed}
+            fallback={
+              <>
+                <div class="p-2 pb-1">
+                  <div class="flex items-center gap-2 rounded-md bg-surface-1 px-2.5 py-2 text-text-muted focus-within:ring-1 focus-within:ring-accent/40"><Search size={13} /><input aria-label="Search models" placeholder="Search models…" value={query()} onInput={e => setQuery(e.currentTarget.value)} class="min-w-0 w-full bg-transparent text-xs text-text-primary outline-none" /></div>
+                </div>
+                <div class="flex-1 overflow-y-auto p-1.5">
+                  <Show when={harness()?.supportsModelSelection && harness()?.models.length} fallback={<button class="w-full text-left rounded-md p-2 text-xs text-text-primary hover:bg-surface-3 focus-visible:ring-2 focus-visible:ring-accent" disabled={!harness()?.installed} onClick={() => pick()}>CLI default<span class="block text-text-muted mt-1">Use the harness’s configured model</span></button>}>
+                    <For each={models()}>{model => {
+                      const locked = () => !meetsVersionReq(harness()?.cliVersion, model.minVersion)
+                      const selected = () => currentKey() === browsing() && currentModel()?.id === model.id
+                      return <button type="button" disabled={locked()} aria-label={model.label} aria-pressed={selected()} onClick={() => pick(model)}
+                        class="w-full flex items-center gap-2 text-left rounded-md p-2 hover:bg-surface-3 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent">
+                        <span class="min-w-0 flex-1"><span class="block text-xs text-text-primary font-medium">{model.label}</span>
+                          <span class="block text-[11px] text-text-muted mt-0.5">{locked() ? `Requires CLI ${model.minVersion}` : model.description}</span></span>
+                        <Show when={selected()}><Check size={13} class="shrink-0 text-accent" /></Show>
+                      </button>
+                    }}</For>
+                    <Show when={!models().length}><p class="p-3 text-xs text-text-muted">No matching models.</p></Show>
+                  </Show>
+                </div>
+              </>
+            }
+          >
+            <AgentInstallHint agent={harness()!} variant="panel" />
+          </Show>
         </div>
       </div>
     </Portal></Show>

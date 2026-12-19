@@ -8,6 +8,7 @@ import {
   ClipboardCopy,
   CornerUpRight,
   FolderOpen,
+  GitBranch,
   GitCompare,
   Loader2,
   PanelRightClose,
@@ -39,6 +40,7 @@ import finderIcon from "../assets/icons/finder.svg?raw";
 import vscodeIcon from "../assets/icons/vscode.svg?raw";
 import zedIcon from "../assets/icons/zed.svg?raw";
 import { agentIcon } from "../lib/agents";
+import { failureText } from "../lib/accountErrors";
 import { getFileIcon } from "../lib/fileIcons";
 import * as ipc from "../lib/ipc";
 import { openNewSession } from "../lib/newSession";
@@ -83,6 +85,7 @@ import { openModelPicker } from "../store/modelPicker";
 import { isSetupRunning, setupError, setupFailed } from "../store/setup";
 import { sideQuestionPanelData } from "../store/sideQuestion";
 import { loadSteps } from "../store/steps";
+import { forkInTask, forkToNewTask } from "../store/fork";
 import { initTaskContext } from "../store/taskContext";
 import {
   getTaskError,
@@ -129,6 +132,7 @@ import { AGENT_DISPLAY_NAMES } from "../types";
 import { AccountDot } from "./AccountDot";
 import { ChatView } from "./ChatView";
 import { ClaudeViewToggle } from "./ClaudeViewToggle";
+import { SessionForkButton } from "./SessionForkButton";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu } from "./ContextMenu";
 const FileViewer = lazy(() => import("./FileViewer").then(m => ({ default: m.FileViewer })));
@@ -372,6 +376,24 @@ export const TaskPanel: Component = () => {
   const [renamingSessionId, setRenamingSessionId] = createSignal<string | null>(null);
   const handoffTargets = (source: Session) =>
     agents.filter((a) => a.installed && a.id !== source.agentType);
+  const handleForkInTask = async (session: Session) => {
+    try {
+      await forkInTask(session.id, null);
+      setMainView(session.taskId, "session");
+      addToast("Forked in this task", "success");
+    } catch (e) {
+      addToast(failureText(e), "error");
+    }
+  };
+  const handleForkToNewTask = async (session: Session) => {
+    try {
+      const result = await forkToNewTask(session.id, null, "current");
+      setMainView(result.task.id, "session");
+      addToast("Forked to new task", "success");
+    } catch (e) {
+      addToast(failureText(e), "error");
+    }
+  };
   const handleMoveToNewTask = async (session: Session) => {
     try {
       const prevSessions = sessionsForTask(session.taskId);
@@ -939,6 +961,10 @@ export const TaskPanel: Component = () => {
                               sessionId={session.id}
                               active={isActive()}
                             />
+                            <SessionForkButton
+                              session={session}
+                              active={isActive()}
+                            />
 
                             <Show when={session.status === "running"}>
                               <button
@@ -1208,12 +1234,35 @@ export const TaskPanel: Component = () => {
                     items={(() => {
                       const menu = sessionMenu();
                       if (!menu) return [];
+                      const canFork = !!menu.session.resumeSessionId;
+                      const canForkWorktree =
+                        t().isGit !== false && !t().existingDirectory;
                       return [
                         {
                           label: "Rename",
                           icon: Pencil,
                           action: () => setRenamingSessionId(menu.session.id),
                         },
+                        {
+                          label: "Fork in this task",
+                          icon: GitBranch,
+                          disabled: !canFork,
+                          action: () => {
+                            void handleForkInTask(menu.session);
+                          },
+                        },
+                        ...(canForkWorktree
+                          ? [
+                              {
+                                label: "Fork in new task",
+                                icon: GitBranch,
+                                disabled: !canFork,
+                                action: () => {
+                                  void handleForkToNewTask(menu.session);
+                                },
+                              },
+                            ]
+                          : []),
                         {
                           label: "Move to new task",
                           icon: CornerUpRight,

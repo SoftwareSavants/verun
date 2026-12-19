@@ -237,6 +237,17 @@ pub async fn list_projects(pool: State<'_, SqlitePool>) -> Result<Vec<Project>, 
     db::list_projects(pool.inner()).await
 }
 
+/// Resolve local favicons/app icons for the given project repo paths in a
+/// single `spawn_blocking` batch, returning `repoPath -> data:<mime>;base64,...`.
+#[tauri::command]
+pub async fn get_project_favicons(
+    repo_paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    tokio::task::spawn_blocking(move || crate::project_favicon::find_project_favicons(&repo_paths))
+        .await
+        .map_err(|e| format!("Failed to resolve project favicons: {e}"))
+}
+
 #[tauri::command]
 pub async fn delete_project(
     app: AppHandle,
@@ -4018,6 +4029,69 @@ pub async fn debug_navigate_to_task(
 }
 
 // ── Steps ──────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn list_pending_wakeups(
+    pool: State<'_, SqlitePool>,
+) -> Result<Vec<db::ScheduledWakeup>, String> {
+    db::list_pending_wakeups(pool.inner()).await
+}
+
+#[tauri::command]
+pub async fn schedule_session_wakeup(
+    app: AppHandle,
+    db_tx: State<'_, DbWriteTx>,
+    session_id: String,
+    fire_at_ms: i64,
+    prompt: String,
+    reason: Option<String>,
+) -> Result<db::ScheduledWakeup, String> {
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err("Wakeup prompt cannot be empty".to_string());
+    }
+    let wakeup = crate::wakeup::build_wakeup_at(&session_id, fire_at_ms, &prompt, reason, epoch_ms());
+    db_tx
+        .send(db::DbWrite::CancelPendingWakeupsForSession {
+            session_id: session_id.clone(),
+        })
+        .await
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    db_tx
+        .send(db::DbWrite::InsertScheduledWakeup(wakeup.clone()))
+        .await
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    let _ = app.emit(
+        "wakeup-changed",
+        crate::wakeup::WakeupChangedEvent {
+            session_id,
+            wakeup: Some(wakeup.clone()),
+        },
+    );
+    Ok(wakeup)
+}
+
+#[tauri::command]
+pub async fn cancel_session_wakeups(
+    app: AppHandle,
+    db_tx: State<'_, DbWriteTx>,
+    session_id: String,
+) -> Result<(), String> {
+    db_tx
+        .send(db::DbWrite::CancelPendingWakeupsForSession {
+            session_id: session_id.clone(),
+        })
+        .await
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    let _ = app.emit(
+        "wakeup-changed",
+        crate::wakeup::WakeupChangedEvent {
+            session_id,
+            wakeup: None,
+        },
+    );
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn list_steps(

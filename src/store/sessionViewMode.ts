@@ -64,3 +64,15 @@ export function hasSessionViewModeOverride(sessionId: string | null | undefined)
   if (cached !== undefined) return cached !== null
   return loadOverride(sessionId) !== null
 }
+
+/** Clear all in-memory and persisted per-session overrides (tests only). */
+export function resetSessionViewModesForTest() {
+  setOverrides({})
+  if (!hasLocalStorage) return
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const k = localStorage.key(i)
+    if (k && (k === DEFAULT_KEY || k.startsWith('verun:claudeViewMode:'))) {
+      localStorage.removeItem(k)
+    }
+  }
+}

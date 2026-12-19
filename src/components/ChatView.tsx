@@ -29,6 +29,7 @@ import {
 } from '../store/sideQuestion'
 import { addToast } from '../store/ui'
 import { ContinueOnAccount } from './ContinueOnAccount'
+import { ContinueAfterReset } from './ContinueAfterReset'
 import { isUsageLimit } from '../lib/usageLimit'
 import { sessionById, loadOlderOutputLines, hasMoreOutputLines, sendMessage, pendingApprovals, sessionCompacting } from '../store/sessions'
 import { planModeForSession, thinkingModeForSession, fastModeForSession } from '../store/sessionContext'
@@ -1304,6 +1305,8 @@ export const ErrorBlockView: Component<{
   taskId?: string
   agentType?: string
   model?: string | null
+  /** False for historical error blocks superseded by a later turn or error. */
+  isActiveUsageLimit?: boolean
 }> = (props) => {
   const [retrying, setRetrying] = createSignal(false)
   const [showDetails, setShowDetails] = createSignal(false)
@@ -1367,9 +1370,16 @@ export const ErrorBlockView: Component<{
         <span class="min-w-0 flex-1 text-xs text-status-error whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{props.message}</span>
       </div>
       <div class="flex items-center gap-2 ml-5.5 flex-wrap">
-        {/* Out of usage on this account: carry the session over to another. */}
+        {/* Out of usage on this account: carry over to another account or auto-continue after reset. */}
         <Show when={props.sessionId && isUsageLimit(props.message, props.raw)}>
           <ContinueOnAccount sessionId={props.sessionId!} message={(hasProgress() ? undefined : retryMessage()) ?? 'continue'} />
+          <Show when={props.isActiveUsageLimit !== false}>
+            <ContinueAfterReset
+              sessionId={props.sessionId!}
+              limitMessage={props.message}
+              prompt={(hasProgress() ? undefined : retryMessage()) ?? 'continue'}
+            />
+          </Show>
         </Show>
         <Show when={retryMessage()}>
           <button
@@ -2154,6 +2164,13 @@ export const ChatView: Component<Props> = (props) => {
               <Match when={block.type === 'error'}>
                 {(() => {
                   const b = block as ErrorBlock
+                  const isActiveUsageLimit = () => {
+                    for (let i = index() + 1; i < blocks.length; i++) {
+                      const t = blocks[i].type
+                      if (t === 'user' || t === 'error') return false
+                    }
+                    return true
+                  }
                   return (
                     <ErrorBlockView
                       message={b.message}
@@ -2164,6 +2181,7 @@ export const ChatView: Component<Props> = (props) => {
                       taskId={props.taskId}
                       agentType={props.agentType}
                       model={props.model}
+                      isActiveUsageLimit={isActiveUsageLimit()}
                     />
                   )
                 })()}

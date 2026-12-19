@@ -8,10 +8,19 @@
 
 use crate::db::{self, DbWrite, DbWriteTx, ScheduledWakeup};
 use crate::stream::OutputItem;
+use serde::Serialize;
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::time::Duration;
+use tauri::Emitter;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeupChangedEvent {
+    pub session_id: String,
+    pub wakeup: Option<ScheduledWakeup>,
+}
 
 /// How often the scheduler polls for due wakeups. Five seconds is enough
 /// resolution for follow-ups the model schedules in minutes-to-an-hour
@@ -57,6 +66,26 @@ pub fn parse_schedule_wakeup_input(input_str: &str) -> Option<WakeupRequest> {
         prompt: prompt.to_string(),
         reason,
     })
+}
+
+/// Build a `ScheduledWakeup` row targeting an explicit wall-clock `fire_at_ms`
+/// (e.g. "Continue after usage limit resets").
+pub fn build_wakeup_at(
+    session_id: &str,
+    fire_at_ms: i64,
+    prompt: &str,
+    reason: Option<String>,
+    now_ms: i64,
+) -> ScheduledWakeup {
+    ScheduledWakeup {
+        id: format!("wakeup-{}", Uuid::new_v4()),
+        session_id: session_id.to_string(),
+        prompt: prompt.to_string(),
+        reason,
+        fire_at: fire_at_ms.max(now_ms),
+        created_at: now_ms,
+        fired_at: None,
+    }
 }
 
 /// Build a `ScheduledWakeup` row for a parsed request scheduled `now_ms`
@@ -173,9 +202,22 @@ async fn fire_wakeup(
     let session = db::get_session(pool.inner(), session_id)
         .await?
         .ok_or_else(|| format!("Session {session_id} not found"))?;
+    let _ = app.emit(
+        "wakeup-changed",
+        WakeupChangedEvent {
+            session_id: session.id.clone(),
+            wakeup: None,
+        },
+    );
+    if session.closed_at.is_some() {
+        return Ok(());
+    }
     let task = db::get_task(pool.inner(), &session.task_id)
         .await?
         .ok_or_else(|| format!("Task {} not found", session.task_id))?;
+    if task.archived {
+        return Ok(());
+    }
     let (trust_result, repo_result) = tokio::join!(
         db::get_trust_level(pool.inner(), &session.task_id),
         db::get_repo_path_for_task(pool.inner(), &session.task_id),
@@ -201,7 +243,7 @@ async fn fire_wakeup(
             message: prompt.to_string(),
             resume_session_id: session.resume_session_id,
             attachments: Vec::new(),
-            model: None,
+            model: session.model,
             plan_mode: false,
             thinking_mode: false,
             fast_mode: false,
@@ -444,5 +486,35 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(db::list_due_wakeups(&pool, 2_000).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_wakeups_removes_unfired_and_preserves_fired() {
+        let pool = test_pool().await;
+        let tx = seed_session(&pool).await;
+        let pending = build_wakeup_at("s-001", 9_000, "continue", Some("Usage limit reset".into()), 1_000);
+        tx.send(DbWrite::InsertScheduledWakeup(pending)).await.unwrap();
+        tx.send(DbWrite::InsertScheduledWakeup(make_wakeup("w-fired", 1_000, Some(1_500))))
+            .await
+            .unwrap();
+        let (ftx, frx) = tokio::sync::oneshot::channel();
+        tx.send(DbWrite::Flush(ftx)).await.unwrap();
+        frx.await.unwrap();
+
+        let listed = db::list_pending_wakeups(&pool).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].prompt, "continue");
+        assert_eq!(listed[0].fire_at, 9_000);
+
+        tx.send(DbWrite::CancelPendingWakeupsForSession {
+            session_id: "s-001".into(),
+        })
+        .await
+        .unwrap();
+        let (ftx2, frx2) = tokio::sync::oneshot::channel();
+        tx.send(DbWrite::Flush(ftx2)).await.unwrap();
+        frx2.await.unwrap();
+
+        assert!(db::list_pending_wakeups(&pool).await.unwrap().is_empty());
     }
 }

@@ -1045,7 +1045,11 @@ pub fn spawn_setup_hook(
 }
 
 pub fn get_active_session_ids(active: &ActiveMap) -> Vec<String> {
-    active.iter().map(|e| e.key().clone()).collect()
+    active
+        .iter()
+        .filter(|e| e.value().busy.load(Ordering::SeqCst))
+        .map(|e| e.key().clone())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,6 +1786,22 @@ pub async fn send_message(
     } = params;
     let agent = AgentKind::parse(&agent_type).implementation();
     let is_first_turn = resume_session_id.as_ref().is_none_or(|s| s.is_empty());
+
+    // A manual user send supersedes any pending scheduled wakeup for this session.
+    if !external {
+        let _ = db_tx
+            .send(db::DbWrite::CancelPendingWakeupsForSession {
+                session_id: session_id.clone(),
+            })
+            .await;
+        let _ = app.emit(
+            "wakeup-changed",
+            crate::wakeup::WakeupChangedEvent {
+                session_id: session_id.clone(),
+                wakeup: None,
+            },
+        );
+    }
 
     // A Claude terminal open on this session holds its own in-memory history.
     // Retire it (and any chat process warmed before its turns) so this turn
@@ -2827,9 +2847,21 @@ pub async fn detach_all_sessions(active: &ActiveMap) {
     direct_shutdowns.join_all().await;
 }
 
+/// Outcome of reattaching a detached agent shim on startup.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReattachOutcome {
+    /// Session was gone, closed, or already exited with no unread output.
+    Dropped,
+    /// Reattached a persistent subprocess that was idle between turns.
+    ReattachedIdle,
+    /// Reattached a session that was mid-turn, had unread buffered output, or
+    /// had background tasks running (so its DB status should be preserved).
+    ReattachedActive,
+}
+
 /// Reattach a surviving shimmed chat session discovered on startup after a
-/// live update restart. Returns `Ok(true)` if reattached (still alive or had
-/// buffered output to replay), or `Ok(false)` if the session was stale/gone.
+/// live update restart.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub async fn reattach_agent_session(
@@ -2842,21 +2874,21 @@ pub async fn reattach_agent_session(
     pending_control_responses: PendingControlResponses,
     shim_dir: std::path::PathBuf,
     meta: crate::shim::AgentMeta,
-) -> Result<bool, String> {
+) -> Result<ReattachOutcome, String> {
     // Verify the session still exists in SQLite (skip if task/session was deleted).
     let Some(session) = db::get_session(pool, &meta.session_id).await? else {
         if let Ok(bundle) = crate::shim::attach_pipe_shim(&meta.socket_path, Some(0), false).await {
             bundle.process.start_kill();
         }
         crate::shim::remove_meta_files(&shim_dir, &meta.session_id);
-        return Ok(false);
+        return Ok(ReattachOutcome::Dropped);
     };
     if session.closed_at.is_some() {
         if let Ok(bundle) = crate::shim::attach_pipe_shim(&meta.socket_path, Some(0), false).await {
             bundle.process.start_kill();
         }
         crate::shim::remove_meta_files(&shim_dir, &meta.session_id);
-        return Ok(false);
+        return Ok(ReattachOutcome::Dropped);
     }
 
     let agent = AgentKind::parse(&meta.agent_type).implementation();
@@ -2867,8 +2899,14 @@ pub async fn reattach_agent_session(
     // nothing remains to replay.
     if bundle.hello.exited && bundle.hello.ack_offset >= bundle.hello.current_offset {
         crate::shim::remove_meta_files(&shim_dir, &meta.session_id);
-        return Ok(false);
+        return Ok(ReattachOutcome::Dropped);
     }
+    let has_unread = bundle.hello.ack_offset < bundle.hello.current_offset;
+    let outcome = if meta.busy || has_unread || session.status == "background" {
+        ReattachOutcome::ReattachedActive
+    } else {
+        ReattachOutcome::ReattachedIdle
+    };
 
     // Forward stderr from the reattached shim to logs.
     let mut stderr_rx = bundle.stderr;
@@ -3011,7 +3049,7 @@ pub async fn reattach_agent_session(
                 },
             );
         });
-        return Ok(true);
+        return Ok(outcome);
     }
 
     let claude_home = session_claude_home(
@@ -3119,7 +3157,7 @@ pub async fn reattach_agent_session(
         );
     });
 
-    Ok(true)
+    Ok(outcome)
 }
 
 /// Stops the live process of each session in `session_ids`, gracefully.
@@ -7005,6 +7043,18 @@ mod tests {
             .await
             .unwrap();
         (pool, dir)
+    }
+
+    #[tokio::test]
+    async fn get_active_session_ids_excludes_idle_persistent_sessions() {
+        let active = new_active_map();
+        let idle = live_process("t1");
+        let busy = live_process("t2");
+        busy.busy.store(true, Ordering::SeqCst);
+        active.insert("s-idle".to_string(), idle);
+        active.insert("s-busy".to_string(), busy);
+
+        assert_eq!(get_active_session_ids(&active), vec!["s-busy".to_string()]);
     }
 
     #[tokio::test]

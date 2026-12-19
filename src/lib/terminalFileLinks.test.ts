@@ -89,16 +89,37 @@ test('only exposes filesystem-validated candidates, including unusual real filen
   expect(validate).toHaveBeenCalledWith(expect.objectContaining({ path: 'accounting.invoices' }))
 })
 
-test('a plain click on a path does not open it; Cmd/Ctrl-click does', () => {
+test('a plain click on a path triggers the popover callback when no text is selected; Cmd/Ctrl-click opens directly', () => {
   const lines = ['see src/a.ts:4']
-  const term = { cols: 40, buffer: { active: { length: 1, getLine: (row: number) => lines[row] === undefined ? undefined : {
-    isWrapped: false, getCell: (x: number) => ({ getChars: () => lines[row][x] ?? '', getWidth: () => 1 }),
-  } } } } as unknown as Terminal
+  let selected = false
+  const term = {
+    cols: 40,
+    hasSelection: () => selected,
+    buffer: { active: { length: 1, getLine: (row: number) => lines[row] === undefined ? undefined : {
+      isWrapped: false, getCell: (x: number) => ({ getChars: () => lines[row][x] ?? '', getWidth: () => 1 }),
+    } } },
+  } as unknown as Terminal
   const open = vi.fn()
+  const onPlainClick = vi.fn()
   let links: ILink[] | undefined
-  createFileLinkProvider(term, open).provideLinks(1, value => { links = value })
+  createFileLinkProvider(term, open, undefined, onPlainClick).provideLinks(1, value => { links = value })
+
+  // Drag-selection suppresses popover
+  selected = true
   links![0].activate(new MouseEvent('click'), links![0].text)
   expect(open).not.toHaveBeenCalled()
+  expect(onPlainClick).not.toHaveBeenCalled()
+
+  // Plain click without selection triggers popover
+  selected = false
+  const plain = new MouseEvent('click', { clientX: 80, clientY: 90 })
+  links![0].activate(plain, links![0].text)
+  expect(open).not.toHaveBeenCalled()
+  expect(onPlainClick).toHaveBeenCalledWith(plain, expect.objectContaining({ path: 'src/a.ts', line: 4 }))
+
+  // Cmd/Ctrl-click opens directly
+  onPlainClick.mockClear()
   links![0].activate(new MouseEvent('click', { metaKey: true, ctrlKey: true }), links![0].text)
   expect(open).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/a.ts', line: 4 }))
+  expect(onPlainClick).not.toHaveBeenCalled()
 })

@@ -44,13 +44,15 @@ const POST_EXIT_DRAIN_TTL: Duration = Duration::from_secs(300);
 // Paths & sidecar discovery
 // ---------------------------------------------------------------------------
 
-/// Deterministic short directory under `$TMPDIR` keyed by `app_data_dir` hash,
-/// keeping Unix socket paths well under macOS's 104-byte `sun_path` limit and
-/// isolating prod vs dev builds.
+/// Deterministic short directory under `/tmp` keyed by uid + `app_data_dir`
+/// hash, keeping Unix socket paths well under macOS's 104-byte `sun_path`
+/// limit (macOS `$TMPDIR` is `/var/folders/.../T/`, ~49 bytes on its own)
+/// while isolating prod vs dev builds and OS users (`0o700`).
 pub fn shim_dir(app_data_dir: &Path) -> PathBuf {
     let hash = Sha256::digest(app_data_dir.to_string_lossy().as_bytes());
     let short = format!("{hash:x}");
-    std::env::temp_dir().join(format!("verun-shims-{}", &short[..12]))
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/verun-s-{uid}-{}", &short[..8]))
 }
 
 pub fn ensure_shim_dir(dir: &Path) -> std::io::Result<()> {
@@ -60,7 +62,14 @@ pub fn ensure_shim_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 pub fn socket_path_for(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.sock"))
+    let direct = dir.join(format!("{id}.sock"));
+    // macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
+    if direct.as_os_str().len() <= 100 {
+        return direct;
+    }
+    let hash = Sha256::digest(id.as_bytes());
+    let short = format!("{hash:x}");
+    dir.join(format!("{}.sock", &short[..16]))
 }
 
 pub fn meta_path_for(dir: &Path, id: &str) -> PathBuf {
@@ -1308,34 +1317,54 @@ pub async fn spawn_detached_shim(
     let _ = std::fs::set_permissions(&spec_path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::remove_file(&spec.socket_path);
 
+    let err_path = dir.join(format!("{id}.err"));
+    let _ = std::fs::remove_file(&err_path);
+    let stderr_stdio = std::fs::File::create(&err_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
     let mut cmd = tokio::process::Command::new(shim_bin);
     cmd.arg("--spec")
         .arg(&spec_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr_stdio)
         .kill_on_drop(false)
         .process_group(0);
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn verun-shim: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&err_path);
+            format!("Failed to spawn verun-shim: {e}")
+        })?;
 
     // Wait briefly for socket to appear (typically < 15 ms).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !spec.socket_path.exists() {
         if let Ok(Some(status)) = child.try_wait() {
             let _ = std::fs::remove_file(&spec_path);
-            return Err(format!("verun-shim exited early ({status})"));
+            let detail = std::fs::read_to_string(&err_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&err_path);
+            let detail = detail.trim();
+            return if detail.is_empty() {
+                Err(format!("verun-shim exited early ({status})"))
+            } else {
+                Err(format!("verun-shim exited early ({status}): {detail}"))
+            };
         }
         if tokio::time::Instant::now() >= deadline {
             let _ = child.start_kill();
             let _ = child.wait().await;
             let _ = std::fs::remove_file(&spec_path);
+            let _ = std::fs::remove_file(&err_path);
             return Err("Timed out waiting for verun-shim socket".to_string());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // Unlink startup stderr file now that the socket is live (open FD stays
+    // valid without EPIPE, and zero stray files remain in shim_dir).
+    let _ = std::fs::remove_file(&err_path);
 
     // Reap the shim via tokio's shared SIGCHLD driver if it exits while Verun
     // is still running; if Verun exits first, `kill_on_drop(false)` + `setsid`
@@ -1869,6 +1898,20 @@ mod tests {
         let (off3, chunks3) = rb.slice_from(14);
         assert_eq!(off3, 14);
         assert!(chunks3.is_empty());
+    }
+
+    #[test]
+    fn shim_socket_path_fits_within_macos_sun_path_limit() {
+        let dir = shim_dir(Path::new(
+            "/Users/abdulrahman/Library/Application Support/com.softwaresavants.verun",
+        ));
+        let sock = socket_path_for(&dir, "ea9f8622-ce32-4a54-9bb9-9437518b16de");
+        let len = sock.as_os_str().len();
+        assert!(
+            len <= 100,
+            "socket path too long for macOS 104-byte sun_path ({len} bytes): {}",
+            sock.display()
+        );
     }
 
     #[tokio::test]

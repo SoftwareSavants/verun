@@ -180,6 +180,7 @@ mod platform {
 type Core = VoiceCore<platform::Mic, TauriEvents>;
 
 struct Running {
+    app: AppHandle,
     core: Arc<Core>,
     /// Feeds the voice-control thread.
     control: mpsc::Sender<Control>,
@@ -235,6 +236,7 @@ impl VoiceService {
         // Runs on the audio thread: only an atomic store.
         let capture = platform::new_capture(move |l| audio_level.set(l));
         let windows = app.clone();
+        let prewarm = settings.enabled && settings.global_enabled;
         let core = VoiceCore::start(
             capture,
             platform::Loader,
@@ -244,6 +246,9 @@ impl VoiceService {
             Box::new(platform::microphone_permission),
             Box::new(move |label: &str| windows.get_webview_window(label).is_some()),
         );
+        if prewarm {
+            hud::prewarm_hud(app);
+        }
 
         let (control, control_rx) = mpsc::channel();
         let thread_app = app.clone();
@@ -255,6 +260,7 @@ impl VoiceService {
             eprintln!("[verun][voice] could not start the control thread: {e}");
         }
         Self(Some(Running {
+            app: app.clone(),
             core,
             control,
             listener: Mutex::new(None),
@@ -318,6 +324,9 @@ impl VoiceService {
         let Some(rt) = &self.0 else { return unsupported_status() };
         rt.core.set_global_enabled(enabled);
         rt.persist(KEY_GLOBAL_ENABLED, enabled.to_string());
+        if enabled {
+            hud::prewarm_hud(&rt.app);
+        }
         rt.changed()
     }
 

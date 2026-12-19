@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library'
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(() => Promise.resolve(() => {})), emit: vi.fn() }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('../lib/ipc', () => ({
   listTasks: vi.fn(() => Promise.resolve([])),
   listSessions: vi.fn(() => Promise.resolve([])),
+  getProjectFavicons: vi.fn(() => Promise.resolve({})),
   getGitStatus: vi.fn(() => Promise.resolve({ files: [], stats: [], totalInsertions: 0, totalDeletions: 0 })),
   getBranchStatus: vi.fn(() => Promise.resolve([0, 0, 0])),
   getGitHubOverview: vi.fn(() => Promise.resolve(null)),
@@ -33,6 +34,7 @@ import { produce } from 'solid-js/store'
 import * as ipc from '../lib/ipc'
 import { setSessions, setPendingApprovals } from '../store/sessions'
 import { resetGroupState, setProjectQuery } from '../store/projectGroups'
+import { __resetProjectFaviconsForTests } from '../store/projectFavicons'
 import { setSidebarView } from '../store/sidebarView'
 import { selectedTaskId, setSelectedTaskId, showArchived, setShowArchived } from '../store/ui'
 import type { Project, Task } from '../types'
@@ -89,6 +91,8 @@ afterEach(() => {
   setTasks([])
   setSessions([])
   setPendingApprovals({})
+  vi.mocked(ipc.getProjectFavicons).mockResolvedValue({})
+  __resetProjectFaviconsForTests()
   setProjectQuery('')
   setSelectedTaskId(null)
   setShowArchived(false)
@@ -99,7 +103,11 @@ describe('<Sidebar /> UX improvements', () => {
     render(() => <Sidebar />)
     expect(screen.getByText('Fix oauth redirect')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: /Collapse Alpha/i }))
+    const headerBtn = screen.getByRole('button', { name: /Collapse Alpha/i })
+    expect(within(headerBtn).queryByText('A')).toBeNull()
+    expect(within(headerBtn).getByText('Alpha')).toBeTruthy()
+
+    fireEvent.click(headerBtn)
     expect(screen.queryByText('Fix oauth redirect')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: /Expand Alpha/i }))
@@ -187,5 +195,28 @@ describe('<Sidebar /> UX improvements', () => {
     expect(row).toBeTruthy()
     expect(within(row).getByText('Subscription Security')).toBeTruthy()
     expect(screen.queryByText('Single-shipment cancellation funnel count')).toBeNull()
+  })
+
+  test('top + button opens dropdown with project and group options, without a standalone New group icon in the toolbar', () => {
+    render(() => <Sidebar />)
+    expect(screen.queryByRole('button', { name: 'New group' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Add project or group' }))
+    expect(screen.getByText('Add existing project...')).toBeTruthy()
+    fireEvent.click(screen.getByText('New group...'))
+    expect(screen.getByRole('textbox', { name: 'Group name' })).toBeTruthy()
+  })
+
+  test('renders a project favicon when available and falls back to a folder icon otherwise', async () => {
+    vi.mocked(ipc.getProjectFavicons).mockResolvedValue({
+      '/repos/p1': 'data:image/svg+xml;base64,PHN2Zy8+',
+    })
+    render(() => <Sidebar />)
+    const alphaHeader = screen.getByRole('button', { name: /Collapse Alpha/i })
+    const betaHeader = screen.getByRole('button', { name: /Collapse Beta/i })
+    await waitFor(() => {
+      const img = alphaHeader.querySelector('img') as HTMLImageElement | null
+      expect(img?.getAttribute('src')).toBe('data:image/svg+xml;base64,PHN2Zy8+')
+    })
+    expect(betaHeader.querySelector('img')).toBeNull()
   })
 })

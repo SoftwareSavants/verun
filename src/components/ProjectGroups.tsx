@@ -1,6 +1,6 @@
 import { For, Show, createSignal, type Component } from 'solid-js'
 import { Dynamic } from 'solid-js/web'
-import { AlertCircle, Check, ChevronDown, ChevronRight, FolderPlus, FolderTree, History, Pencil, Search, Trash2, X } from 'lucide-solid'
+import { AlertCircle, Check, ChevronDown, ChevronRight, FolderTree, History, Pencil, Search, Trash2, X } from 'lucide-solid'
 import { sidebarView, setSidebarView, type SidebarView } from '../store/sidebarView'
 import { Select } from './Select'
 import { addGroup, deleteGroup, groupState, projectQuery, renameGroup, setGroupScope, setProjectQuery, toggleGroup } from '../store/projectGroups'
@@ -49,16 +49,16 @@ const ViewToggle: Component = () => (
 export const GroupToolbar: Component<{
   attention: { id: string; name: string; count: number }[]
   onAttention: (groupId: string) => void
+  addingGroup?: boolean
+  onCloseAddingGroup?: () => void
 }> = props => {
-  const [adding, setAdding] = createSignal(false)
   return <div class="px-2 pb-2 no-drag">
-    <div class="flex items-center gap-1 mb-1.5">
+    <div class="flex items-center gap-1.5 mb-1.5">
       <div class="flex-1 min-w-0 rounded-md ring-1 ring-outline/8"><Select label="Project group" size="compact" fullWidth value={groupState().scope} onChange={setGroupScope}
         options={[{ value: 'all', label: 'All projects' }, ...groupState().groups.map(g => ({ value: g.id, label: g.name })), { value: 'ungrouped', label: 'Ungrouped' }]} /></div>
-      <button class="btn-ghost p-1.5 shrink-0" title="New group" aria-label="New group" onClick={() => setAdding(true)}><FolderPlus size={14} /></button>
       <ViewToggle />
     </div>
-    <Show when={adding()}><GroupNameEditor onClose={() => setAdding(false)} /></Show>
+    <Show when={props.addingGroup}><GroupNameEditor onClose={() => props.onCloseAddingGroup?.()} /></Show>
     <div class="relative">
       <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-text-dim pointer-events-none" />
       <input aria-label="Search tasks or projects" placeholder="Search tasks or projects…" class="w-full rounded-md bg-surface-0 ring-1 ring-outline/8 focus:ring-accent/50 pl-7 pr-6 py-1.5 text-xs text-text-primary placeholder:text-text-dim outline-none transition-colors" value={projectQuery()}
