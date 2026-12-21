@@ -20,8 +20,11 @@ pub enum HoldKey {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyEvent {
-    HoldDown,
+    /// Hold key pressed (`auto_send` is true if Shift was already held).
+    HoldDown { auto_send: bool },
     HoldUp,
+    /// Shift pressed while the hold key is down: arms/upgrades the take to auto-send.
+    AutoSendDown,
     OtherKeyDown,
 }
 
@@ -29,7 +32,13 @@ pub enum KeyEvent {
 pub enum HoldAction {
     /// Start a take for `window`, the window focused at key down. The take is
     /// timed from `down_at`, so the minimum hold counts from key down.
-    Begin { window: String, down_at: Instant },
+    Begin {
+        window: String,
+        down_at: Instant,
+        auto_send: bool,
+    },
+    /// Shift was pressed after recording already began: mark the active take to auto-send.
+    EnableAutoSend,
     End,
     Cancel,
     None,
@@ -38,9 +47,13 @@ pub enum HoldAction {
 enum Phase {
     Up,
     /// Down for a focused window, not armed yet.
-    Arming { window: String, down_at: Instant },
+    Arming {
+        window: String,
+        down_at: Instant,
+        auto_send: bool,
+    },
     /// Down and a take was begun for it.
-    Active,
+    Active { auto_send: bool },
 }
 
 /// Fed key events and the time; arms a hold `ARM_DELAY` after key down.
@@ -64,22 +77,38 @@ impl HoldDetector {
     /// moved away meanwhile. Call `on_time(now)` first so a deadline that
     /// passed before this event is honoured.
     pub fn on_key(&mut self, ev: KeyEvent, focused: Option<String>, now: Instant) -> HoldAction {
-        match (ev, &self.phase) {
-            (KeyEvent::HoldDown, Phase::Up) => {
+        match (ev, &mut self.phase) {
+            (KeyEvent::HoldDown { auto_send }, Phase::Up) => {
                 if let Some(window) = focused {
-                    self.phase = Phase::Arming { window, down_at: now };
+                    self.phase = Phase::Arming {
+                        window,
+                        down_at: now,
+                        auto_send,
+                    };
                 }
                 HoldAction::None
+            }
+            (KeyEvent::AutoSendDown, Phase::Arming { auto_send, .. }) => {
+                *auto_send = true;
+                HoldAction::None
+            }
+            (KeyEvent::AutoSendDown, Phase::Active { auto_send }) => {
+                if !*auto_send {
+                    *auto_send = true;
+                    HoldAction::EnableAutoSend
+                } else {
+                    HoldAction::None
+                }
             }
             (KeyEvent::HoldUp | KeyEvent::OtherKeyDown, Phase::Arming { .. }) => {
                 self.phase = Phase::Up;
                 HoldAction::None
             }
-            (KeyEvent::HoldUp, Phase::Active) => {
+            (KeyEvent::HoldUp, Phase::Active { .. }) => {
                 self.phase = Phase::Up;
                 HoldAction::End
             }
-            (KeyEvent::OtherKeyDown, Phase::Active) => {
+            (KeyEvent::OtherKeyDown, Phase::Active { .. }) => {
                 self.phase = Phase::Up;
                 HoldAction::Cancel
             }
@@ -93,8 +122,20 @@ impl HoldDetector {
         if !due {
             return HoldAction::None;
         }
-        match std::mem::replace(&mut self.phase, Phase::Active) {
-            Phase::Arming { window, down_at } => HoldAction::Begin { window, down_at },
+        let auto_send = match &self.phase {
+            Phase::Arming { auto_send, .. } => *auto_send,
+            _ => false,
+        };
+        match std::mem::replace(&mut self.phase, Phase::Active { auto_send }) {
+            Phase::Arming {
+                window,
+                down_at,
+                auto_send,
+            } => HoldAction::Begin {
+                window,
+                down_at,
+                auto_send,
+            },
             _ => HoldAction::None,
         }
     }
@@ -133,9 +174,9 @@ impl KeyGate {
     /// Whether `ev` should be forwarded.
     pub fn pass(&self, ev: KeyEvent) -> bool {
         match ev {
-            KeyEvent::HoldDown => self.hold_down.set(true),
+            KeyEvent::HoldDown { .. } => self.hold_down.set(true),
             KeyEvent::HoldUp => self.hold_down.set(false),
-            KeyEvent::OtherKeyDown => return self.hold_down.get(),
+            KeyEvent::AutoSendDown | KeyEvent::OtherKeyDown => return self.hold_down.get(),
         }
         true
     }
@@ -197,7 +238,16 @@ pub fn classify(key: HoldKey, kind: RawKind, keycode: i64, flags: u64) -> Option
         // The hold key is judged by its own bit so a held left twin does not
         // mask its release.
         let down = flags & hold_mask(key) != 0;
-        Some(if down { KeyEvent::HoldDown } else { KeyEvent::HoldUp })
+        Some(if down {
+            KeyEvent::HoldDown {
+                auto_send: flags & FLAG_SHIFT != 0,
+            }
+        } else {
+            KeyEvent::HoldUp
+        })
+    } else if matches!(keycode, 56 | 60) {
+        // Shift paired with the hold key arms dictate-and-send instead of cancelling.
+        (flags & FLAG_SHIFT != 0).then_some(KeyEvent::AutoSendDown)
     } else if flags & mask != 0 {
         Some(KeyEvent::OtherKeyDown)
     } else {
@@ -239,7 +289,9 @@ fn modifier_mask(keycode: i64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use KeyEvent::*;
+    use KeyEvent::{AutoSendDown, HoldUp, OtherKeyDown};
+
+    const HOLD_DOWN: KeyEvent = KeyEvent::HoldDown { auto_send: false };
 
     #[test]
     fn default_key_is_fn() {
@@ -251,7 +303,11 @@ mod tests {
     }
 
     fn begin(window: &str, down_at: Instant) -> HoldAction {
-        HoldAction::Begin { window: window.into(), down_at }
+        HoldAction::Begin {
+            window: window.into(),
+            down_at,
+            auto_send: false,
+        }
     }
 
     fn main() -> Option<String> {
@@ -267,7 +323,7 @@ mod tests {
     fn a_tap_under_the_arm_delay_begins_nothing() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        assert_eq!(d.on_key(HoldDown, main(), t0), HoldAction::None);
+        assert_eq!(d.on_key(HOLD_DOWN, main(), t0), HoldAction::None);
         assert_eq!(d.deadline(), Some(t0 + ARM_DELAY));
         assert_eq!(d.on_time(t0 + ms(100)), HoldAction::None);
         assert_eq!(d.on_key(HoldUp, None, t0 + ms(149)), HoldAction::None);
@@ -280,7 +336,7 @@ mod tests {
         // Fn+arrow, Fn+Delete: the microphone never opens.
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        d.on_key(HoldDown, main(), t0);
+        d.on_key(HOLD_DOWN, main(), t0);
         assert_eq!(d.on_key(OtherKeyDown, None, t0 + ms(80)), HoldAction::None);
         assert_eq!(d.deadline(), None);
         assert_eq!(d.on_time(t0 + ms(400)), HoldAction::None);
@@ -291,7 +347,7 @@ mod tests {
     fn held_past_the_arm_delay_begins_from_key_down() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        d.on_key(HoldDown, Some("task-2".into()), t0);
+        d.on_key(HOLD_DOWN, Some("task-2".into()), t0);
         assert_eq!(d.on_time(t0 + ms(149)), HoldAction::None);
         assert_eq!(d.on_time(t0 + ms(150)), begin("task-2", t0));
         assert_eq!(d.deadline(), None);
@@ -303,7 +359,7 @@ mod tests {
     fn release_at_200ms_begins_then_ends() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        d.on_key(HoldDown, main(), t0);
+        d.on_key(HOLD_DOWN, main(), t0);
         // The release is the first thing seen after the deadline.
         assert_eq!(d.on_time(t0 + ms(200)), begin("main", t0));
         assert_eq!(d.on_key(HoldUp, None, t0 + ms(200)), HoldAction::End);
@@ -313,12 +369,12 @@ mod tests {
     fn another_key_after_arming_cancels() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        d.on_key(HoldDown, main(), t0);
+        d.on_key(HOLD_DOWN, main(), t0);
         assert_eq!(d.on_time(t0 + ms(150)), begin("main", t0));
         assert_eq!(d.on_key(OtherKeyDown, None, t0 + ms(400)), HoldAction::Cancel);
         assert_eq!(d.on_key(HoldUp, None, t0 + ms(500)), HoldAction::None);
         // A fresh hold works again afterwards.
-        d.on_key(HoldDown, main(), t0 + ms(1000));
+        d.on_key(HOLD_DOWN, main(), t0 + ms(1000));
         assert_eq!(d.on_time(t0 + ms(1150)), begin("main", t0 + ms(1000)));
         assert_eq!(d.on_key(HoldUp, None, t0 + ms(1600)), HoldAction::End);
     }
@@ -327,7 +383,7 @@ mod tests {
     fn down_with_no_focused_window_does_nothing() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        assert_eq!(d.on_key(HoldDown, None, t0), HoldAction::None);
+        assert_eq!(d.on_key(HOLD_DOWN, None, t0), HoldAction::None);
         assert_eq!(d.deadline(), None);
         assert_eq!(d.on_time(t0 + ms(500)), HoldAction::None);
         assert_eq!(d.on_key(HoldUp, None, t0 + ms(600)), HoldAction::None);
@@ -337,7 +393,7 @@ mod tests {
     fn release_after_losing_focus_still_ends() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        d.on_key(HoldDown, main(), t0);
+        d.on_key(HOLD_DOWN, main(), t0);
         d.on_time(t0 + ms(150));
         assert_eq!(d.on_key(HoldUp, None, t0 + ms(800)), HoldAction::End);
     }
@@ -352,10 +408,10 @@ mod tests {
     fn repeated_down_keeps_the_first_key_down() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        d.on_key(HoldDown, main(), t0);
-        assert_eq!(d.on_key(HoldDown, Some("other".into()), t0 + ms(100)), HoldAction::None);
+        d.on_key(HOLD_DOWN, main(), t0);
+        assert_eq!(d.on_key(HOLD_DOWN, Some("other".into()), t0 + ms(100)), HoldAction::None);
         assert_eq!(d.on_time(t0 + ms(150)), begin("main", t0));
-        assert_eq!(d.on_key(HoldDown, main(), t0 + ms(200)), HoldAction::None);
+        assert_eq!(d.on_key(HOLD_DOWN, main(), t0 + ms(200)), HoldAction::None);
         assert_eq!(d.on_key(HoldUp, None, t0 + ms(500)), HoldAction::End);
     }
 
@@ -363,7 +419,7 @@ mod tests {
     fn a_closed_window_drops_its_pending_arm_only() {
         let t0 = Instant::now();
         let mut d = HoldDetector::new();
-        d.on_key(HoldDown, Some("task-1".into()), t0);
+        d.on_key(HOLD_DOWN, Some("task-1".into()), t0);
         d.forget_window("main");
         assert_eq!(d.deadline(), Some(t0 + ARM_DELAY));
         d.forget_window("task-1");
@@ -375,15 +431,17 @@ mod tests {
     #[test]
     fn the_gate_passes_other_keys_only_while_the_hold_key_is_down() {
         let g = KeyGate::new();
-        // Ordinary typing sends nothing.
+        // Ordinary typing (including Shift) sends nothing.
         assert!(!g.pass(OtherKeyDown));
-        assert!(!g.pass(OtherKeyDown));
+        assert!(!g.pass(AutoSendDown));
         // The hold key always passes, and opens the gate at once.
-        assert!(g.pass(HoldDown));
+        assert!(g.pass(HOLD_DOWN));
+        assert!(g.pass(AutoSendDown));
         assert!(g.pass(OtherKeyDown));
-        assert!(g.pass(HoldDown));
+        assert!(g.pass(HOLD_DOWN));
         assert!(g.pass(HoldUp));
         assert!(!g.pass(OtherKeyDown));
+        assert!(!g.pass(AutoSendDown));
         // A release with the gate closed still passes.
         assert!(g.pass(HoldUp));
     }
@@ -413,7 +471,7 @@ mod tests {
     #[test]
     fn classify_fn_down_and_up() {
         let k = HoldKey::Fn;
-        assert_eq!(classify(k, RawKind::FlagsChanged, 63, FLAG_SECONDARY_FN), Some(HoldDown));
+        assert_eq!(classify(k, RawKind::FlagsChanged, 63, FLAG_SECONDARY_FN), Some(HOLD_DOWN));
         assert_eq!(classify(k, RawKind::FlagsChanged, 63, 0), Some(HoldUp));
     }
 
@@ -421,12 +479,12 @@ mod tests {
     fn classify_right_option_and_command() {
         assert_eq!(
             classify(HoldKey::RightOption, RawKind::FlagsChanged, 61, FLAG_ALTERNATE | FLAG_RIGHT_OPTION_DEVICE),
-            Some(HoldDown)
+            Some(HOLD_DOWN)
         );
         assert_eq!(classify(HoldKey::RightOption, RawKind::FlagsChanged, 61, 0), Some(HoldUp));
         assert_eq!(
             classify(HoldKey::RightCommand, RawKind::FlagsChanged, 54, FLAG_COMMAND | FLAG_RIGHT_COMMAND_DEVICE),
-            Some(HoldDown)
+            Some(HOLD_DOWN)
         );
         assert_eq!(classify(HoldKey::RightCommand, RawKind::FlagsChanged, 54, 0), Some(HoldUp));
     }
@@ -443,7 +501,7 @@ mod tests {
     fn right_option_press_sets_device_bit() {
         assert_eq!(
             classify(HoldKey::RightOption, RawKind::FlagsChanged, 61, FLAG_ALTERNATE | 0x40),
-            Some(HoldDown)
+            Some(HOLD_DOWN)
         );
     }
 
@@ -459,7 +517,7 @@ mod tests {
     fn right_command_press_sets_device_bit() {
         assert_eq!(
             classify(HoldKey::RightCommand, RawKind::FlagsChanged, 54, FLAG_COMMAND | 0x10),
-            Some(HoldDown)
+            Some(HOLD_DOWN)
         );
     }
 
@@ -479,9 +537,9 @@ mod tests {
 
     #[test]
     fn classify_other_modifier_down_is_other() {
-        // Left shift pressed while Fn is the hold key.
+        // Left control pressed while Fn is the hold key.
         assert_eq!(
-            classify(HoldKey::Fn, RawKind::FlagsChanged, 56, FLAG_SHIFT),
+            classify(HoldKey::Fn, RawKind::FlagsChanged, 59, FLAG_CONTROL),
             Some(OtherKeyDown)
         );
         // Left command (55) is not the Right Command hold key.
@@ -489,6 +547,58 @@ mod tests {
             classify(HoldKey::RightCommand, RawKind::FlagsChanged, 55, FLAG_COMMAND),
             Some(OtherKeyDown)
         );
+    }
+
+    #[test]
+    fn classify_shift_combo_marks_auto_send() {
+        // Shift held when Fn goes down -> HoldDown { auto_send: true }
+        assert_eq!(
+            classify(HoldKey::Fn, RawKind::FlagsChanged, 63, FLAG_SECONDARY_FN | FLAG_SHIFT),
+            Some(KeyEvent::HoldDown { auto_send: true })
+        );
+        // Left or Right Shift pressed while holding -> AutoSendDown (does not cancel)
+        assert_eq!(
+            classify(HoldKey::Fn, RawKind::FlagsChanged, 56, FLAG_SHIFT | FLAG_SECONDARY_FN),
+            Some(KeyEvent::AutoSendDown)
+        );
+        assert_eq!(
+            classify(HoldKey::RightOption, RawKind::FlagsChanged, 60, FLAG_SHIFT | FLAG_ALTERNATE),
+            Some(KeyEvent::AutoSendDown)
+        );
+    }
+
+    #[test]
+    fn shift_arms_or_upgrades_take_for_auto_send_without_cancelling() {
+        let t0 = Instant::now();
+        let mut d = HoldDetector::new();
+        // Order 1: Shift held at HoldDown
+        d.on_key(KeyEvent::HoldDown { auto_send: true }, main(), t0);
+        assert_eq!(
+            d.on_time(t0 + ms(150)),
+            HoldAction::Begin { window: "main".into(), down_at: t0, auto_send: true }
+        );
+        assert_eq!(d.on_key(HoldUp, None, t0 + ms(500)), HoldAction::End);
+
+        // Order 2: Shift pressed during arming delay
+        let t1 = t0 + ms(1000);
+        d.on_key(KeyEvent::HoldDown { auto_send: false }, main(), t1);
+        assert_eq!(d.on_key(KeyEvent::AutoSendDown, None, t1 + ms(50)), HoldAction::None);
+        assert_eq!(
+            d.on_time(t1 + ms(150)),
+            HoldAction::Begin { window: "main".into(), down_at: t1, auto_send: true }
+        );
+        assert_eq!(d.on_key(HoldUp, None, t1 + ms(500)), HoldAction::End);
+
+        // Order 3: Shift pressed mid-recording upgrades the active take
+        let t2 = t0 + ms(2000);
+        d.on_key(KeyEvent::HoldDown { auto_send: false }, main(), t2);
+        assert_eq!(
+            d.on_time(t2 + ms(150)),
+            HoldAction::Begin { window: "main".into(), down_at: t2, auto_send: false }
+        );
+        assert_eq!(d.on_key(KeyEvent::AutoSendDown, None, t2 + ms(300)), HoldAction::EnableAutoSend);
+        assert_eq!(d.on_key(KeyEvent::AutoSendDown, None, t2 + ms(350)), HoldAction::None);
+        assert_eq!(d.on_key(HoldUp, None, t2 + ms(600)), HoldAction::End);
     }
 
     #[test]

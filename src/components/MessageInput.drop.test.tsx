@@ -33,6 +33,7 @@ vi.mock('../lib/ipc', () => ({
   setTrustLevel: vi.fn(() => Promise.resolve()),
   listWorktreeFiles: vi.fn(() => Promise.resolve([])),
   uploadAttachment: vi.fn(() => Promise.resolve({ hash: 'h-1', mime: 'image/png', size: 3 })),
+  uploadAttachmentFromPath: vi.fn((path: string) => Promise.resolve({ hash: `h-${path.split('/').pop()}`, mime: 'image/png', size: 10 })),
   addStep: vi.fn(),
   deleteStep: vi.fn(),
 }))
@@ -76,6 +77,8 @@ vi.mock('./ImageViewer', () => ({ ImageViewer: () => null }))
 vi.mock('./BlobImage', () => ({ BlobImage: () => null }))
 
 import { MessageInput } from './MessageInput'
+import { clearComposerState } from './ComposerEditor'
+import { EditorView } from '@codemirror/view'
 import { beginFileDrag, __resetFileDragForTests } from '../store/fileDrag'
 
 const rect = (left: number, top: number, right: number, bottom: number) =>
@@ -97,7 +100,7 @@ async function flush() {
   await new Promise(r => setTimeout(r, 0))
 }
 
-beforeEach(() => { localStorage.clear(); mocks.session = { id: 's1', taskId: 't1', agentType: 'claude', accountId: null, model: null } })
+beforeEach(() => { localStorage.clear(); clearComposerState('s1'); mocks.session = { id: 's1', taskId: 't1', agentType: 'claude', accountId: null, model: null } })
 afterEach(() => { cleanup(); __resetFileDragForTests() })
 
 describe('dropping files on the chat', () => {
@@ -162,5 +165,49 @@ describe('dropping files on the chat', () => {
     } finally {
       overlay.remove()
     }
+  })
+
+  test('deleting an inline [Image #N] badge from text removes the attachment instead of leaving it in the strip above', async () => {
+    const { container } = renderChat()
+    await flush()
+    for (const h of drops['tauri://drag-drop'] ?? []) {
+      h({ payload: { paths: ['/Users/me/one.png', '/Users/me/two.png'], position: { x: 100, y: 100 } } })
+    }
+    await flush()
+    const el = editor(container)
+    const view = EditorView.findFromDOM(el)!
+    expect(view.state.doc.toString()).toContain('[Image #1]')
+    expect(view.state.doc.toString()).toContain('[Image #2]')
+    expect(container.querySelector('[title="Open image"]')).toBeNull()
+
+    // Delete [Image #1] from editor text (as Backspace / Delete does)
+    const text = view.state.doc.toString()
+    const idx1 = text.indexOf('[Image #1]')
+    view.dispatch({
+      changes: { from: idx1, to: idx1 + '[Image #1]'.length, insert: '' },
+      selection: { anchor: idx1 },
+      userEvent: 'delete.backward',
+    })
+    await flush()
+
+    // Remaining image should be renumbered to [Image #1] and NO unreferenced thumbnail strip should appear
+    expect(view.state.doc.toString()).toContain('[Image #1]')
+    expect(view.state.doc.toString()).not.toContain('[Image #2]')
+    expect(container.querySelector('[title="Open image"]')).toBeNull()
+
+    // Delete the remaining [Image #1] as well -> zero attachments, send button disabled
+    const text2 = view.state.doc.toString()
+    const idxLast = text2.indexOf('[Image #1]')
+    view.dispatch({
+      changes: { from: idxLast, to: idxLast + '[Image #1]'.length, insert: '' },
+      selection: { anchor: idxLast },
+      userEvent: 'delete.backward',
+    })
+    await flush()
+
+    expect(view.state.doc.toString().trim()).toBe('')
+    expect(container.querySelector('[title="Open image"]')).toBeNull()
+    const sendBtn = container.querySelector('button[title="Send (Enter)"]') as HTMLButtonElement
+    expect(sendBtn.disabled).toBe(true)
   })
 })

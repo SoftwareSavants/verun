@@ -4,6 +4,7 @@ import {
   findImageRefRanges,
   referencedImageIndices,
   removeImageRefAndRenumber,
+  syncRemovedImageRefs,
   parseRichMessageSegments,
 } from './imageRefs'
 
@@ -34,5 +35,32 @@ describe('imageRefs', () => {
       { type: 'text', value: ' vs ' },
       { type: 'image', index: 2 },
     ])
+  })
+
+  test('syncRemovedImageRefs removes images whose inline markers were deleted and renumbers remaining markers', () => {
+    const img1 = { hash: 'h1', mimeType: 'image/png', name: 'a.png', size: 10 }
+    const img2 = { hash: 'h2', mimeType: 'image/png', name: 'b.png', size: 20 }
+    const pdf = { hash: 'h3', mimeType: 'application/pdf', name: 'doc.pdf', size: 30 }
+
+    const res = syncRemovedImageRefs(
+      'Check [Image #1] and [Image #2] please',
+      'Check  and [Image #2] please',
+      [img1, pdf, img2],
+    )
+    expect(res.changed).toBe(true)
+    expect(res.attachments).toEqual([pdf, img2])
+    expect(res.text).toBe('Check  and [Image #1] please')
+
+    // Deleting the last image removes it cleanly
+    const res2 = syncRemovedImageRefs('Look [Image #1] ', 'Look  ', [img2])
+    expect(res2.changed).toBe(true)
+    expect(res2.attachments).toEqual([])
+    expect(res2.text).toBe('Look  ')
+
+    // Unreferenced image attachments that were never in prevText are left alone
+    const res3 = syncRemovedImageRefs('hello', 'hello world', [img1])
+    expect(res3.changed).toBe(false)
+    expect(res3.attachments).toEqual([img1])
+    expect(res3.text).toBe('hello world')
   })
 })

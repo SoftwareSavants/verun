@@ -10,7 +10,7 @@ import { agents } from '../store/agents'
 import { startDraftTask } from '../store/draftTask'
 import { selectedTaskId, showArchived, showSettings, showTaskBoard } from '../store/ui'
 import { registerDismissable } from '../lib/dismissable'
-import { registerDictationTarget } from '../store/voice'
+import { registerDictationTarget, voiceState, voiceAutoSend, showVoiceFloatingPill, stopDictation } from '../store/voice'
 import { clearDraft, loadDraftAttachments, loadDraftMessage, newTaskDraftId, onDraftAppended, saveDraftAttachments, saveDraftMessage } from '../store/sessionDrafts'
 import { dictationInsertText, insertDictation } from '../lib/dictationInsert'
 import { typeText } from '../lib/typeText'
@@ -76,6 +76,7 @@ export function NewTaskView(props: {
   createEffect(on(() => props.projectId, () => {
     setMessage(loadDraftMessage(draftId()) ?? '')
     setAttachments(loadDraftAttachments(draftId()))
+    setPendingDictationSend(false)
   }, { defer: true }))
   const [agent, setAgent] = createSignal<AgentType>('claude')
   const [model, setModel] = createSignal<string>()
@@ -290,6 +291,20 @@ export function NewTaskView(props: {
   const dictationTarget = () => source() === 'local' && !sending() && !showTaskBoard() && (
     isPalette() ? (!showSettings() && !showArchived()) : !selectedTaskId()
   )
+  const [pendingDictationSend, setPendingDictationSend] = createSignal(false)
+  const isDictatingHere = () => dictationTarget() && voiceState() !== 'idle' && !showVoiceFloatingPill()
+  const willAutoSend = () => isDictatingHere() && (pendingDictationSend() || voiceAutoSend())
+
+  createEffect(on(voiceState, (state) => {
+    if (state === 'idle' && pendingDictationSend()) {
+      queueMicrotask(() => {
+        if (voiceState() === 'idle' && pendingDictationSend()) {
+          setPendingDictationSend(false)
+        }
+      })
+    }
+  }))
+
   createEffect(() => {
     if (!isPalette()) return
     const unregister = registerDismissable(() => {
@@ -304,7 +319,7 @@ export function NewTaskView(props: {
     onCleanup(registerDictationTarget({ draftId: id, insert: insertDictated }))
   })
   /** Focused: typed in at the caret, so Cmd+Z undoes it. Else appended without taking focus. */
-  function insertDictated(take: string) {
+  function insertDictated(take: string, opts?: { autoSend?: boolean }) {
     const focused = !!textarea && document.activeElement === textarea
     const sel = focused ? { start: textarea.selectionStart, end: textarea.selectionEnd } : null
     const { text, cursor } = insertDictation(message(), take, sel)
@@ -312,6 +327,10 @@ export function NewTaskView(props: {
     if (!(sel && typeText(dictationInsertText(message(), take, sel)))) updateMessage(text)
     // The caret goes right after the take, before any space added after it.
     if (focused) textarea.setSelectionRange(cursor, cursor)
+    if (opts?.autoSend || pendingDictationSend()) {
+      setPendingDictationSend(false)
+      if (hasContent()) void send()
+    }
   }
   // A take saved to this draft while the box was hidden: show it. While sending,
   // the draft is consumed and the take stays in storage (see `send`).
@@ -404,7 +423,17 @@ export function NewTaskView(props: {
     ;(props.onDismiss ?? props.onClose)()
   }
 
-  const sendBlocker = () => !hasContent() ? 'Write what the agent should do' : unavailable() ? `${agents.find(a => a.id === agent())?.name} is not installed` : choosing() ? 'Choosing a folder…' : ''
+  const sendBlocker = () => (!hasContent() && !isDictatingHere()) ? 'Write what the agent should do' : unavailable() ? `${agents.find(a => a.id === agent())?.name} is not installed` : choosing() ? 'Choosing a folder…' : ''
+
+  const handleSendClick = () => {
+    if (isDictatingHere()) {
+      if (sending() || choosing() || unavailable()) return
+      setPendingDictationSend(true)
+      stopDictation()
+      return
+    }
+    void send()
+  }
 
   const footerHint = () => (
     <p class="flex items-center gap-1.5 text-[11px] min-w-0">
@@ -570,7 +599,7 @@ export function NewTaskView(props: {
         <Paperclip size={14} />
       </button>
       <DictationControl available={dictationTarget()} />
-      <button aria-label="Send" title={sendBlocker() || 'Start the task (Enter) · Shift+Enter for a new line'} disabled={!!sendBlocker() || sending()} onClick={send}
+      <button aria-label="Send" title={sendBlocker() || (willAutoSend() ? 'Will start task when dictation finishes' : isDictatingHere() ? 'Finish dictating and start task' : 'Start the task (Enter) · Shift+Enter for a new line')} disabled={!!sendBlocker() || sending()} onClick={handleSendClick}
         class="w-8 h-8 shrink-0 rounded-lg flex items-center justify-center bg-accent text-accent-foreground disabled:bg-transparent disabled:ring-1 disabled:ring-outline/15 disabled:text-text-dim transition-colors">
         <Show when={sending()} fallback={<ArrowUp size={16} />}><Loader2 size={16} class="animate-spin" /></Show>
       </button>
@@ -625,7 +654,7 @@ export function NewTaskView(props: {
                   <textarea ref={textarea} data-dictation-target="true" aria-label="Task prompt" placeholder={showDropTarget() ? 'Drop files here...' : quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`} value={message()} disabled={sending()}
                     class="w-full min-h-20 max-h-64 resize-none bg-transparent text-sm text-text-primary p-4 outline-none leading-relaxed"
                     onInput={e => updateMessage(e.currentTarget.value)}
-                    onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send() } }} />
+                    onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); handleSendClick() } }} />
                   {attachmentStrip()}
                   {composerControls()}
                 </div>
@@ -716,13 +745,14 @@ export function NewTaskView(props: {
             <Show when={source() === 'local'}>
               <textarea
                 ref={textarea}
+                data-dictation-target="true"
                 aria-label="Task prompt"
                 placeholder={showDropTarget() ? 'Drop files here...' : quick() ? 'What should the agent look into? e.g. find every repo under ~/code with uncommitted changes' : `What should the agent do in ${project()?.name ?? 'this project'}?`}
                 value={message()}
                 disabled={sending()}
                 class="w-full min-h-24 max-h-60 resize-none bg-transparent text-sm text-text-primary px-4 pt-3.5 pb-2 outline-none leading-relaxed placeholder:text-text-dim"
                 onInput={e => updateMessage(e.currentTarget.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send() } }}
+                onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); handleSendClick() } }}
               />
               {attachmentStrip()}
               {composerControls()}

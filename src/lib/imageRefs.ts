@@ -57,6 +57,58 @@ export function removeImageRefAndRenumber(text: string, removedIndex: number): s
 }
 
 /**
+ * Compare `prevText` and `nextText` for deleted `[Image #N]` inline markers.
+ * Any image index present in `prevText` and absent in `nextText` is removed
+ * from `attachments` (leaving non-image attachments and any unreferenced
+ * images intact), and surviving `[Image #M]` markers in `nextText` are
+ * renumbered to stay contiguous with the remaining image list.
+ */
+export function syncRemovedImageRefs<T extends { mimeType: string }>(
+  prevText: string,
+  nextText: string,
+  attachments: T[],
+): { text: string; attachments: T[]; changed: boolean } {
+  const prevRefs = referencedImageIndices(prevText)
+  if (prevRefs.size === 0) return { text: nextText, attachments, changed: false }
+  const nextRefs = referencedImageIndices(nextText)
+  const removed = new Set<number>()
+  for (const idx of prevRefs) {
+    if (!nextRefs.has(idx)) removed.add(idx)
+  }
+  if (removed.size === 0) return { text: nextText, attachments, changed: false }
+
+  let oldImgNum = 0
+  let newImgNum = 0
+  const renumberMap = new Map<number, number>()
+  const nextAttachments: T[] = []
+  let removedAny = false
+
+  for (const att of attachments) {
+    if (!att.mimeType.startsWith('image/')) {
+      nextAttachments.push(att)
+      continue
+    }
+    oldImgNum++
+    if (removed.has(oldImgNum)) {
+      removedAny = true
+      continue
+    }
+    newImgNum++
+    renumberMap.set(oldImgNum, newImgNum)
+    nextAttachments.push(att)
+  }
+
+  if (!removedAny) return { text: nextText, attachments, changed: false }
+
+  const renumbered = nextText.replace(IMAGE_REF_RE, (full, numStr: string) => {
+    const n = Number.parseInt(numStr, 10)
+    const mapped = renumberMap.get(n)
+    return mapped !== undefined && mapped !== n ? formatImageRef(mapped) : full
+  })
+  return { text: renumbered, attachments: nextAttachments, changed: true }
+}
+
+/**
  * Split a user message into plain text, `@file` mentions, and `[Image #N]`
  * inline image tokens in order.
  */

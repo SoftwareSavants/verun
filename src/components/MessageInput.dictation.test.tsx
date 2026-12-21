@@ -10,17 +10,33 @@ import type { DictationTarget } from '../store/voice'
 const mocks = vi.hoisted(() => ({
   targets: [] as DictationTarget[],
   register: vi.fn(),
+  stopDictation: vi.fn(),
+  sendMessage: vi.fn((..._args: unknown[]) => Promise.resolve(true)),
+  voiceStateValue: 'idle' as 'idle' | 'recording' | 'transcribing',
+  setVoiceStateRef: null as null | ((s: 'idle' | 'recording' | 'transcribing') => void),
+  setOutsideComposerRef: null as null | ((v: boolean) => void),
   /** The session belongs to a task in a project, so the command palette can show. */
   withTask: false,
 }))
 
-vi.mock('../store/voice', () => ({
-  registerDictationTarget: (t: DictationTarget) => {
-    mocks.register(t)
-    mocks.targets.push(t)
-    return () => { mocks.targets = mocks.targets.filter(x => x !== t) }
-  },
-}))
+vi.mock('../store/voice', async () => {
+  const { createSignal: makeSignal } = await import('solid-js')
+  const [vs, setVs] = makeSignal<'idle' | 'recording' | 'transcribing'>('idle')
+  const [outside, setOutside] = makeSignal(false)
+  mocks.setVoiceStateRef = (s) => { mocks.voiceStateValue = s; setVs(s) }
+  mocks.setOutsideComposerRef = setOutside
+  return {
+    registerDictationTarget: (t: DictationTarget) => {
+      mocks.register(t)
+      mocks.targets.push(t)
+      return () => { mocks.targets = mocks.targets.filter(x => x !== t) }
+    },
+    voiceState: vs,
+    voiceAutoSend: () => false,
+    showVoiceFloatingPill: () => vs() !== 'idle' && outside(),
+    stopDictation: () => mocks.stopDictation(),
+  }
+})
 vi.mock('./DictationControl', () => ({ DictationControl: (p: { available: boolean }) => <span data-testid="dictation" data-available={String(p.available)} /> }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(() => Promise.resolve(undefined)) }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(() => Promise.resolve(() => {})), emit: vi.fn() }))
@@ -32,7 +48,7 @@ vi.mock('../lib/ipc', () => ({
 }))
 vi.mock('../lib/markdown', () => ({ renderMarkdown: () => '', handleMarkdownLinkClick: vi.fn(), getWorktreePath: () => '' }))
 vi.mock('../store/sessions', () => ({
-  sendMessage: vi.fn(), sendStep: vi.fn(), abortMessage: vi.fn(), steerSession: vi.fn(), clearOutputItems: vi.fn(),
+  sendMessage: mocks.sendMessage, sendStep: vi.fn(), abortMessage: vi.fn(), steerSession: vi.fn(), clearOutputItems: vi.fn(),
   pendingApprovals: {}, approveToolUse: vi.fn(), denyToolUse: vi.fn(), answerQuestion: vi.fn(), respondToElicitation: vi.fn(),
   sessionCosts: {}, sessionTokens: {}, rateLimitFor: () => null, outputItems: {}, tryDrainSteps: vi.fn(),
   sessionById: (id: string) => ({ id, taskId: 't1', agentType: 'claude', accountId: null, model: null }),
@@ -86,6 +102,10 @@ beforeEach(() => {
   clearComposerState('s2')
   mocks.targets = []
   mocks.register.mockClear()
+  mocks.stopDictation.mockClear()
+  mocks.sendMessage.mockClear()
+  mocks.setVoiceStateRef?.('idle')
+  mocks.setOutsideComposerRef?.(false)
   setShowTaskBoard(false)
   window.getSelection()?.removeAllRanges()
 })
@@ -445,5 +465,71 @@ describe('a take never opens the mention or command popover', () => {
     target().insert('/plan')
     expect(docText(el)).toBe('/plan ')
     expect(saved()).toBe('/plan ')
+  })
+})
+
+describe('dictation control placement and send-while-dictating', () => {
+  test('places DictationControl directly next to the Send button', () => {
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    const dictationEl = screen.getByTestId('dictation')
+    const sendBtn = container.querySelector('button[title="Send (Enter)"]') as HTMLButtonElement
+    expect(sendBtn).toBeTruthy()
+    expect(dictationEl.nextElementSibling).toBe(sendBtn)
+  })
+
+  test('enables Send while dictating and auto-sends once a non-empty transcript arrives', async () => {
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    const sendBtn = container.querySelector('button[title="Send (Enter)"]') as HTMLButtonElement
+    expect(sendBtn.disabled).toBe(true)
+
+    mocks.setVoiceStateRef!('recording')
+    expect(sendBtn.disabled).toBe(false)
+
+    // Clicking Send stops recording and waits for transcription
+    fireEvent.click(sendBtn)
+    expect(mocks.stopDictation).toHaveBeenCalledTimes(1)
+    expect(mocks.sendMessage).not.toHaveBeenCalled()
+
+    // Transcript arrives and state transitions to idle -> automatically sends
+    mocks.setVoiceStateRef!('idle')
+    target().insert('deploy to production')
+    await Promise.resolve()
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1)
+    expect(mocks.sendMessage.mock.calls[0][1]).toBe('deploy to production')
+  })
+
+  test('does not send if dictation finishes empty after clicking Send', async () => {
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    const sendBtn = container.querySelector('button[title="Send (Enter)"]') as HTMLButtonElement
+
+    mocks.setVoiceStateRef!('recording')
+    fireEvent.click(sendBtn)
+    expect(mocks.stopDictation).toHaveBeenCalledTimes(1)
+
+    // Take dropped / empty -> returns to idle with empty input
+    mocks.setVoiceStateRef!('idle')
+    await Promise.resolve()
+    expect(mocks.sendMessage).not.toHaveBeenCalled()
+
+    // A later normal dictation must NOT auto-send (pending send was disarmed)
+    target().insert('just drafting')
+    await Promise.resolve()
+    expect(mocks.sendMessage).not.toHaveBeenCalled()
+  })
+
+  test('autoSend option on insert immediately sends non-empty dictated message', async () => {
+    render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    target().insert('run the tests', { autoSend: true })
+    await Promise.resolve()
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1)
+    expect(mocks.sendMessage.mock.calls[0][1]).toBe('run the tests')
+  })
+
+  test('keeps Send disabled when dictating outside the composer (e.g. terminal or search box)', () => {
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    const sendBtn = container.querySelector('button[title="Send (Enter)"]') as HTMLButtonElement
+    mocks.setOutsideComposerRef!(true)
+    mocks.setVoiceStateRef!('recording')
+    expect(sendBtn.disabled).toBe(true)
   })
 })

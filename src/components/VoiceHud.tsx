@@ -1,12 +1,12 @@
 import { Component, Show, createSignal, onCleanup, onMount } from 'solid-js'
 import { listen } from '@tauri-apps/api/event'
 import { Loader2, Mic } from 'lucide-solid'
-import { voiceState, voiceLevel, showVoiceFloatingPill } from '../store/voice'
+import { voiceState, voiceLevel, voiceAutoSend, showVoiceFloatingPill } from '../store/voice'
 import { appearance, applyAppearance, DEFAULT_PREFS, type AppearancePrefs } from '../lib/theme'
 import * as ipc from '../lib/ipc'
 import type { VoiceLevelEvent, VoiceState, VoiceStateEvent } from '../types/voice'
 
-const PillContent: Component<{ state: VoiceState; level: number; external?: boolean }> = (props) => {
+const PillContent: Component<{ state: VoiceState; level: number; autoSend?: boolean; external?: boolean }> = (props) => {
   const barHeight = (scale: number) => {
     const h = Math.max(4, Math.min(16, Math.round(4 + props.level * 14 * scale)))
     return `${h}px`
@@ -30,7 +30,9 @@ const PillContent: Component<{ state: VoiceState; level: number; external?: bool
         </div>
       </Show>
       <span class="text-xs font-medium tracking-tight text-text-secondary whitespace-nowrap">
-        {props.state === 'recording' ? 'Listening…' : 'Transcribing…'}
+        {props.state === 'recording'
+          ? (props.autoSend ? 'Listening · will send…' : 'Listening…')
+          : (props.autoSend ? 'Transcribing · will send…' : 'Transcribing…')}
       </span>
     </div>
   )
@@ -43,7 +45,7 @@ const PillContent: Component<{ state: VoiceState; level: number; external?: bool
 export const VoiceFloatingPill: Component = () => (
   <Show when={showVoiceFloatingPill()}>
     <div class="fixed bottom-6 left-1/2 -translate-x-1/2 z-[120] pointer-events-none">
-      <PillContent state={voiceState()} level={voiceLevel()} />
+      <PillContent state={voiceState()} level={voiceLevel()} autoSend={voiceAutoSend()} />
     </div>
   </Show>
 )
@@ -55,6 +57,7 @@ export const VoiceFloatingPill: Component = () => (
 export const VoiceHudWindow: Component = () => {
   const [state, setState] = createSignal<VoiceState>('idle')
   const [level, setLevel] = createSignal(0)
+  const [autoSend, setAutoSend] = createSignal(false)
 
   onMount(() => {
     // Standalone HUD window doesn't load App.tsx: apply theme CSS variables
@@ -85,6 +88,7 @@ export const VoiceHudWindow: Component = () => {
     void listen<VoiceStateEvent>('voice-state', (e) => {
       sawEvent = true
       setState(e.payload.state)
+      setAutoSend(e.payload.state !== 'idle' && Boolean(e.payload.autoSend))
       if (e.payload.state !== 'recording') setLevel(0)
     }).then(fn => unlisteners.push(fn))
     void listen<VoiceLevelEvent>('voice-level', (e) => {
@@ -106,7 +110,7 @@ export const VoiceHudWindow: Component = () => {
   return (
     <div class="w-screen h-screen flex items-center justify-center bg-transparent overflow-hidden">
       <Show when={state() !== 'idle'}>
-        <PillContent state={state()} level={level()} external />
+        <PillContent state={state()} level={level()} autoSend={autoSend()} external />
       </Show>
     </div>
   )

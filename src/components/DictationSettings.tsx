@@ -98,7 +98,7 @@ const Body: Component<{ status: VoiceStatus }> = (props) => {
           <div class="flex items-center justify-between gap-4">
             <div>
               <div class="text-sm text-text-primary">Hold key</div>
-              <div class="text-xs text-text-dim mt-0.5">Hold it to talk, let go to insert the text.</div>
+              <div class="text-xs text-text-dim mt-0.5">Hold to talk, let go to insert. Hold with Shift to also send.</div>
             </div>
             <select
               aria-label="Hold key"

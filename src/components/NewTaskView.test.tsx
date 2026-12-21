@@ -38,12 +38,26 @@ vi.mock('../store/draftTask', () => ({ startDraftTask: mocks.start }))
 vi.mock('./AgentPicker', () => ({ AgentPicker: () => <span>Claude</span> }))
 vi.mock('./CloudSessionPicker', () => ({ CloudSessionPicker: () => null }))
 vi.mock('./DictationControl', () => ({ DictationControl: (p: { available: boolean }) => <span data-testid="dictation" data-available={String(p.available)} /> }))
-vi.mock('../store/voice', () => ({
-  registerDictationTarget: (t: (typeof mocks.targets)[number]) => {
-    mocks.targets.push(t)
-    return () => { mocks.targets = mocks.targets.filter(x => x !== t) }
-  },
+const voiceMock = vi.hoisted(() => ({
+  stopDictation: vi.fn(),
+  setVoiceState: null as null | ((s: 'idle' | 'recording' | 'transcribing') => void),
 }))
+
+vi.mock('../store/voice', async () => {
+  const { createSignal: makeSignal } = await import('solid-js')
+  const [vs, setVs] = makeSignal<'idle' | 'recording' | 'transcribing'>('idle')
+  voiceMock.setVoiceState = setVs
+  return {
+    registerDictationTarget: (t: (typeof mocks.targets)[number]) => {
+      mocks.targets.push(t)
+      return () => { mocks.targets = mocks.targets.filter(x => x !== t) }
+    },
+    voiceState: vs,
+    voiceAutoSend: () => false,
+    showVoiceFloatingPill: () => false,
+    stopDictation: () => voiceMock.stopDictation(),
+  }
+})
 import { NewTaskView } from './NewTaskView'
 import { appendToDraft, loadDraftMessage, newTaskDraftId, saveDraftMessage } from '../store/sessionDrafts'
 import { toasts, setToasts, setSelectedTaskId, setShowTaskBoard } from '../store/ui'
@@ -61,6 +75,7 @@ Object.defineProperty(document, 'execCommand', { value: execCommand, configurabl
 afterEach(cleanup)
 beforeEach(() => {
   vi.clearAllMocks()
+  voiceMock.setVoiceState?.('idle')
   mocks.targets = []
   mocks.listeners.clear()
   mocks.uploadAttachment.mockResolvedValue({ hash: 'h-img-1', mime: 'image/png', size: 3 })
@@ -542,4 +557,30 @@ test('pasting a non-image file copied in Finder inserts an @mention via readClip
   prompt().dispatchEvent(pasteEvent)
   await waitFor(() => expect(mocks.readClipboardPaste).toHaveBeenCalledOnce())
   await waitFor(() => expect(prompt().value).toContain('@README.md'))
+})
+
+test('pressing Enter while dictating stops recording and starts the task when transcript lands, and switching projects disarms it', async () => {
+  const [pid, setPid] = createSignal('p')
+  mocks.byId.p2 = { id: 'p2', name: 'Other', repoPath: '/other', baseBranch: 'main' }
+  render(() => <NewTaskView projectId={pid()} onClose={() => {}} />)
+
+  voiceMock.setVoiceState!('recording')
+  fireEvent.keyDown(prompt(), { key: 'Enter' })
+  expect(voiceMock.stopDictation).toHaveBeenCalledTimes(1)
+  expect(mocks.start).not.toHaveBeenCalled()
+
+  // Switching projects before transcript lands must disarm pendingDictationSend
+  setPid('p2')
+  voiceMock.setVoiceState!('idle')
+  mocks.targets[mocks.targets.length - 1].insert('draft for p2')
+  await Promise.resolve()
+  expect(mocks.start).not.toHaveBeenCalled()
+
+  // Normal Enter while dictating starts the task when transcript lands
+  voiceMock.setVoiceState!('recording')
+  fireEvent.keyDown(prompt(), { key: 'Enter' })
+  expect(voiceMock.stopDictation).toHaveBeenCalledTimes(2)
+  voiceMock.setVoiceState!('idle')
+  mocks.targets[mocks.targets.length - 1].insert('build feature')
+  await waitFor(() => expect(mocks.start).toHaveBeenCalledTimes(1))
 })

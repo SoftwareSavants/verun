@@ -285,8 +285,11 @@ export const ShellTerminal: Component<Props> = (props) => {
       let unregisterPaste: (() => void) | undefined
       const onTermFocusIn = () => {
         unregisterPaste?.()
-        unregisterPaste = registerActiveTerminalPaste((text) => {
-          if (!props.isStopped?.()) term.paste(text)
+        unregisterPaste = registerActiveTerminalPaste((text, autoSend) => {
+          if (!props.isStopped?.()) {
+            term.paste(text)
+            if (autoSend) ipc.ptyWrite(props.terminalId, '\r')
+          }
         })
       }
       const onTermFocusOut = () => {

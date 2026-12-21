@@ -113,6 +113,7 @@ mod real {
         fn transcribe(&mut self, samples: &[f32], lang: Language) -> Result<String, VoiceError> {
             let params = WhisperInferenceParams {
                 language: Some(lang.code().to_string()),
+                no_context: true,
                 ..Default::default()
             };
             self.0

@@ -62,9 +62,10 @@ impl VoiceEvents for TauriEvents {
     fn transcript(&self, p: TranscriptPayload) {
         if p.window == EXTERNAL_WINDOW && !p.text.trim().is_empty() {
             let text = p.text.clone();
+            let auto_send = p.auto_send;
             let _ = std::thread::Builder::new()
                 .name("voice-external-paste".into())
-                .spawn(move || paste_macos::paste_text_to_active_app(&text));
+                .spawn(move || paste_macos::paste_text_to_active_app(&text, auto_send));
         }
         let _ = self.0.emit("voice-transcript", p);
     }
@@ -615,7 +616,7 @@ impl<C: Capture + 'static, E: VoiceEvents> ControlState<C, E> {
                 // A deadline that passed before this event arms first.
                 let armed = self.detector.on_time(at);
                 self.core.hold(armed, at);
-                let focused = if ev == KeyEvent::HoldDown {
+                let focused = if matches!(ev, KeyEvent::HoldDown { .. }) {
                     focused().or_else(|| {
                         self.core
                             .settings()
@@ -672,7 +673,10 @@ mod tests {
         ms, rec_state, rig, FakeCapture, Opts, Recorder, Rig, Script, IDLE,
     };
     use crate::voice::service::DropReason;
-    use KeyEvent::{HoldDown, HoldUp, OtherKeyDown};
+    use KeyEvent::{AutoSendDown, HoldUp, OtherKeyDown};
+
+    #[allow(non_upper_case_globals)]
+    const HoldDown: KeyEvent = KeyEvent::HoldDown { auto_send: false };
 
     fn control(r: &Rig) -> ControlState<FakeCapture, Recorder> {
         ControlState::new(Arc::clone(&r.core), Arc::new(LevelCell::new()))
@@ -930,5 +934,31 @@ mod tests {
         c.step(key(HoldUp, t0 + ms(500)), t0 + ms(500), no_window);
         assert_eq!(r.cap.starts(), 0);
         assert!(r.rec.all().is_empty());
+    }
+
+    #[test]
+    fn hold_with_shift_delivers_transcript_with_auto_send_enabled() {
+        let r = rig(Script::texts(&["ship it", "also ship"]), Opts::default());
+        let mut c = control(&r);
+        let t0 = Instant::now();
+        // Shift held at HoldDown
+        c.step(key(KeyEvent::HoldDown { auto_send: true }, t0), t0, main_window);
+        c.step(None, t0 + ms(150), main_window);
+        c.step(key(HoldUp, t0 + ms(400)), t0 + ms(400), main_window);
+        // Shift pressed mid-recording
+        let t1 = t0 + ms(1000);
+        c.step(key(HoldDown, t1), t1, main_window);
+        c.step(None, t1 + ms(150), main_window);
+        c.step(key(AutoSendDown, t1 + ms(250)), t1 + ms(250), main_window);
+        c.step(key(HoldUp, t1 + ms(500)), t1 + ms(500), main_window);
+        r.core.flush();
+        assert_eq!(
+            r.rec.transcripts(),
+            vec![
+                ("main".to_string(), 1, 1, "ship it".to_string()),
+                ("main".to_string(), 2, 2, "also ship".to_string()),
+            ]
+        );
+        assert_eq!(r.rec.auto_sends(), vec![(1, true), (2, true)]);
     }
 }

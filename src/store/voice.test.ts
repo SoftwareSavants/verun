@@ -817,6 +817,21 @@ describe('a take from a window that closed', () => {
     expect(loadDraftMessage('a')).toBeNull()
   })
 
+  test('a take with autoSend forwards { autoSend: true } to the live target and tracks voiceAutoSend', () => {
+    const a = makeTarget('a')
+    registerDictationTarget(a)
+    fire('voice-state', { state: 'recording', window: 'main', take: 1, autoSend: false })
+    fire('voice-level', { level: 0.7 })
+    expect(voiceLevel()).toBe(0.7)
+    // Pressing Shift mid-recording emits the same take with autoSend: true without resetting the level meter
+    fire('voice-state', { state: 'recording', window: 'main', take: 1, autoSend: true })
+    expect(voiceLevel()).toBe(0.7)
+    expect(voiceState()).toBe('recording')
+    fire('voice-transcript', { window: 'main', take: 1, seq: 1, text: 'ship it', draft: 'a', autoSend: true })
+    expect(a.insert).toHaveBeenCalledWith('ship it', { autoSend: true })
+    expect(voiceState()).toBe('idle')
+  })
+
   test('nothing about takes is kept in localStorage', () => {
     registerDictationTarget(makeTarget('a'))
     rec(1)

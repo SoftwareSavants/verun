@@ -9,7 +9,7 @@
 //! it is emitted before the `voice-state` that reflects T being finished.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -208,6 +208,7 @@ pub struct StatePayload {
     pub state: VoiceState,
     pub window: Option<String>,
     pub take: Option<u64>,
+    pub auto_send: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -225,6 +226,8 @@ pub struct TranscriptPayload {
     pub text: String,
     /// The draft the take was begun for (see `VoiceCore::set_target`).
     pub draft: Option<String>,
+    /// True when the take was triggered with the dictate-and-send combo.
+    pub auto_send: bool,
 }
 
 /// `take` is null for an error before any take existed (a refused begin).
@@ -341,6 +344,8 @@ struct Inner<C: Capture> {
     hold_take: Option<u64>,
     /// Take id -> the draft it is for, until its terminal event carries it.
     drafts: HashMap<u64, String>,
+    /// Take ids triggered with the dictate-and-send combo.
+    auto_send: HashSet<u64>,
 }
 
 /// Running downloads, each with the flag that cancels it.
@@ -379,6 +384,7 @@ fn idle() -> StatePayload {
         state: VoiceState::Idle,
         window: None,
         take: None,
+        auto_send: false,
     }
 }
 
@@ -406,6 +412,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
                 shown: idle(),
                 hold_take: None,
                 drafts: HashMap::new(),
+                auto_send: HashSet::new(),
             }),
             events,
             models_dir: models_dir.clone(),
@@ -511,19 +518,33 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
             return;
         }
         match action {
-            HoldAction::Begin { window, down_at } => {
+            HoldAction::Begin {
+                window,
+                down_at,
+                auto_send,
+            } => {
                 let draft = if window == EXTERNAL_WINDOW {
                     None
                 } else {
                     lock(&self.targets).get(&window).cloned()
                 };
-                if let Err(error) = self.begin_take(window.clone(), draft, down_at, true) {
+                if let Err(error) = self.begin_take(window.clone(), draft, down_at, true, auto_send)
+                {
                     self.events.error(ErrorPayload {
                         window: Some(window),
                         take: None,
                         error,
                         draft: None,
                     });
+                }
+            }
+            HoldAction::EnableAutoSend => {
+                let mut inner = lock(&self.inner);
+                if Self::hold_take_recording(&inner) {
+                    if let Some(take) = inner.hold_take {
+                        inner.auto_send.insert(take);
+                        self.show_state(&mut inner);
+                    }
                 }
             }
             HoldAction::End => {
@@ -554,7 +575,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
     /// target the window reported.
     pub fn begin(&self, window: String, draft: Option<String>, now: Instant) -> Result<(), VoiceError> {
         let draft = draft.or_else(|| lock(&self.targets).get(&window).cloned());
-        self.begin_take(window, draft, now, false)
+        self.begin_take(window, draft, now, false, false)
     }
 
     fn begin_take(
@@ -563,6 +584,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
         draft: Option<String>,
         now: Instant,
         from_hold: bool,
+        auto_send: bool,
     ) -> Result<(), VoiceError> {
         let mut inner = lock(&self.inner);
         if !inner.settings.enabled {
@@ -583,6 +605,11 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
         let take = inner.dictation.recording().map(|t| t.take);
         if let (Some(take), Some(draft)) = (take, draft) {
             inner.drafts.insert(take, draft);
+        }
+        if auto_send {
+            if let Some(take) = take {
+                inner.auto_send.insert(take);
+            }
         }
         inner.hold_take = if from_hold { take } else { None };
         self.show_state(&mut inner);
@@ -758,6 +785,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
     }
 
     fn dropped(&self, inner: &mut Inner<C>, t: TakeRef, reason: DropReason) {
+        inner.auto_send.remove(&t.take);
         self.events.take_dropped(TakeDroppedPayload {
             draft: inner.drafts.remove(&t.take),
             window: t.window,
@@ -771,12 +799,15 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
             EndOutcome::NotRecording => {}
             EndOutcome::TooShort(t) => self.dropped(inner, t, DropReason::TooShort),
             EndOutcome::Silent(t) => self.dropped(inner, t, DropReason::Silent),
-            EndOutcome::Failed { take, error } => self.events.error(ErrorPayload {
-                draft: inner.drafts.remove(&take.take),
-                window: Some(take.window),
-                take: Some(take.take),
-                error,
-            }),
+            EndOutcome::Failed { take, error } => {
+                inner.auto_send.remove(&take.take);
+                self.events.error(ErrorPayload {
+                    draft: inner.drafts.remove(&take.take),
+                    window: Some(take.window),
+                    take: Some(take.take),
+                    error,
+                });
+            }
             EndOutcome::Pending(take) => self.enqueue(inner, take),
         }
         self.show_state(inner);
@@ -789,7 +820,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
         self.show_state(inner);
     }
 
-    /// Emits `voice-state` if the state, its window or its take changed.
+    /// Emits `voice-state` if the state, its window, its take or its auto-send flag changed.
     fn show_state(&self, inner: &mut Inner<C>) {
         let d = &inner.dictation;
         let payload = match d.state() {
@@ -797,11 +828,17 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
                 state: VoiceState::Recording,
                 window: d.recording().map(|t| t.window.clone()),
                 take: d.recording().map(|t| t.take),
+                auto_send: d
+                    .recording()
+                    .is_some_and(|t| inner.auto_send.contains(&t.take)),
             },
             VoiceState::Transcribing => StatePayload {
                 state: VoiceState::Transcribing,
                 window: d.last_pending().map(|t| t.window.clone()),
                 take: None,
+                auto_send: d
+                    .last_pending()
+                    .is_some_and(|t| inner.auto_send.contains(&t.take)),
             },
             VoiceState::Idle => idle(),
         };
@@ -819,6 +856,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
             .is_some_and(|w| w.send(Job::Take(take)).is_ok());
         if !sent {
             inner.dictation.transcribed(seq);
+            inner.auto_send.remove(&id);
             self.events.error(ErrorPayload {
                 window: Some(window),
                 take: Some(id),
@@ -830,7 +868,13 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
 
     /// Called by the worker when a take is done.
     fn finished(&self, take: &PendingTake, result: Result<String, VoiceError>) {
-        let draft = lock(&self.inner).drafts.remove(&take.take);
+        let (draft, auto_send) = {
+            let mut inner = lock(&self.inner);
+            (
+                inner.drafts.remove(&take.take),
+                inner.auto_send.remove(&take.take),
+            )
+        };
         match result {
             Ok(text) if text.is_empty() => self.events.take_dropped(TakeDroppedPayload {
                 window: take.window.clone(),
@@ -844,6 +888,7 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
                 seq: take.seq,
                 text,
                 draft,
+                auto_send,
             }),
             Err(error) => self.events.error(ErrorPayload {
                 window: Some(take.window.clone()),
@@ -1107,6 +1152,8 @@ pub(crate) mod tests {
         events: Mutex<Vec<Ev>>,
         /// The draft of each terminal event with a take, in order.
         drafts: Mutex<Vec<(u64, Option<String>)>>,
+        /// `auto_send` flag recorded for each emitted transcript, in order.
+        auto_sends: Mutex<Vec<(u64, bool)>>,
         #[allow(clippy::type_complexity)]
         on_progress: Mutex<Option<Box<dyn Fn(&ModelProgress) + Send>>>,
     }
@@ -1117,6 +1164,9 @@ pub(crate) mod tests {
         }
         pub(crate) fn drafts(&self) -> Vec<(u64, Option<String>)> {
             self.drafts.lock().unwrap().clone()
+        }
+        pub(crate) fn auto_sends(&self) -> Vec<(u64, bool)> {
+            self.auto_sends.lock().unwrap().clone()
         }
         pub(crate) fn all(&self) -> Vec<Ev> {
             self.events.lock().unwrap().clone()
@@ -1168,6 +1218,7 @@ pub(crate) mod tests {
         }
         fn transcript(&self, p: TranscriptPayload) {
             self.drafts.lock().unwrap().push((p.take, p.draft.clone()));
+            self.auto_sends.lock().unwrap().push((p.take, p.auto_send));
             self.push(Ev::Transcript(p.window, p.take, p.seq, p.text));
         }
         fn error(&self, p: ErrorPayload) {
@@ -1264,7 +1315,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn begin_hold(window: &str, down_at: Instant) -> HoldAction {
-        HoldAction::Begin { window: window.into(), down_at }
+        HoldAction::Begin { window: window.into(), down_at, auto_send: false }
     }
 
     pub(crate) fn ms(n: u64) -> Duration {
@@ -2060,17 +2111,17 @@ pub(crate) mod tests {
         );
         assert_eq!(
             serde_json::to_value(StatePayload {
-                state: VoiceState::Recording, window: Some("main".into()), take: Some(4)
+                state: VoiceState::Recording, window: Some("main".into()), take: Some(4), auto_send: false
             })
             .unwrap(),
-            serde_json::json!({ "state": "recording", "window": "main", "take": 4 })
+            serde_json::json!({ "state": "recording", "window": "main", "take": 4, "autoSend": false })
         );
         assert_eq!(
             serde_json::to_value(TranscriptPayload {
-                window: "main".into(), take: 4, seq: 2, text: "hi".into(), draft: Some("s1".into())
+                window: "main".into(), take: 4, seq: 2, text: "hi".into(), draft: Some("s1".into()), auto_send: true
             })
             .unwrap(),
-            serde_json::json!({ "window": "main", "take": 4, "seq": 2, "text": "hi", "draft": "s1" })
+            serde_json::json!({ "window": "main", "take": 4, "seq": 2, "text": "hi", "draft": "s1", "autoSend": true })
         );
         assert_eq!(
             serde_json::to_value(ErrorPayload {

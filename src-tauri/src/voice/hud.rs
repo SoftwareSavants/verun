@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, Web
 
 pub const VOICE_HUD_WINDOW: &str = "voice-hud";
 
-const HUD_WIDTH: f64 = 200.0;
+const HUD_WIDTH: f64 = 260.0;
 const HUD_HEIGHT: f64 = 48.0;
 
 fn monitor_under_cursor(app: &AppHandle) -> Option<tauri::Monitor> {

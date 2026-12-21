@@ -105,7 +105,9 @@ export function DictationControl(props: { available: boolean }) {
             disabled={!props.available}
             title={!props.available
               ? 'Dictation is not available here'
-              : status().enabled ? `Dictate (hold ${holdKeyName(status().holdKey)})` : 'Set up dictation'}
+              : status().enabled
+                ? `Dictate (hold ${holdKeyName(status().holdKey)} · +Shift to send)`
+                : 'Set up dictation'}
             onMouseDown={e => e.preventDefault()}
             onClick={() => toggleDictation()}
           >

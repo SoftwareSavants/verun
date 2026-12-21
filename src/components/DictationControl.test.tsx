@@ -78,9 +78,9 @@ describe('DictationControl', () => {
   })
 
   test.each([
-    ['fn', 'Dictate (hold Fn)'],
-    ['right-option', 'Dictate (hold Right Option)'],
-    ['right-command', 'Dictate (hold Right Command)'],
+    ['fn', 'Dictate (hold Fn · +Shift to send)'],
+    ['right-option', 'Dictate (hold Right Option · +Shift to send)'],
+    ['right-command', 'Dictate (hold Right Command · +Shift to send)'],
   ] as const)('the tooltip names the hold key %s', (holdKey, title) => {
     voice.setStatus(status({ holdKey }))
     render(() => <DictationControl available />)
@@ -175,7 +175,7 @@ describe('DictationControl', () => {
     render(() => <DictationControl available={available()} />)
     setAvailable(true)
     expect((mic() as HTMLButtonElement).disabled).toBe(false)
-    expect(mic().title).toBe('Dictate (hold Fn)')
+    expect(mic().title).toBe('Dictate (hold Fn · +Shift to send)')
   })
 
   test('Add language... opens dictation setup', () => {

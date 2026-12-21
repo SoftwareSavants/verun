@@ -59,6 +59,8 @@ export interface VoiceStateEvent {
   state: VoiceState
   window: string | null
   take: number | null
+  /** True when the active/pending take was triggered with the dictate-and-send combo. */
+  autoSend?: boolean
 }
 
 /** `voice-level`: input level in 0..1, about 15 per second while recording. */
@@ -75,6 +77,8 @@ export interface VoiceTranscriptEvent {
   text: string
   /** The draft the take was begun for; null if its window showed no target then. */
   draft: string | null
+  /** True when the user held the dictate-and-send combo and the target should submit. */
+  autoSend?: boolean
 }
 
 /** `voice-error`: `take` is null when no take had started (a refused begin). */

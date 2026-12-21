@@ -21,7 +21,7 @@ export interface DictationTarget {
    * draft itself once none is registered (see `sessionDrafts`).
    */
   draftId: string
-  insert(take: string): void
+  insert(take: string, opts?: { autoSend?: boolean }): void
 }
 
 const [status, setStatus] = createSignal<VoiceStatus | null>(null)
@@ -30,6 +30,8 @@ const [level, setLevel] = createSignal(0)
 const [recordingTake, setRecordingTake] = createSignal<number | null>(null)
 /** Takes of this window still waiting for their terminal event. Replaced on change so reads are reactive. */
 const [takesOut, setTakesOut] = createSignal<ReadonlySet<number>>(new Set<number>())
+/** Whether the active/pending take for this window will auto-send when done. */
+const [autoSend, setAutoSend] = createSignal(false)
 
 export const voiceStatus: Accessor<VoiceStatus | null> = status
 
@@ -224,6 +226,8 @@ export const voiceState: Accessor<VoiceState> = () =>
 
 export const voiceLevel: Accessor<number> = () => (voiceState() === 'recording' ? level() : 0)
 
+export const voiceAutoSend: Accessor<boolean> = () => (voiceState() !== 'idle' && autoSend())
+
 /**
  * Why setup opened, which decides its steps and its finish:
  * - `enable`: turn dictation on (mic button or Settings switch while off, a `disabled` error)
@@ -263,8 +267,8 @@ export const showVoiceFloatingPill: Accessor<boolean> = () =>
   voiceState() !== 'idle' && (recordingOutsideComposer() || !hasRegisteredTarget())
 
 // Focused terminal paste handler (registered by ShellTerminal on focus/blur).
-let activeTerminalPaste: ((text: string) => void) | null = null
-export function registerActiveTerminalPaste(paste: (text: string) => void): () => void {
+let activeTerminalPaste: ((text: string, autoSend?: boolean) => void) | null = null
+export function registerActiveTerminalPaste(paste: (text: string, autoSend?: boolean) => void): () => void {
   activeTerminalPaste = paste
   return () => {
     if (activeTerminalPaste === paste) activeTerminalPaste = null
@@ -297,13 +301,14 @@ function isNonComposerEditableFocused(): boolean {
   return false
 }
 
-function insertIntoFocusedElement(text: string): boolean {
+function insertIntoFocusedElement(text: string, shouldSend?: boolean): boolean {
   const el = typeof document !== 'undefined' ? document.activeElement : null
   if (!el || el === document.body || el === document.documentElement) return false
 
   // 1. Focused xterm terminal
   if (el.closest?.('.xterm') && activeTerminalPaste) {
-    activeTerminalPaste(text)
+    if (shouldSend) activeTerminalPaste(text, true)
+    else activeTerminalPaste(text)
     return true
   }
 
@@ -402,7 +407,10 @@ function release(take: number) {
   const next = new Set(takesOut())
   next.delete(take)
   setTakesOut(next)
-  if (next.size === 0 && recordingTake() === null) setRecordingOutsideComposer(false)
+  if (next.size === 0 && recordingTake() === null) {
+    setRecordingOutsideComposer(false)
+    setAutoSend(false)
+  }
 }
 
 function handleError(error: VoiceError) {
@@ -419,16 +427,27 @@ function handleError(error: VoiceError) {
   else addToast('Dictation failed. Try again.', 'error')
 }
 
-function onState({ state, window, take }: VoiceStateEvent) {
+function onState({ state, window, take, autoSend: nextAutoSend }: VoiceStateEvent) {
+  // Mid-recording upgrade (e.g. Shift pressed to arm auto-send) re-emits the same take:
+  // update autoSend in place without resetting the level meter or target classification.
+  if (state === 'recording' && window === label() && take !== null && recordingTake() === take) {
+    setAutoSend(Boolean(nextAutoSend))
+    return
+  }
   // Any state event supersedes a recording this window had; only a recording event for us restarts it.
   setRecordingTake(null)
   if (state === 'idle' && window === null) {
     setTakesOut(new Set<number>())
     setRecordingOutsideComposer(false)
+    setAutoSend(false)
+  }
+  if (window === label() && state === 'transcribing') {
+    setAutoSend(Boolean(nextAutoSend))
   }
   if (state !== 'recording' || window !== label() || take === null) return
   setTakesOut(new Set(takesOut()).add(take))
   setRecordingOutsideComposer(targets.length === 0 || isNonComposerEditableFocused())
+  setAutoSend(Boolean(nextAutoSend))
   // The meter starts from silence, not from the last take's final level.
   setLevel(0)
   setRecordingTake(take)
@@ -441,7 +460,7 @@ function onState({ state, window, take }: VoiceStateEvent) {
  * otherwise deliver to the live composer target for the take's draft, or fall
  * back to its persisted draft.
  */
-function onTranscript({ window, take, text, draft }: VoiceTranscriptEvent) {
+function onTranscript({ window, take, text, draft, autoSend: shouldSend }: VoiceTranscriptEvent) {
   if (window !== label()) return
   release(take)
   // Nothing to insert. Every target and draft comes through here, so none can
@@ -449,12 +468,12 @@ function onTranscript({ window, take, text, draft }: VoiceTranscriptEvent) {
   if (!text.trim()) return
   // If the user is actively focused in a terminal, input, textarea, or non-composer editor,
   // deliver directly into that focused control so voice mode works anywhere in Verun.
-  if (isNonComposerEditableFocused() && insertIntoFocusedElement(text)) return
+  if (isNonComposerEditableFocused() && insertIntoFocusedElement(text, shouldSend)) return
   // A remounted composer for the same chat has a new object with the same draft.
   const live = draft !== null && [...targets].reverse().find(t => t.draftId === draft)
-  if (live) return live.insert(text)
+  if (live) return shouldSend ? live.insert(text, { autoSend: true }) : live.insert(text)
   // No pinned composer draft: try any currently focused editable element.
-  if (draft === null && insertIntoFocusedElement(text)) return
+  if (draft === null && insertIntoFocusedElement(text, shouldSend)) return
   // Its box is hidden, unmounted or sending, or the take is from a window that
   // closed (sent to this one): it goes to that box's draft.
   if (draft !== null && draftExists(draft)) {
@@ -518,6 +537,12 @@ export async function initVoice(): Promise<void> {
 /** A `voice_begin` on its way, so a second click does not end or repeat it. */
 let beginInFlight = false
 
+export function stopDictation(): void {
+  if (recordingTake() !== null) {
+    ipc.voiceEnd().catch(e => console.error('voice end:', e))
+  }
+}
+
 export function toggleDictation(): void {
   if (beginInFlight) return
   const s = status()
@@ -548,6 +573,7 @@ export function __resetVoiceForTests(): void {
   setLevel(0)
   setRecordingTake(null)
   setTakesOut(new Set<number>())
+  setAutoSend(false)
   setSetupRequest(null)
   setDownloads({})
   setPendingLanguage(null)

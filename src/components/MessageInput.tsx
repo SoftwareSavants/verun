@@ -25,7 +25,7 @@ import { ImageViewer } from './ImageViewer'
 import { BlobImage } from './BlobImage'
 import { ImageHoverPreview } from './InlineImageBadge'
 import { FileChip } from './FileChip'
-import { formatImageRef, referencedImageIndices, removeImageRefAndRenumber } from '../lib/imageRefs'
+import { formatImageRef, referencedImageIndices, removeImageRefAndRenumber, syncRemovedImageRefs } from '../lib/imageRefs'
 import { openSideQuestion } from '../store/sideQuestion'
 import { serializeAttachments, deserializeAttachments, uploadAttachments } from '../lib/binary'
 import { clearDraft, loadDraftAttachments, loadDraftMessage, onDraftAppended, saveDraftAttachments, saveDraftMessage } from '../store/sessionDrafts'
@@ -51,7 +51,7 @@ import {
   extractLastAssistantReply,
 } from '../lib/slashCommands'
 import { fileDrag, onFileDrop } from '../store/fileDrag'
-import { registerDictationTarget } from '../store/voice'
+import { registerDictationTarget, voiceState, voiceAutoSend, showVoiceFloatingPill, stopDictation } from '../store/voice'
 import { insertDictation, dictationInsertText } from '../lib/dictationInsert'
 import { DictationControl } from './DictationControl'
 import { ComposerEditor, type ComposerEditorHandle } from './ComposerEditor'
@@ -348,6 +348,26 @@ export const MessageInput: Component<Props> = (props) => {
   // Dictation target while a session is open and on screen (the task board hides
   // the task panel without unmounting it).
   const dictationTarget = () => !!props.sessionId && !showTaskBoard()
+  const [pendingDictationSend, setPendingDictationSend] = createSignal<string | null>(null)
+  const isDictatingHere = () => dictationTarget() && voiceState() !== 'idle' && !showVoiceFloatingPill()
+  const willAutoSend = () => isDictatingHere() && (pendingDictationSend() === props.sessionId || voiceAutoSend())
+
+  createEffect(on(() => props.sessionId, () => {
+    setPendingDictationSend(null)
+  }, { defer: true }))
+
+  // Disarm send-after-dictation if dictation finishes with no transcript (dropped/silent/cancelled/error).
+  // Deferred by one microtask so a synchronous `live.insert` immediately following `release(take)` sees the armed flag first.
+  createEffect(on(voiceState, (state) => {
+    if (state === 'idle' && pendingDictationSend() !== null) {
+      queueMicrotask(() => {
+        if (voiceState() === 'idle' && pendingDictationSend() !== null) {
+          setPendingDictationSend(null)
+        }
+      })
+    }
+  }))
+
   createEffect(() => {
     const sid = props.sessionId
     if (!sid || !dictationTarget()) return
@@ -358,7 +378,7 @@ export const MessageInput: Component<Props> = (props) => {
    * open the mention or command popover. Focused: at the caret, as one undoable
    * edit. Unfocused: appended at the end without stealing focus.
    */
-  function insertDictated(take: string) {
+  function insertDictated(take: string, opts?: { autoSend?: boolean }) {
     if (!editorRef) return
     const current = editorRef.getValue()
     const focused = editorRef.hasFocus()
@@ -377,6 +397,20 @@ export const MessageInput: Component<Props> = (props) => {
     }
     if (focused) {
       overlaysHeldFor = { value: editorRef.getValue(), caret: editorRef.getSelection().from }
+    }
+    const sid = props.sessionId
+    const shouldSend = Boolean(opts?.autoSend) || (!!sid && pendingDictationSend() === sid)
+    if (shouldSend) {
+      setPendingDictationSend(null)
+      if (message().trim().length > 0 || attachments().length > 0) {
+        if (editingStepId() !== null || editingMessageIdx() !== null) {
+          handleSaveEdit()
+        } else if (props.isRunning) {
+          handleAddStep(false)
+        } else {
+          void handleSend()
+        }
+      }
     }
   }
   // A take saved to the stored draft of a session this composer holds in memory
@@ -1029,6 +1063,28 @@ export const MessageInput: Component<Props> = (props) => {
     }
   }
 
+  const handleSendOrDictationSend = () => {
+    if (isDictatingHere()) {
+      const sid = props.sessionId
+      if (!sid || sending()) return
+      setPendingDictationSend(sid)
+      stopDictation()
+      return
+    }
+    void handleSend()
+  }
+
+  const handleAddStepOrDictationSend = () => {
+    if (isDictatingHere()) {
+      const sid = props.sessionId
+      if (!sid || sending()) return
+      setPendingDictationSend(sid)
+      stopDictation()
+      return
+    }
+    handleAddStep(false)
+  }
+
   const handleAbort = async () => {
     const sid = props.sessionId
     if (sid) await abortMessage(sid)
@@ -1352,6 +1408,15 @@ export const MessageInput: Component<Props> = (props) => {
           return
         }
       }
+      // If dictating, finish dictation and send/add-step once transcription lands
+      if (isDictatingHere()) {
+        if (props.isRunning && editingStepId() === null && editingMessageIdx() === null) {
+          handleAddStepOrDictationSend()
+        } else {
+          handleSendOrDictationSend()
+        }
+        return
+      }
       // If editing a step, save the edit back
       if (handleSaveEdit()) return
       if (props.isRunning) {
@@ -1413,7 +1478,30 @@ export const MessageInput: Component<Props> = (props) => {
   let overlaysHeldFor: { value: string; caret: number } | null = null
 
   const handleEditorChange = (val: string) => {
-    setMessageRaw(val)
+    const prevVal = message()
+    let nextVal = val
+    if (attachments().length > 0) {
+      const synced = syncRemovedImageRefs(prevVal, val, attachments())
+      if (synced.changed) {
+        setHoveredImage(null)
+        setAttachments(synced.attachments)
+        if (synced.text !== val) {
+          const cursor = editorRef?.getSelection().from ?? 0
+          nextVal = synced.text
+          setMessageRaw(nextVal)
+          if (editorRef) {
+            editorRef.setValue(nextVal)
+            editorRef.setSelection(Math.min(cursor, nextVal.length))
+          }
+        } else {
+          setMessageRaw(nextVal)
+        }
+      } else {
+        setMessageRaw(nextVal)
+      }
+    } else {
+      setMessageRaw(nextVal)
+    }
 
     if (dictating) {
       setShowPalette(false)
@@ -1422,14 +1510,14 @@ export const MessageInput: Component<Props> = (props) => {
     }
 
     // /plan + space → toggle plan mode and clear
-    if (val === '/plan ') {
+    if (nextVal === '/plan ') {
       setPlanMode(!planMode())
       setMessage('')
       setShowPalette(false)
       return
     }
 
-    updateOverlays(val)
+    updateOverlays(nextVal)
   }
 
   /** Check cursor position and show/hide command palette + file mention overlay */
@@ -2472,7 +2560,6 @@ export const MessageInput: Component<Props> = (props) => {
           </div>
 
           <div class="flex items-center gap-1 shrink-0">
-            <DictationControl available={dictationTarget()} />
             {/* Attach button */}
             <button
               class="w-7 h-7 flex items-center justify-center rounded-lg text-text-dim hover:text-text-muted hover:bg-surface-2 transition-colors shrink-0 disabled:opacity-30"
@@ -2483,7 +2570,7 @@ export const MessageInput: Component<Props> = (props) => {
               <Plus size={16} />
             </button>
 
-            {/* Send / Stop buttons */}
+            {/* Stop button */}
             <Show when={props.isRunning}>
               <button
                 class="w-7 h-7 flex items-center justify-center rounded-lg bg-status-error/10 text-status-error hover:bg-status-error/20 transition-colors"
@@ -2493,81 +2580,108 @@ export const MessageInput: Component<Props> = (props) => {
                 <Square size={14} />
               </button>
             </Show>
+
+            <Show when={!(props.isRunning && editingStepId() === null && editingMessageIdx() === null)}>
+              <Show
+                when={editingStepId() !== null || editingMessageIdx() !== null}
+                fallback={
+                  <button
+                    class={clsx(
+                      'w-7 h-7 flex items-center justify-center rounded-lg transition-colors',
+                      (!message().trim() && attachments().length === 0) || !props.sessionId
+                        ? 'text-text-dim/20'
+                        : 'text-text-dim hover:text-accent hover:bg-accent/10'
+                    )}
+                    onClick={() => handleAddStep(false)}
+                    disabled={(!message().trim() && attachments().length === 0) || !props.sessionId}
+                    title="Add as next step"
+                  >
+                    <ListPlus size={16} />
+                  </button>
+                }
+              >
+                <button
+                  class="w-7 h-7 flex items-center justify-center rounded-lg text-text-dim hover:text-status-error hover:bg-status-error/10 transition-colors"
+                  onClick={handleCancelEdit}
+                  title="Cancel edit (Esc)"
+                >
+                  <X size={16} />
+                </button>
+              </Show>
+            </Show>
+
+            <DictationControl available={dictationTarget()} />
+
+            {/* Primary Send / Save / Add-next-step button */}
             <Show
               when={props.isRunning && editingStepId() === null && editingMessageIdx() === null}
               fallback={
-                <>
-                  <Show
-                    when={editingStepId() !== null || editingMessageIdx() !== null}
-                    fallback={
-                      <button
-                        class={clsx(
-                          'w-7 h-7 flex items-center justify-center rounded-lg transition-colors',
-                          (!message().trim() && attachments().length === 0) || !props.sessionId
-                            ? 'text-text-dim/20'
-                            : 'text-text-dim hover:text-accent hover:bg-accent/10'
-                        )}
-                        onClick={() => handleAddStep(false)}
-                        disabled={(!message().trim() && attachments().length === 0) || !props.sessionId}
-                        title="Add as next step"
-                      >
-                        <ListPlus size={16} />
-                      </button>
-                    }
-                  >
+                <Show
+                  when={editingStepId() !== null || editingMessageIdx() !== null}
+                  fallback={
                     <button
-                      class="w-7 h-7 flex items-center justify-center rounded-lg text-text-dim hover:text-status-error hover:bg-status-error/10 transition-colors"
-                      onClick={handleCancelEdit}
-                      title="Cancel edit (Esc)"
-                    >
-                      <X size={16} />
-                    </button>
-                  </Show>
-                  <Show
-                    when={editingStepId() !== null || editingMessageIdx() !== null}
-                    fallback={
-                      <button
-                        class={clsx(
-                          'w-7 h-7 flex items-center justify-center rounded-lg transition-colors',
-                          (!message().trim() && attachments().length === 0) || !props.sessionId || sending()
-                            ? 'text-text-dim/30 border border-border'
-                            : 'text-text-primary bg-surface-3 border border-border-active hover:bg-surface-4'
-                        )}
-                        onClick={handleSend}
-                        disabled={(!message().trim() && attachments().length === 0) || !props.sessionId || sending()}
-                        title="Send (Enter)"
-                      >
-                        <ArrowUp size={16} />
-                      </button>
-                    }
-                  >
-                    <button
+                      aria-label="Send"
                       class={clsx(
                         'w-7 h-7 flex items-center justify-center rounded-lg transition-colors',
-                        !message().trim()
+                        (!message().trim() && attachments().length === 0 && !isDictatingHere()) || !props.sessionId || sending()
                           ? 'text-text-dim/30 border border-border'
-                          : 'text-amber-500 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20'
+                          : willAutoSend()
+                            ? 'text-accent bg-accent/15 border border-accent/40 hover:bg-accent/25'
+                            : 'text-text-primary bg-surface-3 border border-border-active hover:bg-surface-4'
                       )}
-                      onClick={handleSaveEdit}
-                      disabled={!message().trim()}
-                      title="Save edit (Enter)"
+                      onClick={handleSendOrDictationSend}
+                      disabled={(!message().trim() && attachments().length === 0 && !isDictatingHere()) || !props.sessionId || sending()}
+                      title={
+                        willAutoSend()
+                          ? 'Will send when dictation finishes'
+                          : isDictatingHere()
+                            ? 'Finish dictating and send'
+                            : 'Send (Enter)'
+                      }
                     >
-                      <Check size={16} />
+                      <ArrowUp size={16} />
                     </button>
-                  </Show>
-                </>
+                  }
+                >
+                  <button
+                    class={clsx(
+                      'w-7 h-7 flex items-center justify-center rounded-lg transition-colors',
+                      !message().trim() && !isDictatingHere()
+                        ? 'text-text-dim/30 border border-border'
+                        : 'text-amber-500 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20'
+                    )}
+                    onClick={() => {
+                      if (isDictatingHere() && props.sessionId) {
+                        setPendingDictationSend(props.sessionId)
+                        stopDictation()
+                        return
+                      }
+                      handleSaveEdit()
+                    }}
+                    disabled={!message().trim() && !isDictatingHere()}
+                    title="Save edit (Enter)"
+                  >
+                    <Check size={16} />
+                  </button>
+                </Show>
               }
             >
               <button
                 class={clsx(
                   'w-7 h-7 flex items-center justify-center rounded-lg transition-colors relative',
-                  (!message().trim() && attachments().length === 0) || !props.sessionId || sending()
+                  (!message().trim() && attachments().length === 0 && !isDictatingHere()) || !props.sessionId || sending()
                     ? 'text-text-dim/30 border border-border'
                     : 'text-accent bg-accent/10 border border-accent/30 hover:bg-accent/20'
                 )}
-                onClick={() => handleAddStep(false)}
-                disabled={(!message().trim() && attachments().length === 0) || !props.sessionId || sending()}
-                title="Add next step (Enter)"
+                onClick={handleAddStepOrDictationSend}
+                disabled={(!message().trim() && attachments().length === 0 && !isDictatingHere()) || !props.sessionId || sending()}
+                title={
+                  willAutoSend()
+                    ? 'Will add step when dictation finishes'
+                    : isDictatingHere()
+                      ? 'Finish dictating and add step'
+                      : 'Add next step (Enter)'
+                }
               >
                 <ListPlus size={16} />
               </button>

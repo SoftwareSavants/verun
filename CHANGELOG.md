@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Composer inline image sync, dictation clipboard fix, and dictate-and-send: deleting an `[Image #N]` badge from composer text now removes its image attachment and renumbers surviving badges instead of leaving it in the attachment strip above; external macOS dictation serializes pasteboard writes, avoids snapshotting/restoring leftover previous dictated text, uses a `Private` `CGEventSource`, and widens commit/restore delays (plus explicit `no_context: true` in Whisper); moved the dictation control directly next to Send and enabled Send while dictating to finish and auto-send non-empty transcripts; added `<HoldKey> + Shift` (`Fn + Shift`, `Right ⌥ + Shift`, `Right ⌘ + Shift`) to dictate and automatically send in Verun composers, terminals, and external apps
+
 ## 0.24.1 - 2026-12-22
 
 - Mobile companion media & voice mode: added chunked E2EE `upload_blob_chunk`, `read_blob_chunk` (path-jailed to task/project/app media files), attachment support on `send_message` (including videos materialized to disk), preserved user message `attachments` in mobile transcripts, and added `transcribe_audio` reusing Verun Desktop's local Whisper engine
