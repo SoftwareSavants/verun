@@ -727,6 +727,10 @@ pub struct ActiveProcess {
     /// flips this to false on `turn_end` so the next `send_message` can take
     /// the fast path instead of erroring as "already processing".
     pub busy: Arc<AtomicBool>,
+    /// True after `abort_message` interrupted a persistent turn, until the CLI
+    /// emits its `TurnEnd` (or the user starts a new turn). Keeps trailing
+    /// post-abort chunks from flipping the session back to `"running"`.
+    pub aborted_turn: Arc<AtomicBool>,
     /// Live trust level for this task. Shared with the stream loop so policy
     /// evaluation re-reads it on every tool call — IPC edits mid-run take
     /// effect on the next `can_use_tool` check instead of the next spawn.
@@ -1824,6 +1828,7 @@ pub async fn send_message(
             Go {
                 stdin: Arc<TokioMutex<Option<AgentStdin>>>,
                 busy: Arc<AtomicBool>,
+                aborted_turn: Arc<AtomicBool>,
                 set_permission_mode: Option<&'static str>,
                 send_set_model: bool,
             },
@@ -1916,6 +1921,7 @@ pub async fn send_message(
                     FastPath::Go {
                         stdin: entry.stdin.clone(),
                         busy: entry.busy.clone(),
+                        aborted_turn: entry.aborted_turn.clone(),
                         set_permission_mode: sync.set_permission_mode.then_some(want_mode),
                         send_set_model: sync.set_model,
                     }
@@ -1940,6 +1946,7 @@ pub async fn send_message(
             FastPath::Go {
                 stdin,
                 busy,
+                aborted_turn,
                 set_permission_mode,
                 send_set_model,
             } => {
@@ -2000,6 +2007,7 @@ pub async fn send_message(
                     }
                 }
                 write_to_stdin(&stdin, &user_bytes).await?;
+                aborted_turn.store(false, Ordering::SeqCst);
                 busy.store(true, Ordering::SeqCst);
                 let _ = db_tx
                     .send(db::DbWrite::UpdateSessionStatus {
@@ -2874,23 +2882,30 @@ pub(crate) fn classify_reattach_outcome(
 }
 
 /// Reconcile sessions read from SQLite against the authoritative in-memory
-/// `ActiveMap`: any row still marked `"running"` without a live `busy` process
-/// is healed back to `"idle"`.
+/// `ActiveMap`:
+/// - Any row marked `"running"` without a live `busy` process is healed to `"idle"`.
+/// - Any row NOT marked `"running"` that HAS a live `busy` process (e.g. right
+///   after a live-update reattach or queued DB write) is promoted to `"running"`.
 pub fn reconcile_listed_sessions(
     active: &ActiveMap,
     db_tx: &DbWriteTx,
     sessions: &mut [db::Session],
 ) {
     for session in sessions.iter_mut() {
-        if session.status == "running"
-            && !active
-                .get(&session.id)
-                .is_some_and(|proc| proc.busy.load(Ordering::SeqCst))
-        {
+        let is_busy = active
+            .get(&session.id)
+            .is_some_and(|proc| proc.busy.load(Ordering::SeqCst));
+        if session.status == "running" && !is_busy {
             session.status = "idle".to_string();
             let _ = db_tx.try_send(db::DbWrite::UpdateSessionStatus {
                 id: session.id.clone(),
                 status: "idle".to_string(),
+            });
+        } else if session.status != "running" && is_busy {
+            session.status = "running".to_string();
+            let _ = db_tx.try_send(db::DbWrite::UpdateSessionStatus {
+                id: session.id.clone(),
+                status: "running".to_string(),
             });
         }
     }
@@ -2964,6 +2979,25 @@ pub async fn reattach_agent_session(
     let stdin = Arc::new(TokioMutex::new(bundle.stdin.map(AgentStdin::Shim)));
     let stdout = AgentStdout::Shim(bundle.stdout);
     let busy = Arc::new(AtomicBool::new(meta.busy));
+    let aborted_turn = Arc::new(AtomicBool::new(false));
+    // Ensure DB + frontend agree when a live-update reattach resumes an
+    // in-flight turn (even if DB had stale status or ResetRunningSessionsExcept raced).
+    if meta.busy && session.status != "running" {
+        let _ = db_tx
+            .send(db::DbWrite::UpdateSessionStatus {
+                id: meta.session_id.clone(),
+                status: "running".to_string(),
+            })
+            .await;
+        let _ = app.emit(
+            "session-status",
+            stream::SessionStatusEvent {
+                session_id: meta.session_id.clone(),
+                status: "running".to_string(),
+                error: None,
+            },
+        );
+    }
     let trust_level_enum = TrustLevel::from_str(&meta.trust_level);
     let trust_level_atom = Arc::new(AtomicU8::new(trust_level_enum.to_u8()));
     let ack_offset = Arc::new(AtomicU64::new(bundle.hello.ack_offset));
@@ -3005,6 +3039,7 @@ pub async fn reattach_agent_session(
                 task_id: meta.task_id.clone(),
                 stdin: stdin.clone(),
                 busy: busy.clone(),
+                aborted_turn: aborted_turn.clone(),
                 trust_level: trust_level_atom.clone(),
                 kind,
                 current_permission_mode: meta.current_permission_mode.clone(),
@@ -3099,6 +3134,7 @@ pub async fn reattach_agent_session(
             task_id: meta.task_id.clone(),
             stdin: stdin.clone(),
             busy: busy.clone(),
+            aborted_turn: aborted_turn.clone(),
             trust_level: trust_level_atom.clone(),
             kind,
             current_permission_mode: meta.current_permission_mode.clone(),
@@ -3144,6 +3180,7 @@ pub async fn reattach_agent_session(
             stdout,
             stdin,
             busy,
+            aborted_turn,
             pending_approvals,
             pending_approval_meta,
             pending_control_responses,
@@ -3773,6 +3810,7 @@ async fn spawn_rpc_session(
         task_id: task_id.clone(),
         stdin: stdin.clone(),
         busy: busy.clone(),
+        aborted_turn: Arc::new(AtomicBool::new(false)),
         trust_level: trust_level_atom.clone(),
         kind,
         current_permission_mode: want_permission_mode(&*agent, trust_level, plan_mode).to_string(),
@@ -4353,6 +4391,7 @@ pub async fn spawn_session_process(
     // Busy flag: prewarm = idle, real send = in-flight. Stream loop will flip
     // it to false on turn_end (only meaningful for persistent agents).
     let busy = Arc::new(AtomicBool::new(!prewarm));
+    let aborted_turn = Arc::new(AtomicBool::new(false));
 
     // Track the active process BEFORE writing status="running" to SQLite so
     // `list_sessions` / `reconcile_listed_sessions` always sees the busy entry.
@@ -4365,6 +4404,7 @@ pub async fn spawn_session_process(
         task_id: task_id.clone(),
         stdin: stdin.clone(),
         busy: busy.clone(),
+        aborted_turn: aborted_turn.clone(),
         trust_level: trust_level_atom.clone(),
         kind,
         current_permission_mode: want_permission_mode(&*agent, trust_level, plan_mode).to_string(),
@@ -4445,6 +4485,7 @@ pub async fn spawn_session_process(
             stdout,
             stdin,
             monitor_busy,
+            aborted_turn,
             monitor_pending,
             monitor_pending_meta,
             monitor_pending_ctrl,
@@ -4583,7 +4624,7 @@ pub async fn abort_message(
 
     match agent.abort_strategy() {
         crate::agent::AbortStrategy::Interrupt => {
-            let (stdin, rpc_state, busy) = match active.get(session_id) {
+            let (stdin, rpc_state, busy, aborted_turn) = match active.get(session_id) {
                 Some(entry) => {
                     let rpc = if agent.uses_rpc() {
                         match (
@@ -4600,7 +4641,12 @@ pub async fn abort_message(
                     } else {
                         None
                     };
-                    (entry.stdin.clone(), rpc, entry.busy.clone())
+                    (
+                        entry.stdin.clone(),
+                        rpc,
+                        entry.busy.clone(),
+                        entry.aborted_turn.clone(),
+                    )
                 }
                 None => return Ok(()),
             };
@@ -4658,6 +4704,7 @@ pub async fn abort_message(
                 // `turn/completed { status: "interrupted" }` and clear
                 // again — idempotent.
                 busy.store(false, Ordering::SeqCst);
+                aborted_turn.store(true, Ordering::SeqCst);
 
                 let _ = db_tx
                     .send(db::DbWrite::UpdateSessionStatus {
@@ -7044,6 +7091,7 @@ mod tests {
             task_id: task_id.to_string(),
             stdin: Arc::new(TokioMutex::new(stdin)),
             busy: Arc::new(AtomicBool::new(false)),
+            aborted_turn: Arc::new(AtomicBool::new(false)),
             trust_level: Arc::new(AtomicU8::new(TrustLevel::Normal.to_u8())),
             kind: AgentKind::Claude,
             current_permission_mode: "default".to_string(),
@@ -7147,6 +7195,7 @@ mod tests {
             make_row("s-idle-proc", "running"),
             make_row("s-busy-proc", "running"),
             make_row("s-bg", "background"),
+            make_row("s-busy-proc", "idle"),
         ];
         reconcile_listed_sessions(&active, &db_tx, &mut rows);
 
@@ -7154,6 +7203,7 @@ mod tests {
         assert_eq!(rows[1].status, "idle");
         assert_eq!(rows[2].status, "running");
         assert_eq!(rows[3].status, "background");
+        assert_eq!(rows[4].status, "running");
     }
 
     #[tokio::test]

@@ -3982,13 +3982,14 @@ pub async fn restart_for_update(
     active: State<'_, ActiveMap>,
     pty_map: State<'_, ActivePtyMap>,
     ct_map: State<'_, crate::claude_terminal::ClaudeTerminalMap>,
+    activity: State<'_, crate::activity::ActivityStore>,
     app_data: State<'_, crate::blob::AppDataDir>,
     db_tx: State<'_, DbWriteTx>,
 ) -> Result<(), String> {
     #[cfg(unix)]
-    crate::claude_terminal::save_detach_offsets(&ct_map, &app_data.0);
+    crate::claude_terminal::save_detach_offsets(&ct_map, &activity, &app_data.0);
     #[cfg(not(unix))]
-    let _ = (&ct_map, &app_data);
+    let _ = (&ct_map, &activity, &app_data);
     tokio::join!(
         task::detach_all_sessions(&active),
         crate::pty::detach_all(&pty_map, std::time::Duration::from_secs(3)),

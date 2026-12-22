@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Live-update session status preservation: persisted and restored Claude terminal `ActivitySnapshot` (phase, pending waits, native session ID, background counts) across `restart_for_update` so surviving terminals no longer reset to "unknown status" (with hook relay retry on `ConnectionRefused` during the restart window); replaced the background-only guard on between-turn main-agent output with per-turn `aborted_turn` tracking so reattached chat sessions streaming live logs immediately flip to `running` while post-abort trailing chunks stay `idle`; promoted `busy` sessions to `running` on reattach and bidirectionally in `list_sessions`
+
 ## 0.24.3 - 2026-12-23
 
 - Mobile companion connection reliability: added 25 s WebSocket keepalive pings with 10 s pong timeout and 10 s connect timeout so post-sleep / idle NAT drops self-heal immediately instead of wedging in a false "Connected" state, and changed close code `4007` (`replaced_by_new_session`) from fatal stop to automatic backoff reconnect

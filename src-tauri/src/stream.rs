@@ -1941,6 +1941,7 @@ pub async fn stream_and_capture(
     stdout: AgentStdout,
     stdin: Arc<TokioMutex<Option<AgentStdin>>>,
     busy: Arc<AtomicBool>,
+    aborted_turn: Arc<AtomicBool>,
     pending_approvals: PendingApprovals,
     pending_approval_meta: PendingApprovalMeta,
     pending_control_responses: PendingControlResponses,
@@ -2080,7 +2081,12 @@ pub async fn stream_and_capture(
                         // background task finishing ends "background", and Claude
                         // producing output on its own is "running".
                         if !busy.load(Ordering::SeqCst) {
-                            let next = idle_between_turns_status(&v, &mut background, &mut resumed_on_own);
+                            let next = idle_between_turns_status(
+                                &v,
+                                &mut background,
+                                &mut resumed_on_own,
+                                aborted_turn.load(Ordering::SeqCst),
+                            );
                             if let Some(status) = next {
                                 if status == "running" {
                                     busy.store(true, Ordering::SeqCst);
@@ -2354,6 +2360,7 @@ pub async fn stream_and_capture(
                                 last_error = None;
                             }
                             busy.store(false, Ordering::SeqCst);
+                            aborted_turn.store(false, Ordering::SeqCst);
                         }
 
                         // Fire-and-forget: snapshot the worktree and persist a turn_snapshots
@@ -3234,10 +3241,11 @@ pub(crate) fn idle_between_turns_status(
     v: &serde_json::Value,
     background: &mut BackgroundWork,
     resumed_on_own: &mut bool,
+    aborted_turn: bool,
 ) -> Option<&'static str> {
     if background.observe(v) && background.is_empty() && !*resumed_on_own {
         Some("idle")
-    } else if !*resumed_on_own && !background.is_empty() && is_main_agent_output(v) {
+    } else if !*resumed_on_own && !aborted_turn && is_main_agent_output(v) {
         *resumed_on_own = true;
         Some("running")
     } else {
@@ -3767,20 +3775,20 @@ mod tests {
     fn stray_output_without_background_work_does_not_flip_idle_session_to_running() {
         let mut bg = BackgroundWork::default();
         let mut resumed = false;
-        // Post-abort or post-turn trailing assistant/stream_event frames when
-        // no background work is running must not stick the session in "running".
+        // Post-abort trailing assistant/stream_event frames must NOT re-enter
+        // "running" while the aborted turn is still draining.
         let delta = serde_json::json!({"type":"stream_event","event":{}});
-        assert_eq!(idle_between_turns_status(&delta, &mut bg, &mut resumed), None);
+        assert_eq!(idle_between_turns_status(&delta, &mut bg, &mut resumed, true), None);
         assert!(!resumed);
 
-        let recap = serde_json::json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[]}});
-        assert_eq!(idle_between_turns_status(&recap, &mut bg, &mut resumed), None);
+        let main = serde_json::json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[]}});
+        assert_eq!(idle_between_turns_status(&main, &mut bg, &mut resumed, true), None);
         assert!(!resumed);
 
-        // When background work IS running, main-agent output legitimately
-        // signals Claude resumed on its own to handle the background result.
-        bg.observe(&serde_json::json!({"type":"system","subtype":"task_started","task_id":"bg1"}));
-        assert_eq!(idle_between_turns_status(&recap, &mut bg, &mut resumed), Some("running"));
+        // When NOT aborting (e.g. a reattached live-update session whose logs
+        // continue streaming, or an autonomous wakeup), live main-agent output
+        // MUST flip the session to "running" even without prior background state.
+        assert_eq!(idle_between_turns_status(&main, &mut bg, &mut resumed, false), Some("running"));
         assert!(resumed);
     }
 

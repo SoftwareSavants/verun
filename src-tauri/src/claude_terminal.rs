@@ -290,6 +290,7 @@ pub async fn open_claude_terminal(
                     activity_port,
                     activity_token,
                     jsonl_offset: (!is_fresh).then_some(start_offset),
+                    activity: None,
                 });
                 let _ = crate::shim::write_meta(&sdir, &crate::shim::ShimMeta::Pty(pty_meta));
             }
@@ -422,11 +423,17 @@ pub async fn reattach_claude_terminal(
 
     let activity = match (meta.activity_port, meta.activity_token) {
         (Some(port), Some(token)) => Some(
-            crate::activity::ActivityBridge::rebind(app.clone(), &session_id, port, token)
-                .await
-                .unwrap_or_else(|_| {
-                    crate::activity::ActivityBridge::unavailable(app.clone(), &session_id)
-                }),
+            crate::activity::ActivityBridge::rebind(
+                app.clone(),
+                &session_id,
+                port,
+                token,
+                meta.activity,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                crate::activity::ActivityBridge::unavailable(app.clone(), &session_id)
+            }),
         ),
         _ => Some(crate::activity::ActivityBridge::unavailable(
             app.clone(),
@@ -513,11 +520,16 @@ pub async fn reattach_claude_terminal(
     Ok(())
 }
 
-/// Persist each active Claude terminal's exact JSONL tail offset into its PTY
-/// shim metadata right before a live-update restart so lines written during the
-/// restart are mirrored into `output_lines` on reattach.
+/// Persist each active Claude terminal's exact JSONL tail offset and live
+/// `ActivitySnapshot` into its PTY shim metadata right before a live-update
+/// restart so lines written during the restart are mirrored and sidebar status
+/// survives seamlessly.
 #[cfg(unix)]
-pub fn save_detach_offsets(ct_map: &ClaudeTerminalMap, app_data_dir: &Path) {
+pub fn save_detach_offsets(
+    ct_map: &ClaudeTerminalMap,
+    activity_store: &crate::activity::ActivityStore,
+    app_data_dir: &Path,
+) {
     let sdir = crate::shim::shim_dir(app_data_dir);
     for entry in ct_map.iter() {
         let handle = entry.value();
@@ -532,6 +544,7 @@ pub fn save_detach_offsets(ct_map: &ClaudeTerminalMap, app_data_dir: &Path) {
         };
         if let Some(cm) = pty_meta.claude_terminal.as_mut() {
             cm.jsonl_offset = Some(handle.jsonl_offset.load(Ordering::SeqCst));
+            cm.activity = activity_store.export_snapshot(&handle.session_id);
             let _ = crate::shim::write_meta(&sdir, &crate::shim::ShimMeta::Pty(pty_meta));
         }
     }

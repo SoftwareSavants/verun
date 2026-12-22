@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
     Unknown,
@@ -13,6 +13,29 @@ pub enum Phase {
     Waiting,
     Failed,
     Ended,
+}
+
+/// Serializable terminal activity state persisted across live-update restarts
+/// so surviving Claude terminals keep their exact sidebar phase (Working /
+/// Waiting / Idle / background counts) instead of resetting to Unknown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivitySnapshot {
+    pub phase: Phase,
+    #[serde(default)]
+    pub pending: BTreeSet<String>,
+    #[serde(default)]
+    pub pending_tool_names: HashMap<String, String>,
+    #[serde(default)]
+    pub native_session: Option<String>,
+    #[serde(default)]
+    pub interrupted: bool,
+    #[serde(default)]
+    pub background: usize,
+    #[serde(default)]
+    pub background_agents: usize,
+    #[serde(default)]
+    pub background_shells: usize,
 }
 
 /// Only these fields cross the observer bridge. No prompts, paths or tool arguments.
@@ -349,6 +372,54 @@ impl ActivityStore {
         store.1.insert(session.into(), activity.clone());
         activity
     }
+    pub fn export_snapshot(&self, session: &str) -> Option<ActivitySnapshot> {
+        let store = self.0.lock().unwrap();
+        let state = store.1.get(session)?;
+        if state.ended {
+            return None;
+        }
+        Some(ActivitySnapshot {
+            phase: state.phase,
+            pending: state.pending.clone(),
+            pending_tool_names: state.pending_tool_names.clone(),
+            native_session: state.native_session.clone(),
+            interrupted: state.interrupted,
+            background: state.background,
+            background_agents: state.background_agents,
+            background_shells: state.background_shells,
+        })
+    }
+    pub fn register_rebound(
+        &self,
+        session: &str,
+        launch: &str,
+        snapshot: Option<ActivitySnapshot>,
+    ) -> Activity {
+        let mut store = self.0.lock().unwrap();
+        store.0 += 1;
+        let mut activity = Activity::new(session, launch);
+        activity.revision = store.0;
+        if let Some(snap) = snapshot {
+            activity.phase = match snap.phase {
+                Phase::Unknown => Phase::Idle,
+                other => other,
+            };
+            activity.pending = snap.pending;
+            activity.pending_tool_names = snap.pending_tool_names;
+            activity.native_session = snap.native_session;
+            activity.interrupted = snap.interrupted;
+            activity.background = snap.background;
+            activity.background_agents = snap.background_agents;
+            activity.background_shells = snap.background_shells;
+        } else {
+            // Upgrading from an older Verun that didn't save ActivitySnapshot:
+            // the hook listener rebound cleanly, so start Idle instead of
+            // marking every surviving terminal "Status unavailable".
+            activity.phase = Phase::Idle;
+        }
+        store.1.insert(session.into(), activity.clone());
+        activity
+    }
     pub fn phase_and_background(&self, session: &str) -> Option<(Phase, usize)> {
         self.0
             .lock()
@@ -480,8 +551,20 @@ fn relay_hook_sync(address: &str, token: &str) {
         return;
     }
     let timeout = std::time::Duration::from_secs(3);
-    let Ok(mut socket) = std::net::TcpStream::connect_timeout(&address, timeout) else {
-        return;
+    // Retry briefly on ConnectionRefused so hooks firing during the 1-2 s
+    // live-update restart window still land once the new Verun rebinds the port.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_500);
+    let mut socket = loop {
+        match std::net::TcpStream::connect_timeout(&address, timeout) {
+            Ok(s) => break s,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(_) => return,
+        }
     };
     let _ = socket.set_write_timeout(Some(timeout));
     let _ = socket.set_read_timeout(Some(timeout));
@@ -505,19 +588,21 @@ pub struct ActivityBridge {
 impl ActivityBridge {
     pub async fn start(app: tauri::AppHandle, session: &str) -> Result<Self, String> {
         let token = uuid::Uuid::new_v4().to_string();
-        Self::start_on(app, session, 0, token).await
+        Self::start_on(app, session, 0, token, None).await
     }
 
     /// Rebind an existing Claude terminal's hook listener after a Verun live
-    /// update restart using the same localhost port and auth token.
+    /// update restart using the same localhost port and auth token, restoring
+    /// its pre-restart activity snapshot when available.
     #[cfg(unix)]
     pub async fn rebind(
         app: tauri::AppHandle,
         session: &str,
         port: u16,
         token: String,
+        snapshot: Option<ActivitySnapshot>,
     ) -> Result<Self, String> {
-        Self::start_on(app, session, port, token).await
+        Self::start_on(app, session, port, token, Some(snapshot)).await
     }
 
     pub fn rebind_info(&self) -> Option<(u16, String)> {
@@ -529,6 +614,7 @@ impl ActivityBridge {
         session: &str,
         port: u16,
         token: String,
+        rebind_snapshot: Option<Option<ActivitySnapshot>>,
     ) -> Result<Self, String> {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -546,7 +632,11 @@ impl ActivityBridge {
         );
         let settings = hook_settings(&command).to_string();
         let store = app.state::<ActivityStore>();
-        publish(&app, Some(store.register(session, &launch)));
+        let initial = match rebind_snapshot {
+            Some(snap) => store.register_rebound(session, &launch, snap),
+            None => store.register(session, &launch),
+        };
+        publish(&app, Some(initial));
         let listener_app = app.clone();
         let listener_session = session.to_owned();
         let listener_launch = launch.clone();
@@ -1015,5 +1105,52 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(state.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn activity_snapshot_round_trips_phase_pending_background_and_native_session() {
+        let store1 = ActivityStore::default();
+        store1.register("s", "l1");
+        store1.update("s", "l1", |s| {
+            s.apply(&event("UserPromptSubmit", ""));
+            s.apply(
+                &serde_json::from_value(json!({
+                    "session_id": "claude-1",
+                    "hook_event_name": "PermissionRequest",
+                    "tool_name": "Bash"
+                }))
+                .unwrap(),
+            );
+        });
+        let snap = store1.export_snapshot("s").expect("snapshot exported");
+        assert_eq!(snap.phase, Phase::Waiting);
+
+        let store2 = ActivityStore::default();
+        let restored = store2.register_rebound("s", "l2", Some(snap));
+        assert_eq!(restored.phase, Phase::Waiting);
+        assert!(!restored.pending.is_empty());
+
+        // Subsequent hook on the same native_session resolves cleanly after restart.
+        let updated = store2
+            .update("s", "l2", |s| {
+                s.apply(
+                    &serde_json::from_value(json!({
+                        "session_id": "claude-1",
+                        "hook_event_name": "PostToolUse",
+                        "tool_use_id": "t1",
+                        "tool_name": "Bash"
+                    }))
+                    .unwrap(),
+                );
+            })
+            .unwrap();
+        assert_eq!(updated.phase, Phase::Working);
+    }
+
+    #[test]
+    fn rebound_terminal_without_saved_snapshot_starts_idle_not_unknown() {
+        let store = ActivityStore::default();
+        let restored = store.register_rebound("s", "l2", None);
+        assert_eq!(restored.phase, Phase::Idle);
     }
 }

@@ -138,6 +138,8 @@ pub struct ClaudeTerminalMeta {
     pub activity_token: Option<String>,
     #[serde(default)]
     pub jsonl_offset: Option<u64>,
+    #[serde(default)]
+    pub activity: Option<crate::activity::ActivitySnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
