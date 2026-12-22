@@ -4,20 +4,27 @@
 //! serde deserialize time. All argument structs use `camelCase` to match
 //! `@verun-cloud/protocol`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::sqlite::SqlitePool;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::accounts::service::resolve_new_session_account;
+use crate::blob;
 use crate::db::{self, DbWriteTx};
 use crate::pty::ActivePtyMap;
 use crate::task::{
     self, ActiveMap, ApprovalResponse, HookPtyMap, PendingApprovalMeta, PendingApprovals,
     PendingControlResponses, SetupInProgress,
 };
+use crate::voice::catalog::Language;
+use crate::voice::runtime::VoiceService;
 
 use super::protocol::{Frame, PhoneCommand};
 
@@ -28,6 +35,90 @@ const MAX_BACKFILL_CHUNK_BYTES: usize = 32 * 1024;
 /// Max serialized JSON bytes for a single `ListTasks` RPC result frame so large
 /// projects never exceed Noise_IK's 65,535-byte transport message limit.
 const MAX_LIST_TASKS_BYTES: usize = 56 * 1024;
+
+/// Max raw bytes per media read/upload chunk (~48 KiB base64 JSON, safely under
+/// Noise_IK's 65,535-byte single-message ceiling).
+const MAX_MEDIA_CHUNK_BYTES: usize = 36 * 1024;
+
+/// Hard cap on a single media/audio transfer (25 MiB).
+const MAX_MEDIA_TOTAL_BYTES: usize = 25 * 1024 * 1024;
+
+/// TTL for abandoned in-flight chunked uploads.
+const UPLOAD_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct UploadBuffer {
+    total_chunks: usize,
+    received: usize,
+    total_bytes: usize,
+    chunks: Vec<Option<Vec<u8>>>,
+    mime_type: String,
+    name: String,
+    updated_at: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+pub struct PendingUploads(Arc<Mutex<HashMap<String, UploadBuffer>>>);
+
+impl PendingUploads {
+    fn push_chunk(
+        &self,
+        upload_id: &str,
+        chunk_index: usize,
+        total_chunks: usize,
+        bytes: Vec<u8>,
+        mime_type: &str,
+        name: &str,
+    ) -> Result<Option<(Vec<u8>, String, String)>, String> {
+        if total_chunks == 0 || chunk_index >= total_chunks {
+            return Err("invalid_chunk_index".to_string());
+        }
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, v| {
+            v.updated_at
+                .is_some_and(|t| now.saturating_duration_since(t) < UPLOAD_TTL)
+        });
+        if !map.contains_key(upload_id) && map.len() >= 32 {
+            return Err("too_many_concurrent_uploads".to_string());
+        }
+        let entry = map
+            .entry(upload_id.to_string())
+            .or_insert_with(|| UploadBuffer {
+                total_chunks,
+                received: 0,
+                total_bytes: 0,
+                chunks: vec![None; total_chunks],
+                mime_type: mime_type.to_string(),
+                name: name.to_string(),
+                updated_at: Some(now),
+            });
+        if entry.total_chunks != total_chunks {
+            return Err("chunk_count_mismatch".to_string());
+        }
+        if entry.total_bytes.saturating_add(bytes.len()) > MAX_MEDIA_TOTAL_BYTES {
+            map.remove(upload_id);
+            return Err("upload_too_large".to_string());
+        }
+        entry.updated_at = Some(now);
+        if entry.chunks[chunk_index].is_none() {
+            entry.received += 1;
+            entry.total_bytes += bytes.len();
+        }
+        entry.chunks[chunk_index] = Some(bytes);
+
+        if entry.received == entry.total_chunks {
+            let done = map.remove(upload_id).expect("entry present");
+            let mut full = Vec::with_capacity(done.total_bytes);
+            for part in done.chunks.into_iter().flatten() {
+                full.extend_from_slice(&part);
+            }
+            Ok(Some((full, done.mime_type, done.name)))
+        } else {
+            Ok(None)
+        }
+    }
+}
 
 fn select_companion_tasks(tasks: Vec<db::Task>, max_bytes: usize) -> Vec<db::Task> {
     let mut out = Vec::new();
@@ -61,6 +152,8 @@ pub struct BridgeDeps {
     pub pty_map: ActivePtyMap,
     pub hook_pty_map: HookPtyMap,
     pub setup_in_progress: SetupInProgress,
+    pub app_data_dir: Option<PathBuf>,
+    pub pending_uploads: PendingUploads,
     pub peer_label: Arc<str>,
 }
 
@@ -104,7 +197,10 @@ struct GetOutputLinesArgs {
 #[serde(rename_all = "camelCase")]
 struct SendMessageArgs {
     session_id: String,
+    #[serde(default)]
     message: String,
+    #[serde(default)]
+    attachments: Vec<task::AttachmentRef>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -113,6 +209,45 @@ struct SendMessageArgs {
     thinking_mode: Option<bool>,
     #[serde(default)]
     fast_mode: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadBlobChunkArgs {
+    upload_id: String,
+    chunk_index: usize,
+    total_chunks: usize,
+    data_b64: String,
+    mime_type: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadBlobChunkArgs {
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    length: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscribeAudioArgs {
+    upload_id: String,
+    chunk_index: usize,
+    total_chunks: usize,
+    data_b64: String,
+    mime_type: String,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +368,19 @@ pub async fn dispatch_call(
                 .collect();
             encode(&ids)
         }
+        PhoneCommand::UploadBlobChunk => {
+            let a: UploadBlobChunkArgs = decode(args)?;
+            upload_blob_chunk(deps, a).await
+        }
+        PhoneCommand::ReadBlobChunk => {
+            let a: ReadBlobChunkArgs = decode(args)?;
+            read_blob_chunk(deps, a).await
+        }
+        PhoneCommand::TranscribeAudio => {
+            let app = app.ok_or_else(|| "headless_unsupported".to_string())?;
+            let a: TranscribeAudioArgs = decode(args)?;
+            transcribe_audio(app, deps, a).await
+        }
     }
 }
 
@@ -255,6 +403,48 @@ async fn send_message(
     let trust_level = crate::policy::TrustLevel::from_str(&trust_str?);
     let repo_path = repo_path?;
 
+    let mut message = a.message;
+    let attachments = if a.attachments.is_empty() {
+        Vec::new()
+    } else {
+        let dir = deps
+            .app_data_dir
+            .as_deref()
+            .ok_or_else(|| "app_data_dir_unavailable".to_string())?;
+        let resolved = task::resolve_attachments(&a.attachments, dir).await?;
+        // Materialize any video attachments to a readable file path so Claude
+        // can inspect/process them (e.g. via ffmpeg) while keeping the ref in
+        // `verun_user_message` for native video rendering on desktop & mobile.
+        let mut video_notes = Vec::new();
+        for att in &resolved {
+            if att.mime_type.starts_with("video/") {
+                let ext = ext_for_mime(&att.mime_type);
+                let media_dir = dir.join("companion-media");
+                tokio::fs::create_dir_all(&media_dir)
+                    .await
+                    .map_err(|e| format!("media_dir_failed: {e}"))?;
+                let file_path = media_dir.join(format!("{}.{ext}", att.hash));
+                if !file_path.exists() {
+                    tokio::fs::write(&file_path, &att.data)
+                        .await
+                        .map_err(|e| format!("media_write_failed: {e}"))?;
+                }
+                video_notes.push(format!(
+                    "[Attached video ({}): {}]",
+                    att.name,
+                    file_path.display()
+                ));
+            }
+        }
+        if !video_notes.is_empty() {
+            if !message.trim().is_empty() {
+                message.push_str("\n\n");
+            }
+            message.push_str(&video_notes.join("\n"));
+        }
+        resolved
+    };
+
     task::send_message(
         app.clone(),
         &deps.db_tx,
@@ -270,9 +460,9 @@ async fn send_message(
             repo_path,
             port_offset: t.port_offset,
             trust_level,
-            message: a.message,
+            message,
             resume_session_id: session.resume_session_id,
-            attachments: Vec::new(),
+            attachments,
             model: a.model,
             plan_mode: a.plan_mode.unwrap_or(false),
             thinking_mode: a.thinking_mode.unwrap_or(false),
@@ -285,6 +475,345 @@ async fn send_message(
         },
     )
     .await
+}
+
+fn ext_for_mime(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/heic" => "heic",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/aac" => "m4a",
+        _ => "bin",
+    }
+}
+
+fn mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "heic" => Some("image/heic"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        _ => None,
+    }
+}
+
+/// Security boundary for `read_blob_chunk` by filesystem path: only permits
+/// reading image/video files whose canonical path lies inside an allowed root.
+fn resolve_allowed_media_path(raw_path: &str, allowed_roots: &[PathBuf]) -> Result<(PathBuf, &'static str), String> {
+    let candidate = Path::new(raw_path);
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or_else(|| "unsupported_media_extension".to_string())?;
+    let mime = mime_for_ext(ext).ok_or_else(|| "unsupported_media_extension".to_string())?;
+    let canon = std::fs::canonicalize(candidate).map_err(|_| "media_not_found".to_string())?;
+    let allowed = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|cr| canon.starts_with(&cr))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return Err("media_path_denied".to_string());
+    }
+    Ok((canon, mime))
+}
+
+async fn upload_blob_chunk(deps: &BridgeDeps, a: UploadBlobChunkArgs) -> Result<Value, String> {
+    let dir = deps
+        .app_data_dir
+        .as_deref()
+        .ok_or_else(|| "app_data_dir_unavailable".to_string())?;
+    let bytes = B64
+        .decode(&a.data_b64)
+        .map_err(|e| format!("invalid_base64: {e}"))?;
+    let default_name = format!("upload.{}", ext_for_mime(&a.mime_type));
+    let name = a.name.as_deref().unwrap_or(&default_name);
+    match deps.pending_uploads.push_chunk(
+        &a.upload_id,
+        a.chunk_index,
+        a.total_chunks,
+        bytes,
+        &a.mime_type,
+        name,
+    )? {
+        Some((full, mime_type, final_name)) => {
+            let blob_ref = blob::write_blob(&deps.pool, dir, &mime_type, &full).await?;
+            let att = task::AttachmentRef {
+                hash: blob_ref.hash,
+                mime_type: blob_ref.mime,
+                name: final_name,
+                size: blob_ref.size,
+            };
+            Ok(serde_json::json!({
+                "done": true,
+                "attachment": att,
+            }))
+        }
+        None => Ok(serde_json::json!({
+            "done": false,
+            "chunkIndex": a.chunk_index,
+        })),
+    }
+}
+
+async fn read_blob_chunk(deps: &BridgeDeps, a: ReadBlobChunkArgs) -> Result<Value, String> {
+    let chunk_len = a
+        .length
+        .unwrap_or(MAX_MEDIA_CHUNK_BYTES)
+        .clamp(1, MAX_MEDIA_CHUNK_BYTES);
+
+    let (bytes, mime_type, name): (Vec<u8>, String, String) = if let Some(hash) = a.hash.as_deref() {
+        let dir = deps
+            .app_data_dir
+            .as_deref()
+            .ok_or_else(|| "app_data_dir_unavailable".to_string())?;
+        let mime: String = sqlx::query_scalar("SELECT mime FROM blobs WHERE hash = ?")
+            .bind(hash)
+            .fetch_optional(&deps.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let data = blob::read_blob_bytes(dir, hash).await?;
+        let name = format!("{}.{}", &hash[..hash.len().min(12)], ext_for_mime(&mime));
+        (data, mime, name)
+    } else if let Some(raw_path) = a.path.as_deref() {
+        let mut roots: Vec<PathBuf> = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
+        if let Some(dir) = &deps.app_data_dir {
+            roots.push(dir.clone());
+        }
+        if let Some(task_id) = a.task_id.as_deref() {
+            if let Ok(Some(t)) = db::get_task(&deps.pool, task_id).await {
+                roots.push(PathBuf::from(&t.worktree_path));
+                if let Ok(repo) = db::get_repo_path_for_task(&deps.pool, task_id).await {
+                    roots.push(PathBuf::from(repo));
+                }
+            }
+        } else if let Ok(projects) = db::list_projects(&deps.pool).await {
+            for p in projects {
+                roots.push(PathBuf::from(p.repo_path));
+            }
+        }
+        let raw_owned = raw_path.to_string();
+        let (canon, mime) = tokio::task::spawn_blocking(move || {
+            // Support relative paths against the task worktree / repo roots.
+            if Path::new(&raw_owned).is_absolute() {
+                resolve_allowed_media_path(&raw_owned, &roots)
+            } else {
+                for r in &roots {
+                    let joined = r.join(&raw_owned);
+                    if let Some(s) = joined.to_str() {
+                        if let Ok(ok) = resolve_allowed_media_path(s, &roots) {
+                            return Ok(ok);
+                        }
+                    }
+                }
+                Err("media_not_found".to_string())
+            }
+        })
+        .await
+        .map_err(|e| format!("media_join_error: {e}"))??;
+
+        let meta = tokio::fs::metadata(&canon)
+            .await
+            .map_err(|e| format!("media_stat_failed: {e}"))?;
+        if meta.len() as usize > MAX_MEDIA_TOTAL_BYTES {
+            return Err("media_too_large".to_string());
+        }
+        let data = tokio::fs::read(&canon)
+            .await
+            .map_err(|e| format!("media_read_failed: {e}"))?;
+        let name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("media")
+            .to_string();
+        (data, mime.to_string(), name)
+    } else {
+        return Err("missing_hash_or_path".to_string());
+    };
+
+    let total_size = bytes.len();
+    let start = a.offset.min(total_size);
+    let end = (start + chunk_len).min(total_size);
+    let slice = &bytes[start..end];
+    Ok(serde_json::json!({
+        "dataB64": B64.encode(slice),
+        "mimeType": mime_type,
+        "totalSize": total_size,
+        "offset": start,
+        "eof": end >= total_size,
+        "name": name,
+    }))
+}
+
+/// Parse a 16-bit PCM RIFF/WAVE buffer into 16 kHz mono `f32` samples in `[-1.0, 1.0]`.
+fn decode_wav_to_16k_f32(wav: &[u8]) -> Result<Vec<f32>, String> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err("invalid_wav_header".to_string());
+    }
+    let mut pos = 12usize;
+    let mut channels: u16 = 1;
+    let mut sample_rate: u32 = 16_000;
+    let mut bits_per_sample: u16 = 16;
+    let mut audio_format: u16 = 1;
+    let mut pcm_data: Option<&[u8]> = None;
+
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]])
+            as usize;
+        pos += 8;
+        if pos + size > wav.len() {
+            break;
+        }
+        if id == b"fmt " && size >= 16 {
+            audio_format = u16::from_le_bytes([wav[pos], wav[pos + 1]]);
+            channels = u16::from_le_bytes([wav[pos + 2], wav[pos + 3]]).max(1);
+            sample_rate =
+                u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]])
+                    .max(1);
+            bits_per_sample = u16::from_le_bytes([wav[pos + 14], wav[pos + 15]]);
+        } else if id == b"data" {
+            pcm_data = Some(&wav[pos..pos + size]);
+            break;
+        }
+        // Chunks are word-aligned (padded to even byte count).
+        pos += size + (size % 2);
+    }
+
+    let raw = pcm_data.ok_or_else(|| "wav_missing_data_chunk".to_string())?;
+    if audio_format != 1 || bits_per_sample != 16 {
+        return Err(format!(
+            "unsupported_wav_format: fmt={audio_format} bits={bits_per_sample}"
+        ));
+    }
+
+    let frame_bytes = (channels as usize) * 2;
+    let frame_count = raw.len() / frame_bytes;
+    let mut mono = Vec::with_capacity(frame_count);
+    for f in 0..frame_count {
+        let mut acc = 0.0f32;
+        for c in 0..(channels as usize) {
+            let off = f * frame_bytes + c * 2;
+            let s = i16::from_le_bytes([raw[off], raw[off + 1]]);
+            acc += (s as f32) / 32768.0;
+        }
+        mono.push(acc / (channels as f32));
+    }
+
+    if sample_rate == 16_000 || mono.is_empty() {
+        return Ok(mono);
+    }
+
+    // Linear resample to 16 kHz for Whisper.
+    let ratio = (sample_rate as f64) / 16_000.0;
+    let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut resampled = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src = (i as f64) * ratio;
+        let idx = (src.floor() as usize).min(mono.len() - 1);
+        let next = (idx + 1).min(mono.len() - 1);
+        let frac = (src - src.floor()) as f32;
+        resampled.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
+    }
+    Ok(resampled)
+}
+
+async fn decode_audio_to_16k_f32(bytes: &[u8], mime_type: &str) -> Result<Vec<f32>, String> {
+    if mime_type.contains("wav") || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF") {
+        let owned = bytes.to_vec();
+        return tokio::task::spawn_blocking(move || decode_wav_to_16k_f32(&owned))
+            .await
+            .map_err(|e| format!("wav_decode_join: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ext = ext_for_mime(mime_type);
+        let id = uuid::Uuid::new_v4();
+        let in_path = std::env::temp_dir().join(format!("verun-voice-in-{id}.{ext}"));
+        let out_path = std::env::temp_dir().join(format!("verun-voice-out-{id}.wav"));
+        tokio::fs::write(&in_path, bytes)
+            .await
+            .map_err(|e| format!("audio_tmp_write: {e}"))?;
+        let status = tokio::process::Command::new("/usr/bin/afconvert")
+            .arg("-f")
+            .arg("WAVE")
+            .arg("-d")
+            .arg("LEI16@16000")
+            .arg("-c")
+            .arg("1")
+            .arg(&in_path)
+            .arg(&out_path)
+            .output()
+            .await
+            .map_err(|e| format!("afconvert_spawn: {e}"))?;
+        let _ = tokio::fs::remove_file(&in_path).await;
+        if !status.status.success() {
+            let _ = tokio::fs::remove_file(&out_path).await;
+            return Err(format!(
+                "afconvert_failed: {}",
+                String::from_utf8_lossy(&status.stderr).trim()
+            ));
+        }
+        let wav_bytes = tokio::fs::read(&out_path)
+            .await
+            .map_err(|e| format!("afconvert_read: {e}"))?;
+        let _ = tokio::fs::remove_file(&out_path).await;
+        tokio::task::spawn_blocking(move || decode_wav_to_16k_f32(&wav_bytes))
+            .await
+            .map_err(|e| format!("wav_decode_join: {e}"))?
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(format!("unsupported_audio_mime: {mime_type}"))
+    }
+}
+
+async fn transcribe_audio(
+    app: &AppHandle,
+    deps: &BridgeDeps,
+    a: TranscribeAudioArgs,
+) -> Result<Value, String> {
+    let bytes = B64
+        .decode(&a.data_b64)
+        .map_err(|e| format!("invalid_base64: {e}"))?;
+    let complete = deps.pending_uploads.push_chunk(
+        &a.upload_id,
+        a.chunk_index,
+        a.total_chunks,
+        bytes,
+        &a.mime_type,
+        "voice",
+    )?;
+    let Some((full, mime_type, _)) = complete else {
+        return Ok(serde_json::json!({
+            "done": false,
+            "chunkIndex": a.chunk_index,
+        }));
+    };
+
+    let voice = app
+        .try_state::<VoiceService>()
+        .ok_or_else(|| "voice_unsupported".to_string())?;
+    let samples = decode_audio_to_16k_f32(&full, &mime_type).await?;
+    let lang = a.language.as_deref().and_then(Language::from_code);
+    let text = voice.transcribe_samples(samples, lang).await?;
+    Ok(serde_json::json!({
+        "done": true,
+        "text": text,
+    }))
 }
 
 fn respond_to_approval(deps: &BridgeDeps, a: RespondToApprovalArgs) -> Result<(), String> {
@@ -367,6 +896,7 @@ async fn create_task(
             SendMessageArgs {
                 session_id: session.id.clone(),
                 message: prompt.to_string(),
+                attachments: Vec::new(),
                 model: None,
                 plan_mode: None,
                 thinking_mode: None,
@@ -476,6 +1006,11 @@ fn normalize_output_item(item: Value) -> Value {
             if let Some(ts) = obj.get("timestamp").and_then(|v| v.as_i64()) {
                 out["timestamp"] = Value::Number(ts.into());
             }
+            if let Some(atts) = obj.get("attachments").and_then(|v| v.as_array()) {
+                if !atts.is_empty() {
+                    out["attachments"] = Value::Array(atts.clone());
+                }
+            }
             out
         }
         Some("raw") => serde_json::json!({
@@ -505,12 +1040,21 @@ pub fn parse_output_lines_to_items(lines: &[db::OutputLine]) -> Vec<Value> {
                         .get("text")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if !text.is_empty() {
-                        items.push(serde_json::json!({
+                    let atts = parsed
+                        .get("attachments")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| !a.is_empty())
+                        .cloned();
+                    if !text.is_empty() || atts.is_some() {
+                        let mut item = serde_json::json!({
                             "kind": "userMessage",
                             "text": text,
                             "timestamp": row.emitted_at,
-                        }));
+                        });
+                        if let Some(atts) = atts {
+                            item["attachments"] = Value::Array(atts);
+                        }
+                        items.push(item);
                     }
                     continue;
                 }
@@ -760,5 +1304,93 @@ mod tests {
         assert!(filtered.len() >= 1 && filtered.len() < 3);
         let bytes = serde_json::to_vec(&filtered).unwrap().len();
         assert!(bytes <= 900);
+    }
+
+    #[test]
+    fn parse_verun_user_message_preserves_attachments_even_without_text() {
+        let lines = vec![db::OutputLine {
+            id: 1,
+            session_id: "s1".into(),
+            line: serde_json::json!({
+                "type": "verun_user_message",
+                "text": "",
+                "attachments": [
+                    { "hash": "abc123", "mimeType": "image/png", "name": "shot.png", "size": 42 }
+                ]
+            })
+            .to_string(),
+            emitted_at: 999,
+        }];
+        let items = parse_output_lines_to_items(&lines);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["kind"], "userMessage");
+        let atts = items[0]["attachments"].as_array().expect("attachments array");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0]["hash"], "abc123");
+        assert_eq!(atts[0]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn decode_wav_pcm16_converts_mono_16khz_to_f32() {
+        // Minimal 44-byte RIFF/WAVE header + 4 PCM16 samples: [0, 16384, -16384, 32767]
+        let samples_i16: [i16; 4] = [0, 16384, -16384, 32767];
+        let data_len = (samples_i16.len() * 2) as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16000u32.to_le_bytes()); // 16kHz
+        wav.extend_from_slice(&32000u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples_i16 {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let out = decode_wav_to_16k_f32(&wav).unwrap();
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 0.0).abs() < 1e-4);
+        assert!((out[1] - 0.5).abs() < 1e-4);
+        assert!((out[2] + 0.5).abs() < 1e-4);
+        assert!((out[3] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn media_path_guard_allows_only_media_extensions_inside_allowed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("screen.png");
+        let txt = dir.path().join("secret.env");
+        std::fs::write(&img, b"png").unwrap();
+        std::fs::write(&txt, b"KEY=1").unwrap();
+
+        assert!(resolve_allowed_media_path(img.to_str().unwrap(), &[dir.path().to_path_buf()]).is_ok());
+        assert!(resolve_allowed_media_path(txt.to_str().unwrap(), &[dir.path().to_path_buf()]).is_err());
+        assert!(resolve_allowed_media_path("/etc/passwd", &[dir.path().to_path_buf()]).is_err());
+    }
+
+    #[test]
+    fn pending_uploads_reassembles_chunks_and_rejects_oversized() {
+        let uploads = PendingUploads::default();
+        let part1 = uploads
+            .push_chunk("u1", 0, 2, b"hello ".to_vec(), "image/png", "a.png")
+            .unwrap();
+        assert!(part1.is_none());
+        let done = uploads
+            .push_chunk("u1", 1, 2, b"world".to_vec(), "image/png", "a.png")
+            .unwrap()
+            .expect("completed upload");
+        assert_eq!(done.0, b"hello world");
+        assert_eq!(done.1, "image/png");
+        assert_eq!(done.2, "a.png");
+
+        let huge = vec![0u8; MAX_MEDIA_TOTAL_BYTES + 1];
+        assert!(uploads
+            .push_chunk("u2", 0, 1, huge, "video/mp4", "big.mp4")
+            .is_err());
     }
 }

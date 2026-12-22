@@ -320,6 +320,28 @@ impl VoiceService {
         rt.changed()
     }
 
+    /// Transcribe 16 kHz mono f32 PCM audio (e.g. recorded on the iOS companion)
+    /// using the local Whisper engine.
+    pub async fn transcribe_samples(
+        &self,
+        samples: Vec<f32>,
+        language: Option<Language>,
+    ) -> Result<String, String> {
+        let Some(rt) = &self.0 else {
+            return Err("voice_unsupported".to_string());
+        };
+        let rx = rt.core.transcribe_raw(samples, language).map_err(|e| match e {
+            VoiceError::ModelMissing => "voice_model_not_installed".to_string(),
+            other => format!("voice_error: {other:?}"),
+        })?;
+        match rx.await {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(VoiceError::ModelMissing)) => Err("voice_model_not_installed".to_string()),
+            Ok(Err(e)) => Err(format!("voice_error: {e:?}")),
+            Err(_) => Err("voice_worker_dropped".to_string()),
+        }
+    }
+
     pub fn set_global_enabled(&self, enabled: bool) -> VoiceStatus {
         let Some(rt) = &self.0 else { return unsupported_status() };
         rt.core.set_global_enabled(enabled);

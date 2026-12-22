@@ -20,6 +20,9 @@ pub enum PhoneCommand {
     AbortMessage,
     GetPendingApprovals,
     GetActiveSessions,
+    UploadBlobChunk,
+    ReadBlobChunk,
+    TranscribeAudio,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
