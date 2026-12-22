@@ -10,7 +10,7 @@ import type { TaskStatusKind } from '../lib/taskBoard'
 const ICONS: Record<TaskStatusKind, { icon: Component<{ size?: number; class?: string; 'stroke-width'?: number }>; color: string; spin?: boolean; fill?: string }> = {
   input: { icon: MessageCircleQuestion, color: 'text-status-waiting' },
   failed: { icon: TriangleAlert, color: 'text-status-error' },
-  conflicts: { icon: GitMergeConflict, color: 'text-status-error' },
+  conflicts: { icon: GitMergeConflict, color: 'text-status-waiting' },
   'ci-failed': { icon: CircleX, color: 'text-status-error' },
   running: { icon: LoaderCircle, color: 'text-status-running', spin: true },
   busy: { icon: LoaderCircle, color: 'text-text-dim', spin: true },

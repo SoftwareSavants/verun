@@ -47,7 +47,6 @@ export function taskBoardState(activity: BoardActivity): TaskStatus {
   if (activity.archived) return { column: 'archived', kind: 'archived', label: 'Archived' }
   if (activity.approval) return { column: 'attention', kind: 'input', label: 'Needs input' }
   if (activity.error) return { column: 'attention', kind: 'failed', label: 'Error' }
-  if (activity.conflicts) return { column: 'attention', kind: 'conflicts', label: 'Merge conflicts' }
   if (activity.failedChecks) return { column: 'attention', kind: 'ci-failed', label: 'CI failing' }
   if (activity.archiving) return { column: 'running', kind: 'busy', label: 'Archiving' }
   if (activity.creating) return { column: 'running', kind: 'busy', label: 'Setting up' }
@@ -55,6 +54,7 @@ export function taskBoardState(activity: BoardActivity): TaskStatus {
   if (activity.background) return { column: 'idle', kind: 'background', label: backgroundLabel(activity.backgroundWork) }
   if (activity.unknown) return { column: 'unknown', kind: 'unknown', label: 'Status unavailable' }
   if (activity.merged) return { column: 'done', kind: 'merged', label: 'PR merged' }
+  if (activity.conflicts) return { column: 'review', kind: 'conflicts', label: 'Merge conflicts' }
   if (activity.prOpen) return { column: 'review', kind: 'pr-open', label: 'PR open' }
   return { column: 'idle', kind: 'idle', label: 'Idle' }
 }
@@ -77,11 +77,11 @@ export const BOARD_COLUMNS: { id: BoardColumn; name: string; empty: string }[] =
 export const STATUS_GUIDE: { kind: TaskStatusKind; name: string; meaning: string }[] = [
   { kind: 'input', name: 'Needs input', meaning: 'Claude is waiting on an approval or an answer from you.' },
   { kind: 'failed', name: 'Error', meaning: 'The session or its setup failed.' },
-  { kind: 'conflicts', name: 'Merge conflicts', meaning: 'The open PR conflicts with its base branch.' },
   { kind: 'ci-failed', name: 'CI failing', meaning: 'Checks on the open PR failed.' },
   { kind: 'running', name: 'Running', meaning: 'Claude is working on a turn.' },
   { kind: 'background', name: 'Your turn, work still running', meaning: 'Subagents, shells or watchers Claude started are still going. Hover a task to see which.' },
   { kind: 'idle', name: 'Idle', meaning: 'Claude finished and nothing is running.' },
+  { kind: 'conflicts', name: 'Merge conflicts', meaning: 'The open PR conflicts with its base branch.' },
   { kind: 'pr-open', name: 'PR open', meaning: 'Waiting on review.' },
   { kind: 'merged', name: 'PR merged', meaning: 'Done.' },
   { kind: 'unknown', name: 'Status unavailable', meaning: "Claude's state can't be read, so check the task." },

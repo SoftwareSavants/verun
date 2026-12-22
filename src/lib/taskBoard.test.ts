@@ -14,7 +14,9 @@ test('idle is not done: idle, in-review and merged tasks land in separate column
   expect(taskBoardState({ running: true, prOpen: true }).column).toBe('running')
   expect(taskBoardState({ creating: true }).label).toBe('Setting up')
   expect(taskBoardState({ error: true }).column).toBe('attention')
-  expect(taskBoardState({ conflicts: true }).label).toBe('Merge conflicts')
+  expect(taskBoardState({ conflicts: true })).toEqual({ column: 'review', kind: 'conflicts', label: 'Merge conflicts' })
+  expect(taskBoardState({ conflicts: true, running: true }).column).toBe('running')
+  expect(taskBoardState({ conflicts: true, background: true }).kind).toBe('background')
 })
 test('every state carries a distinct icon kind so status never relies on color alone', () => {
   expect(taskBoardState({ approval: true }).kind).toBe('input')
