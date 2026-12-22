@@ -6,12 +6,12 @@ on:
 
 jobs:
   check-version:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
 
@@ -36,7 +36,7 @@ jobs:
   build-macos-arm:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -60,8 +60,11 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
         run: |
-          mkdir -p $HOME/private_keys
-          echo "$APPLE_API_KEY" > $HOME/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8
+          mkdir -p "$HOME/private_keys"
+          KEY_PATH="$HOME/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8"
+          echo "$APPLE_API_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -87,7 +90,6 @@ jobs:
           APPLE_SIGNING_IDENTITY: "Developer ID Application: Software Savants LLC (5Y6UKMM68W)"
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_PATH: /Users/runner/private_keys/AuthKey_${{ secrets.APPLE_API_KEY_ID }}.p8
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm tauri build --target aarch64-apple-darwin
@@ -112,7 +114,7 @@ jobs:
   build-macos-intel:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: macos-15-intel
+    runs-on: blacksmith-6vcpu-macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -136,8 +138,11 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
         run: |
-          mkdir -p $HOME/private_keys
-          echo "$APPLE_API_KEY" > $HOME/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8
+          mkdir -p "$HOME/private_keys"
+          KEY_PATH="$HOME/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8"
+          echo "$APPLE_API_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -163,10 +168,29 @@ jobs:
           APPLE_SIGNING_IDENTITY: "Developer ID Application: Software Savants LLC (5Y6UKMM68W)"
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_PATH: /Users/runner/private_keys/AuthKey_${{ secrets.APPLE_API_KEY_ID }}.p8
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm tauri build --target x86_64-apple-darwin
+        run: |
+          # tauri-plugin-notifications runs `swift build` without --arch and links
+          # `macos/.build/release`. Shim `swift build` on ARM hosts so it compiles
+          # x86_64 and points `.build/release` at the x86_64 output.
+          X64_SHIM_DIR="$RUNNER_TEMP/x64-bin"
+          mkdir -p "$X64_SHIM_DIR"
+          cat > "$X64_SHIM_DIR/swift" <<'EOF'
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "build" ]; then
+            shift
+            /usr/bin/swift build --arch x86_64 "$@"
+            status=$?
+            if [ "$status" -eq 0 ] && [ -d ".build/x86_64-apple-macosx/release" ]; then
+              ln -sfn x86_64-apple-macosx/release .build/release
+            fi
+            exit "$status"
+          fi
+          exec /usr/bin/swift "$@"
+          EOF
+          chmod +x "$X64_SHIM_DIR/swift"
+          PATH="$X64_SHIM_DIR:$PATH" pnpm tauri build --target x86_64-apple-darwin
 
       - name: Clean DMG
         run: bash scripts/clean-dmg.sh src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
@@ -188,7 +212,7 @@ jobs:
   build-windows:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: windows-latest
+    runs-on: blacksmith-4vcpu-windows-2025
     steps:
       - uses: actions/checkout@v4
 
@@ -230,9 +254,9 @@ jobs:
   build-linux:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - name: Install system dependencies
         run: |
@@ -276,11 +300,11 @@ jobs:
 
   release:
     needs: [check-version, build-macos-arm, build-macos-intel, build-windows, build-linux]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
