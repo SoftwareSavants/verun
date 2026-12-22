@@ -25,13 +25,16 @@ vi.mock('../lib/ipc', () => ({
   closeSession: vi.fn().mockResolvedValue(undefined),
   reopenSession: vi.fn(),
   sendMessage: vi.fn(),
+  respondToApproval: vi.fn().mockResolvedValue(undefined),
+  getPendingApprovals: vi.fn().mockResolvedValue([]),
+  getActiveSessions: vi.fn().mockResolvedValue([]),
 }))
 
 vi.mock('../lib/notifications', () => ({
   notify: vi.fn(),
 }))
 
-import { sessions, setSessions, outputItems, setOutputItems, sessionsForTask, sessionById, initSessionListeners, initSessionWindowFocusRefresh, loadSessions, loadOutputLines, loadOlderOutputLines, hasMoreOutputLines, clearOutputItems, closeSession, createSession, handOffSession, isHandoffSession, reopenSession, sendMessage, clearSessionContextsForTask, sessionCosts, setSessionCosts, sessionTokens, setSessionTokens, rateLimitFor, setRateLimitByAccount, INITIAL_OUTPUT_LINES_LIMIT, OLDER_OUTPUT_PAGE_SIZE } from './sessions'
+import { sessions, setSessions, outputItems, setOutputItems, pendingApprovals, setPendingApprovals, approveToolUse, answerQuestion, sessionsForTask, sessionById, initSessionListeners, initSessionWindowFocusRefresh, loadSessions, loadOutputLines, loadOlderOutputLines, hasMoreOutputLines, clearOutputItems, closeSession, createSession, handOffSession, isHandoffSession, reopenSession, sendMessage, clearSessionContextsForTask, sessionCosts, setSessionCosts, sessionTokens, setSessionTokens, rateLimitFor, setRateLimitByAccount, INITIAL_OUTPUT_LINES_LIMIT, OLDER_OUTPUT_PAGE_SIZE } from './sessions'
 import * as ipc from '../lib/ipc'
 import { toasts, setToasts } from './ui'
 import { setPlanFilePathForSession, planFilePathForSession, sessionContexts, setSessionContexts } from './sessionContext'
@@ -892,5 +895,74 @@ describe('non-image attachments in user messages', () => {
     const item = outputItems['s-send'].find(i => i.kind === 'userMessage') as Extract<OutputItem, { kind: 'userMessage' }>
     expect(item.files).toEqual([file])
     expect(item.images).toBeUndefined()
+  })
+})
+
+describe('pending approval sync and deduplication', () => {
+  beforeAll(async () => {
+    await initSessionListeners()
+  })
+
+  beforeEach(() => {
+    setSessions([])
+    setPendingApprovals(produce(store => {
+      for (const k of Object.keys(store)) delete store[k]
+    }))
+    vi.mocked(ipc.respondToApproval).mockReset()
+    vi.mocked(ipc.respondToApproval).mockResolvedValue(undefined)
+    vi.mocked(ipc.getPendingApprovals).mockReset()
+    vi.mocked(ipc.getPendingApprovals).mockResolvedValue([])
+    vi.mocked(ipc.getActiveSessions).mockReset()
+    vi.mocked(ipc.getActiveSessions).mockResolvedValue([])
+  })
+
+  test('deduplicates repeated tool-approval-request events with the same requestId', () => {
+    const fire = listenCallbacks.get('tool-approval-request')!
+    const req = { requestId: 'req-dup', sessionId: 's-dup', toolName: 'AskUserQuestion', toolInput: {} }
+    fire({ payload: req })
+    fire({ payload: req })
+    expect(pendingApprovals['s-dup']).toHaveLength(1)
+  })
+
+  test('clears pendingApprovals when tool-approval-resolved fires from another window or companion', () => {
+    const fireReq = listenCallbacks.get('tool-approval-request')!
+    fireReq({ payload: { requestId: 'req-remote', sessionId: 's-remote', toolName: 'AskUserQuestion', toolInput: {} } })
+    expect(pendingApprovals['s-remote']).toHaveLength(1)
+
+    const fireResolved = listenCallbacks.get('tool-approval-resolved')
+    expect(fireResolved).toBeTypeOf('function')
+    fireResolved!({ payload: { requestId: 'req-remote', sessionId: 's-remote' } })
+    expect(pendingApprovals['s-remote']).toBeUndefined()
+  })
+
+  test('clears stale local approval if respondToApproval reports it is already resolved', async () => {
+    setPendingApprovals('s-stale-app', [
+      { requestId: 'req-gone', sessionId: 's-stale-app', toolName: 'AskUserQuestion', toolInput: {} },
+    ])
+    vi.mocked(ipc.respondToApproval).mockRejectedValueOnce(new Error('No pending approval with id req-gone'))
+    await answerQuestion('req-gone', 's-stale-app', { q: 'yes' }, { questions: [] })
+    expect(pendingApprovals['s-stale-app']).toBeUndefined()
+
+    setPendingApprovals('s-stale-tool', [
+      { requestId: 'req-gone-2', sessionId: 's-stale-tool', toolName: 'Bash', toolInput: {} },
+    ])
+    vi.mocked(ipc.respondToApproval).mockRejectedValueOnce(new Error('No pending approval with id req-gone-2'))
+    await approveToolUse('req-gone-2', 's-stale-tool')
+    expect(pendingApprovals['s-stale-tool']).toBeUndefined()
+  })
+
+  test('window focus refresh drops stale pendingApprovals absent from backend', async () => {
+    initSessionWindowFocusRefresh()
+    setSessions([makeSession({ id: 's-focus', taskId: 't-focus' })])
+    setPendingApprovals('s-focus', [
+      { requestId: 'req-stale', sessionId: 's-focus', toolName: 'AskUserQuestion', toolInput: {} },
+    ])
+    vi.mocked(ipc.listSessions).mockResolvedValue([makeSession({ id: 's-focus', taskId: 't-focus', status: 'running' })])
+    vi.mocked(ipc.getPendingApprovals).mockResolvedValue([])
+
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await new Promise(r => setTimeout(r, 0))
+    expect(pendingApprovals['s-focus']).toBeUndefined()
   })
 })

@@ -300,7 +300,8 @@ pub async fn dispatch_call(
         }
         PhoneCommand::ListSessions => {
             let a: ListSessionsArgs = decode(args)?;
-            let sessions = db::list_sessions_for_task(&deps.pool, &a.task_id).await?;
+            let mut sessions = db::list_sessions_for_task(&deps.pool, &a.task_id).await?;
+            task::reconcile_listed_sessions(&deps.active, &deps.db_tx, &mut sessions);
             encode(&sessions)
         }
         PhoneCommand::GetSession => {
@@ -321,7 +322,7 @@ pub async fn dispatch_call(
         }
         PhoneCommand::RespondToApproval => {
             let a: RespondToApprovalArgs = decode(args)?;
-            respond_to_approval(deps, a)?;
+            respond_to_approval(app, deps, a)?;
             Ok(serde_json::json!({ "ok": true }))
         }
         PhoneCommand::CreateTask => {
@@ -816,16 +817,33 @@ async fn transcribe_audio(
     }))
 }
 
-fn respond_to_approval(deps: &BridgeDeps, a: RespondToApprovalArgs) -> Result<(), String> {
+fn respond_to_approval(
+    app: Option<&AppHandle>,
+    deps: &BridgeDeps,
+    a: RespondToApprovalArgs,
+) -> Result<(), String> {
     let (_, tx) = deps
         .pending_approvals
         .remove(&a.request_id)
         .ok_or_else(|| format!("no_pending_approval: {}", a.request_id))?;
+    let session_id = deps
+        .pending_approval_meta
+        .remove(&a.request_id)
+        .map(|(_, entry)| entry.session_id);
     let _ = tx.send(ApprovalResponse {
         behavior: a.behavior,
         updated_input: a.updated_input,
         message: a.message,
     });
+    if let (Some(app), Some(session_id)) = (app, session_id) {
+        let _ = app.emit(
+            "tool-approval-resolved",
+            crate::stream::ToolApprovalResolvedEvent {
+                request_id: a.request_id,
+                session_id,
+            },
+        );
+    }
     Ok(())
 }
 

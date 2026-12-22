@@ -1375,18 +1375,32 @@ pub async fn get_active_sessions(active: State<'_, ActiveMap>) -> Result<Vec<Str
 /// For AskUserQuestion, pass `updated_input` with the original questions + answers map.
 #[tauri::command]
 pub async fn respond_to_approval(
+    app: AppHandle,
     pending: State<'_, PendingApprovals>,
+    pending_meta: State<'_, PendingApprovalMeta>,
     request_id: String,
     behavior: String,
     updated_input: Option<serde_json::Value>,
     message: Option<String>,
 ) -> Result<(), String> {
     if let Some((_, tx)) = pending.remove(&request_id) {
+        let session_id = pending_meta
+            .remove(&request_id)
+            .map(|(_, entry)| entry.session_id);
         let _ = tx.send(ApprovalResponse {
             behavior,
             updated_input,
             message,
         });
+        if let Some(session_id) = session_id {
+            let _ = app.emit(
+                "tool-approval-resolved",
+                crate::stream::ToolApprovalResolvedEvent {
+                    request_id,
+                    session_id,
+                },
+            );
+        }
         Ok(())
     } else {
         Err(format!("No pending approval with id {request_id}"))
@@ -1407,9 +1421,13 @@ pub async fn get_pending_approvals(
 #[tauri::command]
 pub async fn list_sessions(
     pool: State<'_, SqlitePool>,
+    active: State<'_, ActiveMap>,
+    db_tx: State<'_, DbWriteTx>,
     task_id: String,
 ) -> Result<Vec<Session>, String> {
-    db::list_sessions_for_task(pool.inner(), &task_id).await
+    let mut sessions = db::list_sessions_for_task(pool.inner(), &task_id).await?;
+    task::reconcile_listed_sessions(active.inner(), db_tx.inner(), &mut sessions);
+    Ok(sessions)
 }
 
 /// When each task was last active, for ordering tasks by recency.

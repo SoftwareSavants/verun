@@ -133,6 +133,25 @@ pub async fn open_claude_terminal(
     }
 
     let validated = validate_session_for_terminal(pool, &session_id).await?;
+    // Terminal activity is tracked exclusively by ActivityBridge/ActivityStore;
+    // clear any stale chat DB status ("running"/"background") so it cannot
+    // override the terminal's live phase in the sidebar.
+    if matches!(validated.status.as_str(), "running" | "background") {
+        let _ = db_tx
+            .send(DbWrite::UpdateSessionStatus {
+                id: session_id.clone(),
+                status: "idle".to_string(),
+            })
+            .await;
+        let _ = app.emit(
+            "session-status",
+            stream::SessionStatusEvent {
+                session_id: session_id.clone(),
+                status: "idle".to_string(),
+                error: None,
+            },
+        );
+    }
     let task = validated.task;
     let resume_id_opt = validated.resume_id;
     let model = validated.model;
@@ -373,11 +392,29 @@ pub async fn reattach_claude_terminal(
 ) -> Result<(), String> {
     let session_id = meta.session_id.clone();
     // Fetch the latest resume_session_id from DB in case a fresh terminal
-    // discovered its UUID after initial spawn.
-    let db_resume_id = db::get_session(pool, &session_id)
-        .await
-        .ok()
-        .flatten()
+    // discovered its UUID after initial spawn. Also clear any stale chat DB
+    // status so ActivityStore owns liveness while the terminal is attached.
+    let db_session = db::get_session(pool, &session_id).await.ok().flatten();
+    if db_session
+        .as_ref()
+        .is_some_and(|s| matches!(s.status.as_str(), "running" | "background"))
+    {
+        let _ = db_tx
+            .send(DbWrite::UpdateSessionStatus {
+                id: session_id.clone(),
+                status: "idle".to_string(),
+            })
+            .await;
+        let _ = app.emit(
+            "session-status",
+            stream::SessionStatusEvent {
+                session_id: session_id.clone(),
+                status: "idle".to_string(),
+                error: None,
+            },
+        );
+    }
+    let db_resume_id = db_session
         .and_then(|s| s.resume_session_id)
         .filter(|s| !s.is_empty());
     let resume_id = db_resume_id.or(meta.resume_id.filter(|s| !s.is_empty()));
@@ -531,6 +568,8 @@ pub(crate) struct ValidatedTerminalSession {
     /// The session's account (`None`: Default). Decides which Claude home the
     /// terminal reads and writes and which env it runs with.
     pub account_id: Option<String>,
+    /// Current persisted DB status (cleared to idle if stale on terminal open).
+    pub status: String,
 }
 
 /// Look up the session, ensure it's a Claude session, and return the task
@@ -561,6 +600,7 @@ pub(crate) async fn validate_session_for_terminal(
         resume_id: session.resume_session_id.clone(),
         model: session.model.clone(),
         account_id: session.account_id.clone(),
+        status: session.status,
     })
 }
 

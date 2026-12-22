@@ -103,6 +103,8 @@ pub struct Activity {
     /// Claude finished: notifications stay quiet for it.
     pub interrupted: bool,
     #[serde(skip)]
+    pending_tool_names: HashMap<String, String>,
+    #[serde(skip)]
     native_session: Option<String>,
     #[serde(skip)]
     awaiting_start: bool,
@@ -129,6 +131,7 @@ impl Activity {
             source: "hooks",
             harness: "claude",
             pending: BTreeSet::new(),
+            pending_tool_names: HashMap::new(),
             interrupted: false,
             native_session: None,
             awaiting_start: false,
@@ -143,6 +146,10 @@ impl Activity {
         self.background = bg.total();
         self.background_agents = bg.agents;
         self.background_shells = bg.shells;
+    }
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_tool_names.clear();
     }
     fn apply(&mut self, event: &HookEvent) {
         // A subagent finishing is the one subagent event that matters to the
@@ -164,6 +171,21 @@ impl Activity {
             }
             self.awaiting_start = false;
         }
+        // A main-agent SessionStart on this PTY's private localhost bridge can
+        // rebind to a new native session id (e.g. /compact, /resume, /fork)
+        // even when Claude didn't fire a preceding SessionEnd.
+        if event.hook_event_name == "SessionStart" {
+            let switched = self
+                .native_session
+                .as_deref()
+                .is_some_and(|id| id != event.session_id);
+            self.native_session = Some(event.session_id.clone());
+            if switched || self.phase == Phase::Unknown {
+                self.clear_pending();
+                self.phase = Phase::Idle;
+            }
+            return;
+        }
         if let Some(id) = &self.native_session {
             if id != &event.session_id {
                 return;
@@ -176,30 +198,49 @@ impl Activity {
             .as_deref()
             .filter(|id| !id.is_empty())
             .map(|id| format!("tool:{id}"));
+        let tool_name = event
+            .tool_name
+            .as_deref()
+            .filter(|name| !name.is_empty());
         let elicitation = event
             .elicitation_id
             .as_deref()
+            .filter(|id| !id.is_empty())
             .map(|id| format!("input:{id}"));
         match event.hook_event_name.as_str() {
-            "SessionStart" if self.phase == Phase::Unknown => self.phase = Phase::Idle,
             "UserPromptSubmit" => {
-                self.pending.clear();
+                self.clear_pending();
                 self.phase = Phase::Working;
             }
-            "PermissionRequest" | "Elicitation" => {
-                self.pending.insert(
-                    tool.or(elicitation)
-                        .unwrap_or_else(|| "unidentified".into()),
-                );
+            "PermissionRequest" => {
+                if let Some(id) = tool {
+                    if let Some(name) = tool_name {
+                        self.pending_tool_names.insert(id.clone(), name.into());
+                    }
+                    self.pending.insert(id);
+                } else if let Some(name) = tool_name {
+                    // AskUserQuestion / ExitPlanMode already registered a tool:<id>
+                    // wait in PreToolUse; don't add a duplicate anonymous wait.
+                    if !self.pending_tool_names.values().any(|n| n == name) {
+                        self.pending.insert(format!("perm:{name}"));
+                    }
+                } else {
+                    self.pending.insert("unidentified".into());
+                }
+                self.phase = Phase::Waiting;
+            }
+            "Elicitation" => {
+                self.pending
+                    .insert(elicitation.unwrap_or_else(|| "input:unidentified".into()));
                 self.phase = Phase::Waiting;
             }
             "PreToolUse" => {
-                if matches!(
-                    event.tool_name.as_deref(),
-                    Some("AskUserQuestion" | "ExitPlanMode")
-                ) {
-                    self.pending
-                        .insert(tool.unwrap_or_else(|| "unidentified".into()));
+                if matches!(tool_name, Some("AskUserQuestion" | "ExitPlanMode")) {
+                    let key = tool.unwrap_or_else(|| "unidentified".into());
+                    if let Some(name) = tool_name {
+                        self.pending_tool_names.insert(key.clone(), name.into());
+                    }
+                    self.pending.insert(key);
                 }
                 self.phase = if self.pending.is_empty() {
                     Phase::Working
@@ -207,24 +248,38 @@ impl Activity {
                     Phase::Waiting
                 };
             }
-            "PostToolUse" | "PostToolUseFailure" | "ElicitationResult" => {
-                if let Some(id) = tool.or(elicitation) {
+            "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+                if let Some(id) = tool {
                     self.pending.remove(&id);
+                    self.pending_tool_names.remove(&id);
                 }
-                self.phase = if self.pending.is_empty() {
-                    Phase::Working
-                } else {
-                    Phase::Waiting
-                };
+                if let Some(name) = tool_name {
+                    self.pending.remove(&format!("perm:{name}"));
+                }
+                self.pending.remove("unidentified");
+                if self.phase == Phase::Waiting && self.pending.is_empty() {
+                    self.phase = Phase::Working;
+                }
             }
-            // Claude PermissionRequest omits tool_use_id. Only the completed
-            // batch proves all anonymous tool permission waits have resolved.
+            "ElicitationResult" => {
+                if let Some(id) = elicitation {
+                    self.pending.remove(&id);
+                } else {
+                    self.pending.remove("input:unidentified");
+                    self.pending.remove("unidentified");
+                }
+                if self.phase == Phase::Waiting && self.pending.is_empty() {
+                    self.phase = Phase::Working;
+                }
+            }
             "PostToolBatch" => {
-                self.pending.clear();
-                self.phase = Phase::Working;
+                self.clear_pending();
+                if self.phase == Phase::Waiting {
+                    self.phase = Phase::Working;
+                }
             }
             "Stop" => {
-                self.pending.clear();
+                self.clear_pending();
                 // Claude is back at its prompt: the user's turn, even with
                 // background work left running. Claude's tool hooks flip this
                 // back to Working if it picks a result up on its own.
@@ -232,17 +287,17 @@ impl Activity {
                 self.phase = Phase::Idle;
             }
             "StopFailure" => {
-                self.pending.clear();
+                self.clear_pending();
                 self.phase = Phase::Failed;
             }
             "Notification"
                 if event.notification_type.as_deref() == Some("idle_prompt") =>
             {
-                self.pending.clear();
+                self.clear_pending();
                 self.phase = Phase::Idle;
             }
             "SessionEnd" if matches!(event.reason.as_deref(), Some("clear" | "resume")) => {
-                self.pending.clear();
+                self.clear_pending();
                 self.native_session = None;
                 self.awaiting_start = true;
                 self.phase = Phase::Unknown;
@@ -256,13 +311,13 @@ impl Activity {
     /// actually continues, the next tool hook flips this back to Working.
     fn interrupt(&mut self) {
         if !self.ended {
-            self.pending.clear();
+            self.clear_pending();
             self.phase = Phase::Idle;
             self.interrupted = true;
         }
     }
     fn release(&mut self) {
-        self.pending.clear();
+        self.clear_pending();
         self.ended = true;
         self.phase = Phase::Ended;
     }
@@ -273,7 +328,7 @@ impl Activity {
         if self.ended {
             return;
         }
-        self.pending.clear();
+        self.clear_pending();
         self.ended = true;
         self.phase = if code == Some(0) {
             Phase::Ended
@@ -388,50 +443,54 @@ pub fn run_hook_if_requested() -> bool {
         return false;
     }
     if let (Some(address), Some(token)) = (args.get(2), args.get(3)) {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            runtime.block_on(relay_hook(address, token));
-        }
+        relay_hook_sync(address, token);
     }
     true
 }
 
 /// Short-lived, silent command hook. Failure must never affect a permission decision.
-pub async fn relay_hook(address: &str, token: &str) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), async {
-        let address: std::net::SocketAddr = address.parse().ok()?;
-        if !address.ip().is_loopback() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        tokio::io::stdin()
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .ok()?;
-        if bytes.len() > 1024 * 1024 {
-            return None;
-        }
-        let event: HookEvent = serde_json::from_slice(&bytes).ok()?;
-        let frame = serde_json::to_vec(&Frame {
-            token: token.into(),
-            event,
-        })
-        .ok()?;
-        if frame.len() > MAX_FRAME {
-            return None;
-        }
-        let mut socket = tokio::net::TcpStream::connect(address).await.ok()?;
-        socket.write_all(&frame).await.ok()?;
-        socket.shutdown().await.ok()?;
-        let mut ack = [0];
-        socket.read_exact(&mut ack).await.ok()?;
-        Some(())
-    })
-    .await;
+/// Runs synchronously without booting a Tokio runtime so each hook returns in a few ms.
+fn relay_hook_sync(address: &str, token: &str) {
+    use std::io::{Read, Write};
+    let Ok(address) = address.parse::<std::net::SocketAddr>() else {
+        return;
+    };
+    if !address.ip().is_loopback() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    if std::io::stdin()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > 1024 * 1024
+    {
+        return;
+    }
+    let Ok(event) = serde_json::from_slice::<HookEvent>(&bytes) else {
+        return;
+    };
+    let Ok(frame) = serde_json::to_vec(&Frame {
+        token: token.into(),
+        event,
+    }) else {
+        return;
+    };
+    if frame.len() > MAX_FRAME {
+        return;
+    }
+    let timeout = std::time::Duration::from_secs(3);
+    let Ok(mut socket) = std::net::TcpStream::connect_timeout(&address, timeout) else {
+        return;
+    };
+    let _ = socket.set_write_timeout(Some(timeout));
+    let _ = socket.set_read_timeout(Some(timeout));
+    if socket.write_all(&frame).is_err() {
+        return;
+    }
+    let _ = socket.shutdown(std::net::Shutdown::Write);
+    let mut ack = [0u8; 1];
+    let _ = socket.read_exact(&mut ack);
 }
 
 pub struct ActivityBridge {
@@ -496,7 +555,7 @@ impl ActivityBridge {
             // Command hooks wait for an acknowledgement, retaining event order.
             while let Ok((mut socket, _)) = listener.accept().await {
                 let event = tokio::time::timeout(
-                    std::time::Duration::from_millis(300),
+                    std::time::Duration::from_secs(1),
                     read_frame(&mut socket, &listener_token),
                 )
                 .await;
@@ -579,6 +638,7 @@ fn hook_settings(command: &str) -> serde_json::Value {
         "UserPromptSubmit",
         "PreToolUse",
         "PermissionRequest",
+        "PermissionDenied",
         "PostToolUse",
         "PostToolUseFailure",
         "PostToolBatch",
@@ -592,7 +652,7 @@ fn hook_settings(command: &str) -> serde_json::Value {
     ] {
         hooks.insert(
             event.into(),
-            serde_json::json!([{"hooks":[{"type":"command","command":command,"timeout":1}]}]),
+            serde_json::json!([{"hooks":[{"type":"command","command":command,"timeout":5}]}]),
         );
     }
     serde_json::json!({"hooks": hooks})
@@ -830,5 +890,130 @@ mod tests {
             .update("s", "old", |s| s.apply(&event("UserPromptSubmit", "")))
             .is_none());
         assert_eq!(store.snapshot()[0].phase, Phase::Unknown);
+    }
+
+    #[test]
+    fn anonymous_permission_request_resolves_on_post_tool_use_without_post_tool_batch() {
+        let mut state = Activity::new("s", "l");
+        state.apply(&event("UserPromptSubmit", ""));
+        // Real Claude Code omits tool_use_id on PermissionRequest, then sends
+        // PostToolUse with tool_use_id + tool_name after the user approves.
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-1",
+                "hook_event_name": "PreToolUse",
+                "tool_use_id": "t1",
+                "tool_name": "Bash"
+            }))
+            .unwrap(),
+        );
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-1",
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(state.phase, Phase::Waiting);
+
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-1",
+                "hook_event_name": "PostToolUse",
+                "tool_use_id": "t1",
+                "tool_name": "Bash"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(state.phase, Phase::Working);
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn ask_user_question_plus_anonymous_permission_request_resolves_when_answered() {
+        let mut state = Activity::new("s", "l");
+        state.apply(&event("UserPromptSubmit", ""));
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-1",
+                "hook_event_name": "PreToolUse",
+                "tool_use_id": "ask-1",
+                "tool_name": "AskUserQuestion"
+            }))
+            .unwrap(),
+        );
+        // Claude also fires PermissionRequest without tool_use_id for the same prompt.
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-1",
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "AskUserQuestion"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(state.phase, Phase::Waiting);
+
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-1",
+                "hook_event_name": "PostToolUse",
+                "tool_use_id": "ask-1",
+                "tool_name": "AskUserQuestion"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(state.phase, Phase::Working);
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn late_post_tool_use_after_stop_does_not_reenter_working() {
+        let mut state = Activity::new("s", "l");
+        state.apply(&event("UserPromptSubmit", ""));
+        state.apply(&event("Stop", ""));
+        assert_eq!(state.phase, Phase::Idle);
+
+        // Concurrent/out-of-order PostToolUse arriving after Stop must not
+        // flip an idle terminal back to Working forever.
+        state.apply(&event("PostToolUse", "t-late"));
+        assert_eq!(state.phase, Phase::Idle);
+        state.apply(&event("PostToolUseFailure", "t-late-2"));
+        assert_eq!(state.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn main_session_start_rebinds_native_session_id_without_prior_session_end() {
+        let mut state = Activity::new("s", "l");
+        state.apply(&event("UserPromptSubmit", ""));
+        assert_eq!(state.phase, Phase::Working);
+
+        // E.g. /compact or /resume switches session_id via SessionStart.
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-2",
+                "hook_event_name": "SessionStart"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(state.phase, Phase::Idle);
+
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-2",
+                "hook_event_name": "UserPromptSubmit"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(state.phase, Phase::Working);
+
+        state.apply(
+            &serde_json::from_value(json!({
+                "session_id": "claude-2",
+                "hook_event_name": "Stop"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(state.phase, Phase::Idle);
     }
 }

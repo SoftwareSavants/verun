@@ -8,6 +8,7 @@ import { clearSessionCliCommands, setSessionCliCommands } from './commands'
 import { addToast } from './ui'
 import { setTasks, taskById } from './tasks'
 import { addStep, dequeueArmedStep, disarmAllSteps, clearSteps, restoreStep } from './steps'
+import { refreshSessionActivities } from './activity'
 import * as ipc from '../lib/ipc'
 import { notifyAccountError } from '../lib/accountErrors'
 import { deserializeAttachments } from '../lib/binary'
@@ -79,20 +80,28 @@ export function initSessionWindowFocusRefresh(): void {
       .filter(tid => !taskById(tid)?.archived)
     if (taskIds.length === 0) return
     focusRefreshInFlight = true
-    void Promise.all(
-      taskIds.map(tid => ipc.listSessions(tid).then(list => [tid, list] as const).catch(() => null)),
-    ).then((results) => {
+    void Promise.all([
+      Promise.all(
+        taskIds.map(tid => ipc.listSessions(tid).then(list => [tid, list] as const).catch(() => null)),
+      ),
+      ipc.getPendingApprovals().catch(() => null),
+      refreshSessionActivities(),
+    ]).then(([results, pending]) => {
       const byTask = new Map<string, Session[]>()
       for (const entry of results) {
         if (entry) byTask.set(entry[0], entry[1])
       }
-      if (byTask.size === 0) return
-      setSessions(prev => [
-        ...prev.filter(s => !byTask.has(s.taskId)),
-        ...Array.from(byTask.values()).flat(),
-      ])
-      for (const list of byTask.values()) {
-        for (const s of list) seedSessionAggregates(s)
+      if (byTask.size > 0) {
+        setSessions(prev => [
+          ...prev.filter(s => !byTask.has(s.taskId)),
+          ...Array.from(byTask.values()).flat(),
+        ])
+        for (const list of byTask.values()) {
+          for (const s of list) seedSessionAggregates(s)
+        }
+      }
+      if (pending !== null) {
+        reconcilePendingApprovals(pending)
       }
     }).finally(() => {
       focusRefreshInFlight = false
@@ -282,26 +291,62 @@ export async function steerSession(
   await abortMessage(sessionId)
 }
 
-export async function approveToolUse(requestId: string, sessionId: string) {
-  await ipc.respondToApproval(requestId, 'allow')
+function isMissingApprovalError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e)
+  return msg.includes('No pending approval') || msg.includes('no_pending_approval')
+}
+
+async function sendApprovalResponse(
+  requestId: string,
+  sessionId: string,
+  behavior: 'allow' | 'deny' | 'cancel',
+  updatedInput?: Record<string, unknown>,
+  message?: string,
+) {
+  try {
+    await ipc.respondToApproval(requestId, behavior, updatedInput, message)
+  } catch (e) {
+    if (!isMissingApprovalError(e)) throw e
+  }
   removeApproval(requestId, sessionId)
+}
+
+export async function approveToolUse(requestId: string, sessionId: string) {
+  await sendApprovalResponse(requestId, sessionId, 'allow')
 }
 
 export async function denyToolUse(requestId: string, sessionId: string, message?: string) {
-  await ipc.respondToApproval(requestId, 'deny', undefined, message)
-  removeApproval(requestId, sessionId)
+  await sendApprovalResponse(requestId, sessionId, 'deny', undefined, message)
 }
 
 export async function answerQuestion(requestId: string, sessionId: string, answers: Record<string, string>, originalInput: Record<string, unknown>) {
-  await ipc.respondToApproval(requestId, 'allow', { ...originalInput, answers })
-  removeApproval(requestId, sessionId)
+  await sendApprovalResponse(requestId, sessionId, 'allow', { ...originalInput, answers })
 }
 
 // Answer an MCP server's question (McpElicitation pseudo approval).
 export async function respondToElicitation(requestId: string, sessionId: string, action: 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) {
   const behavior = action === 'accept' ? 'allow' : action === 'decline' ? 'deny' : 'cancel'
-  await ipc.respondToApproval(requestId, behavior, content)
-  removeApproval(requestId, sessionId)
+  await sendApprovalResponse(requestId, sessionId, behavior, content)
+}
+
+function reconcilePendingApprovals(pending: ToolApprovalRequest[]) {
+  const nextBySession = new Map<string, ToolApprovalRequest[]>()
+  for (const req of pending) {
+    const list = nextBySession.get(req.sessionId)
+    if (list) {
+      if (!list.some(e => e.requestId === req.requestId)) list.push(req)
+    } else {
+      nextBySession.set(req.sessionId, [req])
+    }
+  }
+  setPendingApprovals(produce(store => {
+    for (const sid of Object.keys(store)) {
+      if (!nextBySession.has(sid)) delete store[sid]
+    }
+    for (const [sid, list] of nextBySession) {
+      store[sid] = list
+    }
+  }))
 }
 
 function removeApproval(requestId: string, sessionId: string) {
@@ -654,11 +699,17 @@ export async function initSessionListeners() {
     setPendingApprovals(produce(store => {
       const existing = store[req.sessionId]
       if (existing) {
-        existing.push(req)
+        if (!existing.some(e => e.requestId === req.requestId)) {
+          existing.push(req)
+        }
       } else {
         store[req.sessionId] = [req]
       }
     }))
+  })
+
+  await listen<{ requestId: string; sessionId: string }>('tool-approval-resolved', (event) => {
+    removeApproval(event.payload.requestId, event.payload.sessionId)
   })
 
   await listen<{ sessionId: string; servers: McpServerStatus[] }>('mcp-servers', (event) => {

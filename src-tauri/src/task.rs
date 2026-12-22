@@ -2855,9 +2855,45 @@ pub enum ReattachOutcome {
     Dropped,
     /// Reattached a persistent subprocess that was idle between turns.
     ReattachedIdle,
-    /// Reattached a session that was mid-turn, had unread buffered output, or
-    /// had background tasks running (so its DB status should be preserved).
+    /// Reattached a session that was mid-turn or had background tasks running
+    /// (so its DB status should be preserved).
     ReattachedActive,
+}
+
+#[cfg(unix)]
+pub(crate) fn classify_reattach_outcome(
+    meta_busy: bool,
+    _has_unread: bool,
+    session_status: &str,
+) -> ReattachOutcome {
+    if meta_busy || session_status == "background" {
+        ReattachOutcome::ReattachedActive
+    } else {
+        ReattachOutcome::ReattachedIdle
+    }
+}
+
+/// Reconcile sessions read from SQLite against the authoritative in-memory
+/// `ActiveMap`: any row still marked `"running"` without a live `busy` process
+/// is healed back to `"idle"`.
+pub fn reconcile_listed_sessions(
+    active: &ActiveMap,
+    db_tx: &DbWriteTx,
+    sessions: &mut [db::Session],
+) {
+    for session in sessions.iter_mut() {
+        if session.status == "running"
+            && !active
+                .get(&session.id)
+                .is_some_and(|proc| proc.busy.load(Ordering::SeqCst))
+        {
+            session.status = "idle".to_string();
+            let _ = db_tx.try_send(db::DbWrite::UpdateSessionStatus {
+                id: session.id.clone(),
+                status: "idle".to_string(),
+            });
+        }
+    }
 }
 
 /// Reattach a surviving shimmed chat session discovered on startup after a
@@ -2902,11 +2938,7 @@ pub async fn reattach_agent_session(
         return Ok(ReattachOutcome::Dropped);
     }
     let has_unread = bundle.hello.ack_offset < bundle.hello.current_offset;
-    let outcome = if meta.busy || has_unread || session.status == "background" {
-        ReattachOutcome::ReattachedActive
-    } else {
-        ReattachOutcome::ReattachedIdle
-    };
+    let outcome = classify_reattach_outcome(meta.busy, has_unread, &session.status);
 
     // Forward stderr from the reattached shim to logs.
     let mut stderr_rx = bundle.stderr;
@@ -3734,23 +3766,6 @@ async fn spawn_rpc_session(
         );
     }
 
-    if !prewarm {
-        let _ = db_tx
-            .send(db::DbWrite::UpdateSessionStatus {
-                id: session_id.clone(),
-                status: "running".to_string(),
-            })
-            .await;
-        let _ = app.emit(
-            "session-status",
-            stream::SessionStatusEvent {
-                session_id: session_id.clone(),
-                status: "running".to_string(),
-                error: None,
-            },
-        );
-    }
-
     let kind = AgentKind::parse(&agent_type);
     let trust_level_atom = Arc::new(AtomicU8::new(trust_level.to_u8()));
     let active_proc = ActiveProcess {
@@ -3778,6 +3793,23 @@ async fn spawn_rpc_session(
     #[cfg(unix)]
     write_agent_shim_meta(&session_id, &active_proc).await;
     active.insert(session_id.clone(), active_proc);
+
+    if !prewarm {
+        let _ = db_tx
+            .send(db::DbWrite::UpdateSessionStatus {
+                id: session_id.clone(),
+                status: "running".to_string(),
+            })
+            .await;
+        let _ = app.emit(
+            "session-status",
+            stream::SessionStatusEvent {
+                session_id: session_id.clone(),
+                status: "running".to_string(),
+                error: None,
+            },
+        );
+    }
 
     // -- 4. Monitor: drive the RPC event stream, then clean up on reader close --
     let monitor_app = app.clone();
@@ -4322,26 +4354,8 @@ pub async fn spawn_session_process(
     // it to false on turn_end (only meaningful for persistent agents).
     let busy = Arc::new(AtomicBool::new(!prewarm));
 
-    // Mark session as running (skip for prewarm — the session is idle).
-    if !prewarm {
-        let _ = db_tx
-            .send(db::DbWrite::UpdateSessionStatus {
-                id: session_id.clone(),
-                status: "running".to_string(),
-            })
-            .await;
-
-        let _ = app.emit(
-            "session-status",
-            stream::SessionStatusEvent {
-                session_id: session_id.clone(),
-                status: "running".to_string(),
-                error: None,
-            },
-        );
-    }
-
-    // Track the active process
+    // Track the active process BEFORE writing status="running" to SQLite so
+    // `list_sessions` / `reconcile_listed_sessions` always sees the busy entry.
     let kind = AgentKind::parse(&agent_type);
     let trust_level_atom = Arc::new(AtomicU8::new(trust_level.to_u8()));
     let ack_offset = Arc::new(AtomicU64::new(0));
@@ -4371,6 +4385,25 @@ pub async fn spawn_session_process(
     #[cfg(unix)]
     write_agent_shim_meta(&session_id, &active_proc).await;
     active.insert(session_id.clone(), active_proc);
+
+    // Mark session as running (skip for prewarm — the session is idle).
+    if !prewarm {
+        let _ = db_tx
+            .send(db::DbWrite::UpdateSessionStatus {
+                id: session_id.clone(),
+                status: "running".to_string(),
+            })
+            .await;
+
+        let _ = app.emit(
+            "session-status",
+            stream::SessionStatusEvent {
+                session_id: session_id.clone(),
+                status: "running".to_string(),
+                error: None,
+            },
+        );
+    }
 
     // Spawn monitor: stream output, detect exit, update DB
     let monitor_app = app.clone();
@@ -7055,6 +7088,72 @@ mod tests {
         active.insert("s-busy".to_string(), busy);
 
         assert_eq!(get_active_session_ids(&active), vec!["s-busy".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reattach_does_not_preserve_stale_running_status_just_for_unread_bytes() {
+        // An idle persistent shim with trailing un-acked bytes (e.g. a
+        // rate_limit_event) must classify as ReattachedIdle so startup resets
+        // any stale DB `status = 'running'` back to `idle`.
+        assert_eq!(
+            classify_reattach_outcome(false, true, "running"),
+            ReattachOutcome::ReattachedIdle
+        );
+        assert_eq!(
+            classify_reattach_outcome(true, false, "running"),
+            ReattachOutcome::ReattachedActive
+        );
+        assert_eq!(
+            classify_reattach_outcome(false, false, "background"),
+            ReattachOutcome::ReattachedActive
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_listed_sessions_heals_stale_running_rows_without_busy_process() {
+        let pool = crate::db::tests::test_pool().await;
+        let db_tx = crate::db::spawn_write_queue(pool.clone());
+        let active = new_active_map();
+        let idle = live_process("t1");
+        let busy = live_process("t1");
+        busy.busy.store(true, Ordering::SeqCst);
+        active.insert("s-idle-proc".to_string(), idle);
+        active.insert("s-busy-proc".to_string(), busy);
+
+        let make_row = |id: &str, status: &str| db::Session {
+            id: id.into(),
+            task_id: "t1".into(),
+            name: None,
+            resume_session_id: None,
+            status: status.into(),
+            started_at: 1,
+            ended_at: None,
+            total_cost: 0.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            parent_session_id: None,
+            forked_at_message_uuid: None,
+            agent_type: "claude".into(),
+            model: None,
+            closed_at: None,
+            account_id: None,
+        };
+
+        let mut rows = vec![
+            make_row("s-dead", "running"),
+            make_row("s-idle-proc", "running"),
+            make_row("s-busy-proc", "running"),
+            make_row("s-bg", "background"),
+        ];
+        reconcile_listed_sessions(&active, &db_tx, &mut rows);
+
+        assert_eq!(rows[0].status, "idle");
+        assert_eq!(rows[1].status, "idle");
+        assert_eq!(rows[2].status, "running");
+        assert_eq!(rows[3].status, "background");
     }
 
     #[tokio::test]

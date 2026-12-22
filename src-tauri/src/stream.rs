@@ -417,6 +417,13 @@ pub struct ToolApprovalEvent {
     pub tool_use_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolApprovalResolvedEvent {
+    pub request_id: String,
+    pub session_id: String,
+}
+
 /// The tool_use id a `can_use_tool` control request asks about.
 fn request_tool_use_id(request: &serde_json::Value) -> Option<String> {
     request
@@ -2073,15 +2080,11 @@ pub async fn stream_and_capture(
                         // background task finishing ends "background", and Claude
                         // producing output on its own is "running".
                         if !busy.load(Ordering::SeqCst) {
-                            let next = if background.observe(&v) && background.is_empty() && !resumed_on_own {
-                                Some("idle")
-                            } else if !resumed_on_own && is_main_agent_output(&v) {
-                                resumed_on_own = true;
-                                Some("running")
-                            } else {
-                                None
-                            };
+                            let next = idle_between_turns_status(&v, &mut background, &mut resumed_on_own);
                             if let Some(status) = next {
+                                if status == "running" {
+                                    busy.store(true, Ordering::SeqCst);
+                                }
                                 let _ = db_tx.send(DbWrite::UpdateSessionStatus {
                                     id: session_id.clone(),
                                     status: status.to_string(),
@@ -2114,6 +2117,9 @@ pub async fn stream_and_capture(
                                         let _ = tx.send(result);
                                     }
                                 }
+                            }
+                            if buffer.is_empty() && persist_buffer.is_empty() {
+                                report_ack(bytes_consumed, &mut approval_hold_offset);
                             }
                             continue;
                         }
@@ -2217,6 +2223,9 @@ pub async fn stream_and_capture(
                                     "rate-limit-info",
                                     RateLimitInfoEvent::from_info(&session_id, &account_key, info),
                                 );
+                            }
+                            if buffer.is_empty() && persist_buffer.is_empty() {
+                                report_ack(bytes_consumed, &mut approval_hold_offset);
                             }
                             continue;
                         }
@@ -2632,6 +2641,7 @@ pub async fn stream_and_capture_rpc(
                         _pending_approvals.insert(request_id.clone(), tx);
                         _pending_approval_meta.insert(request_id.clone(), entry);
 
+                        let responder_app = app.clone();
                         let responder_stdin = stdin.clone();
                         let responder_pending = _pending_approvals.clone();
                         let responder_meta = _pending_approval_meta.clone();
@@ -2651,6 +2661,13 @@ pub async fn stream_and_capture_rpc(
                             });
                             responder_pending.remove(&responder_request_id);
                             responder_meta.remove(&responder_request_id);
+                            let _ = responder_app.emit(
+                                "tool-approval-resolved",
+                                ToolApprovalResolvedEvent {
+                                    request_id: responder_request_id.clone(),
+                                    session_id: responder_sid.clone(),
+                                },
+                            );
                             let responder_agent = responder_agent_kind.implementation();
                             if let Some(Ok(bytes)) = responder_agent.rpc_encode_approval_response(
                                 &responder_method,
@@ -2918,6 +2935,13 @@ async fn handle_control_request<W: AsyncWrite + Unpin>(
 
             pending_approvals.remove(&request_id);
             pending_meta.remove(&request_id);
+            let _ = app.emit(
+                "tool-approval-resolved",
+                ToolApprovalResolvedEvent {
+                    request_id: request_id.clone(),
+                    session_id: session_id.to_string(),
+                },
+            );
 
             let (behavior, updated_input, deny_message) = match &answer {
                 Some(resp) => (
@@ -3203,6 +3227,22 @@ pub(crate) fn is_main_agent_output(v: &serde_json::Value) -> bool {
             .get("parent_tool_use_id")
             .and_then(|p| p.as_str())
             .is_none_or(|p| p.is_empty())
+}
+
+/// Status transition when a frame arrives between user turns (`!busy`).
+pub(crate) fn idle_between_turns_status(
+    v: &serde_json::Value,
+    background: &mut BackgroundWork,
+    resumed_on_own: &mut bool,
+) -> Option<&'static str> {
+    if background.observe(v) && background.is_empty() && !*resumed_on_own {
+        Some("idle")
+    } else if !*resumed_on_own && !background.is_empty() && is_main_agent_output(v) {
+        *resumed_on_own = true;
+        Some("running")
+    } else {
+        None
+    }
 }
 
 /// Turn-end status: an error wins, then still-running background work.
@@ -3721,6 +3761,27 @@ mod tests {
         assert!(is_main_agent_output(&delta));
         assert!(!is_main_agent_output(&sub));
         assert!(!is_main_agent_output(&progress));
+    }
+
+    #[test]
+    fn stray_output_without_background_work_does_not_flip_idle_session_to_running() {
+        let mut bg = BackgroundWork::default();
+        let mut resumed = false;
+        // Post-abort or post-turn trailing assistant/stream_event frames when
+        // no background work is running must not stick the session in "running".
+        let delta = serde_json::json!({"type":"stream_event","event":{}});
+        assert_eq!(idle_between_turns_status(&delta, &mut bg, &mut resumed), None);
+        assert!(!resumed);
+
+        let recap = serde_json::json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[]}});
+        assert_eq!(idle_between_turns_status(&recap, &mut bg, &mut resumed), None);
+        assert!(!resumed);
+
+        // When background work IS running, main-agent output legitimately
+        // signals Claude resumed on its own to handle the background result.
+        bg.observe(&serde_json::json!({"type":"system","subtype":"task_started","task_id":"bg1"}));
+        assert_eq!(idle_between_turns_status(&recap, &mut bg, &mut resumed), Some("running"));
+        assert!(resumed);
     }
 
     #[test]
