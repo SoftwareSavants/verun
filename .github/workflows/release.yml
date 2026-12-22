@@ -6,12 +6,12 @@ on:
 
 jobs:
   check-version:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
 
@@ -36,7 +36,7 @@ jobs:
   build-macos-arm:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -112,7 +112,7 @@ jobs:
   build-macos-intel:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: macos-15-intel
+    runs-on: blacksmith-6vcpu-macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -188,7 +188,7 @@ jobs:
   build-windows:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: windows-latest
+    runs-on: blacksmith-4vcpu-windows-2025
     steps:
       - uses: actions/checkout@v4
 
@@ -230,9 +230,9 @@ jobs:
   build-linux:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - name: Install system dependencies
         run: |
@@ -276,11 +276,11 @@ jobs:
 
   release:
     needs: [check-version, build-macos-arm, build-macos-intel, build-windows, build-linux]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
