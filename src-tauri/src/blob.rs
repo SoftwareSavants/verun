@@ -62,6 +62,13 @@ pub fn blobs_dir(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("blobs")
 }
 
+pub fn validate_blob_hash(hash: &str) -> Result<(), String> {
+    if hash.len() < 2 || hash.len() > 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Invalid blob hash {hash}"));
+    }
+    Ok(())
+}
+
 pub fn blob_path(app_data_dir: &Path, hash: &str) -> PathBuf {
     let shard = hash.get(..2).unwrap_or("00");
     blobs_dir(app_data_dir)
@@ -145,10 +152,45 @@ pub async fn write_blob(
 }
 
 pub async fn read_blob_bytes(app_data_dir: &Path, hash: &str) -> Result<Vec<u8>, String> {
+    validate_blob_hash(hash)?;
     let path = blob_path(app_data_dir, hash);
     tokio::fs::read(&path)
         .await
         .map_err(|e| format!("Failed to read blob {hash}: {e}"))
+}
+
+pub async fn read_blob_range(
+    app_data_dir: &Path,
+    hash: &str,
+    offset: usize,
+    max_len: usize,
+    max_total_bytes: usize,
+) -> Result<(Vec<u8>, usize), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    validate_blob_hash(hash)?;
+    let path = blob_path(app_data_dir, hash);
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| format!("Failed to open blob {hash}: {e}"))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| format!("Failed to stat blob {hash}: {e}"))?;
+    let total_size = usize::try_from(meta.len()).map_err(|_| "blob_too_large".to_string())?;
+    if total_size > max_total_bytes {
+        return Err("blob_too_large".to_string());
+    }
+    let start = offset.min(total_size);
+    file.seek(std::io::SeekFrom::Start(start as u64))
+        .await
+        .map_err(|e| format!("Failed to seek blob {hash}: {e}"))?;
+    let to_read = max_len.min(total_size - start);
+    let mut buf = Vec::with_capacity(to_read);
+    file.take(to_read as u64)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("Failed to read blob {hash}: {e}"))?;
+    Ok((buf, total_size))
 }
 
 #[allow(dead_code)] // single-row diagnostic helper; only consumed by tests today
@@ -244,6 +286,7 @@ pub async fn decr_refs(pool: &SqlitePool, hashes: &[String]) -> Result<(), Strin
 /// makes a crash mid-delete leave a dangling row (recoverable on next sweep)
 /// rather than a dangling file (which would leak forever).
 pub async fn delete_blob(pool: &SqlitePool, app_data_dir: &Path, hash: &str) -> Result<(), String> {
+    validate_blob_hash(hash)?;
     let path = blob_path(app_data_dir, hash);
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}
@@ -769,6 +812,30 @@ mod tests {
         let (_pool, tmp) = test_setup().await;
         let err = read_blob_bytes(tmp.path(), "deadbeef").await.unwrap_err();
         assert!(err.contains("deadbeef"));
+    }
+
+    #[tokio::test]
+    async fn read_blob_bytes_rejects_path_traversal_and_absolute_hashes() {
+        let (_pool, tmp) = test_setup().await;
+        let outside = tmp.path().join("outside.bin");
+        tokio::fs::write(&outside, b"secret-bytes").await.unwrap();
+        let shard_dir = tmp.path().join("blobs").join("..");
+        let _ = tokio::fs::create_dir_all(&shard_dir).await;
+
+        let traversal = read_blob_bytes(tmp.path(), "../../outside").await;
+        assert!(
+            traversal.is_err(),
+            "traversal hash must be rejected, got {:?}",
+            traversal
+        );
+
+        let abs = tmp.path().join("outside");
+        let abs_res = read_blob_bytes(tmp.path(), abs.to_str().unwrap()).await;
+        assert!(
+            abs_res.is_err(),
+            "absolute hash must be rejected, got {:?}",
+            abs_res
+        );
     }
 
     #[test]
