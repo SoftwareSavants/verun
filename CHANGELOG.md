@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.24.1 - 2026-12-22
+
+- Mobile companion media & voice mode: added chunked E2EE `upload_blob_chunk`, `read_blob_chunk` (path-jailed to task/project/app media files), attachment support on `send_message` (including videos materialized to disk), preserved user message `attachments` in mobile transcripts, and added `transcribe_audio` reusing Verun Desktop's local Whisper engine
+- Mobile companion `list_tasks` now excludes archived tasks and bounds each response under Noise_IK's 65 KB single-message ceiling so projects with many archived tasks load reliably on mobile
+
 ## 0.24.0 - 2026-12-19
 
 - Mobile companion backend and Settings UI: QR pairing over `Noise_IK_25519_ChaChaPoly_SHA256`, per-connection binary relay WebSocket sessions (`https://relay.verun.dev` default) with automatic `SessionReset` re-handshake, offline encrypted push dispatch with dead-token eviction, relay-side `/pair/revoke`, chunked session output backfill, live mobile prompt echo, and Settings > Mobile Companion controls

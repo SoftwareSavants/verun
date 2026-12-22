@@ -418,6 +418,8 @@ mod tests {
             pty_map: crate::pty::new_active_pty_map(),
             hook_pty_map: crate::task::new_hook_pty_map(),
             setup_in_progress: crate::task::new_setup_in_progress(),
+            app_data_dir: None,
+            pending_uploads: Default::default(),
             peer_label: Arc::from("test"),
         }
     }

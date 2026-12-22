@@ -68,6 +68,10 @@ fn build_deps(app: &AppHandle, peer_label: &str) -> Option<BridgeDeps> {
             .try_state::<crate::task::SetupInProgress>()?
             .inner()
             .clone(),
+        app_data_dir: app
+            .try_state::<crate::blob::AppDataDir>()
+            .map(|d| d.0.clone()),
+        pending_uploads: Default::default(),
         peer_label: Arc::from(peer_label),
     })
 }

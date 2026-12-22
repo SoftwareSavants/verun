@@ -316,6 +316,13 @@ impl Default for LevelCell {
 
 enum Job {
     Take(PendingTake),
+    /// Direct raw-audio transcription (e.g. from the mobile companion). Reuses
+    /// the same warm Whisper engine without touching desktop dictation state.
+    Raw {
+        samples: Vec<f32>,
+        lang: Language,
+        reply: tokio::sync::oneshot::Sender<Result<String, VoiceError>>,
+    },
     Unload,
     /// Unload if `ModelId` is the loaded model, then ack.
     UnloadIf(ModelId, mpsc::Sender<()>),
@@ -434,6 +441,33 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
 
     pub fn set_language(&self, language: Language) {
         lock(&self.inner).settings.language = language;
+    }
+
+    /// Transcribe externally captured 16 kHz mono PCM f32 samples using the
+    /// shared warm Whisper worker. Does not disturb desktop hold-key state.
+    pub fn transcribe_raw(
+        &self,
+        samples: Vec<f32>,
+        language: Option<Language>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<String, VoiceError>>, VoiceError> {
+        let (lang, worker) = {
+            let inner = lock(&self.inner);
+            (language.unwrap_or(inner.settings.language), inner.worker.clone())
+        };
+        let id = model_for(lang);
+        if !models::is_installed(&self.models_dir, id) {
+            return Err(VoiceError::ModelMissing);
+        }
+        let worker = worker.ok_or_else(|| VoiceError::Engine("voice worker unavailable".into()))?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        worker
+            .send(Job::Raw {
+                samples,
+                lang,
+                reply: tx,
+            })
+            .map_err(|_| VoiceError::Engine("voice worker stopped".into()))?;
+        Ok(rx)
     }
 
     /// The draft id of the dictation target (a composer) the window `label`
@@ -862,6 +896,20 @@ fn run_worker<C: Capture + 'static, E: VoiceEvents, L: ModelLoader>(
                 });
                 let Some(core) = core.upgrade() else { return };
                 core.finished(&take, result);
+            }
+            Ok(Job::Raw {
+                samples,
+                lang,
+                reply,
+            }) => {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine.transcribe(&samples, lang, Instant::now())
+                }))
+                .unwrap_or_else(|_| {
+                    engine.unload();
+                    Err(VoiceError::Engine("transcription panicked".into()))
+                });
+                let _ = reply.send(result);
             }
             Ok(Job::Unload) => engine.unload(),
             Ok(Job::UnloadIf(id, ack)) => {
@@ -2079,5 +2127,29 @@ pub(crate) mod tests {
         assert_eq!(loaded.language, Language::En);
         assert_eq!(loaded.hold_key, HoldKey::Fn);
         assert!(loaded.enabled);
+    }
+
+    #[tokio::test]
+    async fn transcribe_raw_reuses_engine_and_errors_when_model_missing() {
+        let missing = rig(Script::default(), Opts { installed: false, ..Opts::default() });
+        let err = missing
+            .core
+            .transcribe_raw(vec![0.1; 1600], None)
+            .unwrap_err();
+        assert_eq!(err, VoiceError::ModelMissing);
+
+        let script = Script::default();
+        script
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Reply::Text(Ok("hello from mobile".into())));
+        let r = rig(script, Opts::default());
+        let rx = r
+            .core
+            .transcribe_raw(vec![0.1; 1600], Some(Language::En))
+            .unwrap();
+        let text = rx.await.unwrap().unwrap();
+        assert_eq!(text, "hello from mobile");
     }
 }
