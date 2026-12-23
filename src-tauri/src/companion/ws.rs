@@ -48,7 +48,9 @@ pub fn classify_close(code: u16) -> CloseAction {
         4003 => CloseAction::Stop(StopReason::Unauthorized),
         4005 => CloseAction::Stop(StopReason::DeviceMismatch),
         4006 => CloseAction::Reconnect,
-        4007 => CloseAction::Stop(StopReason::Displaced),
+        // 4007 (replaced_by_new_session) can happen transiently on rapid sleep/wake
+        // or network-switch overlaps; recover via backoff instead of stopping forever.
+        4007 => CloseAction::Reconnect,
         _ => CloseAction::Reconnect,
     }
 }
@@ -155,8 +157,9 @@ pub async fn connect_and_auth(
     let req = ws_url
         .into_client_request()
         .map_err(|e| ConnectError::Transport(e.to_string()))?;
-    let (mut stream, _resp) = connect_async(req)
+    let (mut stream, _resp) = tokio::time::timeout(Duration::from_secs(10), connect_async(req))
         .await
+        .map_err(|_| ConnectError::Transport("ws_connect_timeout".into()))?
         .map_err(|e| ConnectError::Transport(e.to_string()))?;
 
     let frame = build_auth_frame(keys, challenge).map_err(ConnectError::Transport)?;
@@ -199,15 +202,47 @@ pub enum LoopExit {
     Shutdown,
 }
 
+const KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(25);
+const KEEPALIVE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVE_PING_TEXT: &str = r#"{"type":"ping"}"#;
+
 /// Binary WebSocket I/O loop. All post-auth routed frames on the relay are
-/// binary (`Message::Binary`).
+/// binary (`Message::Binary`). Sends periodic keepalive pings so half-open NAT
+/// or post-sleep TCP sockets are detected and reconnected quickly instead of
+/// wedging in a fake-"Connected" state.
 pub async fn run_io_loop(
+    stream: WsStream,
+    outbound: &mut mpsc::Receiver<Vec<u8>>,
+    inbound: &mpsc::Sender<Vec<u8>>,
+    shutdown: watch::Receiver<bool>,
+) -> LoopExit {
+    run_io_loop_with_keepalive(
+        stream,
+        outbound,
+        inbound,
+        shutdown,
+        KEEPALIVE_PING_INTERVAL,
+        KEEPALIVE_PONG_TIMEOUT,
+    )
+    .await
+}
+
+pub async fn run_io_loop_with_keepalive(
     mut stream: WsStream,
     outbound: &mut mpsc::Receiver<Vec<u8>>,
     inbound: &mpsc::Sender<Vec<u8>>,
     mut shutdown: watch::Receiver<bool>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
 ) -> LoopExit {
+    let mut ticker = tokio::time::interval(ping_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // First tick fires immediately; consume it so the first ping waits one interval.
+    ticker.tick().await;
+    let mut awaiting_pong_since: Option<tokio::time::Instant> = None;
+
     loop {
+        let pong_deadline = awaiting_pong_since.map(|t| t + pong_timeout);
         tokio::select! {
             biased;
             changed = shutdown.changed() => {
@@ -216,7 +251,29 @@ pub async fn run_io_loop(
                     return LoopExit::Shutdown;
                 }
             }
+            _ = async {
+                match pong_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = stream.send(Message::Close(None)).await;
+                return LoopExit::Reconnect;
+            }
+            _ = ticker.tick() => {
+                if awaiting_pong_since.is_none() {
+                    if stream
+                        .send(Message::Text(KEEPALIVE_PING_TEXT.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        return LoopExit::Reconnect;
+                    }
+                    awaiting_pong_since = Some(tokio::time::Instant::now());
+                }
+            }
             msg = stream.next() => {
+                awaiting_pong_since = None;
                 match msg {
                     None => return LoopExit::Reconnect,
                     Some(Err(_)) => return LoopExit::Reconnect,
@@ -437,5 +494,54 @@ mod tests {
 
         sd_tx.send(true).unwrap();
         let _ = loop_handle.await.unwrap();
+    }
+
+    #[test]
+    fn classify_close_reconnects_after_4007_replaced_session() {
+        assert_eq!(classify_close(4007), CloseAction::Reconnect);
+        assert_eq!(classify_close(4003), CloseAction::Stop(StopReason::Unauthorized));
+        assert_eq!(classify_close(4005), CloseAction::Stop(StopReason::DeviceMismatch));
+    }
+
+    #[tokio::test]
+    async fn run_io_loop_reconnects_when_keepalive_ping_gets_no_pong() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Server accepts auth_ok then silently black-holes all traffic (simulating half-open NAT).
+        let _server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            let _auth = ws.next().await;
+            ws.send(Message::Text(r#"{"type":"auth_ok"}"#.into())).await.unwrap();
+            // Hold socket open without replying to pings.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let keys = fresh_keys();
+        let challenge = WsChallenge {
+            nonce: B64.encode([9u8; 32]),
+            timestamp: 1_700_000_000_000,
+        };
+        let url = ws_url_for(&format!("ws://{addr}"), &keys.device_id);
+        let stream = connect_and_auth(&url, &keys, &challenge).await.unwrap();
+
+        let (_out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (in_tx, _in_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let exit = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_io_loop_with_keepalive(
+                stream,
+                &mut out_rx,
+                &in_tx,
+                sd_rx,
+                Duration::from_millis(60),
+                Duration::from_millis(120),
+            ),
+        )
+        .await
+        .expect("keepalive must detect zombie socket quickly");
+        assert_eq!(exit, LoopExit::Reconnect);
     }
 }

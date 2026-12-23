@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.24.3 - 2026-12-23
+
+- Mobile companion connection reliability: added 25 s WebSocket keepalive pings with 10 s pong timeout and 10 s connect timeout so post-sleep / idle NAT drops self-heal immediately instead of wedging in a false "Connected" state, and changed close code `4007` (`replaced_by_new_session`) from fatal stop to automatic backoff reconnect
+
 ## 0.24.2 - 2026-12-22
 
 - Security hardening for mobile companion media & voice RPCs: enforced strict hex validation on blob hashes (`blob::validate_blob_hash` + 64-char SHA-256 checks) to prevent path traversal on reads/materialized video writes, bounded `PendingUploads` chunk counts/sizes/duplicates/global RAM, removed `/tmp` and unscoped repo roots from `read_blob_chunk` (requiring `taskId` and using range seeks instead of full-file reads), bounded WAV sample rates/duration and added a 15 s `afconvert` timeout with explicit media/audio MIME allowlists, and sanitized attachment filenames
