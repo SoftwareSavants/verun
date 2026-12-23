@@ -35,6 +35,7 @@ export const CommitComposer: Component<Props> = (props) => {
   }))
 
   createEffect(on(msg, (m) => {
+    if (amendMode()) return
     if (m) localStorage.setItem(KEY(props.taskId), m)
     else localStorage.removeItem(KEY(props.taskId))
   }))
@@ -51,6 +52,7 @@ export const CommitComposer: Component<Props> = (props) => {
   const runWith = async (op: 'commit' | 'push' | 'amend') => {
     if (submitDisabled() && op !== 'amend') return
     if (op === 'amend' && (busy() || !msg().trim())) return
+    const originTaskId = props.taskId
     setBusy(true)
     let succeeded = false
     try {
@@ -65,9 +67,12 @@ export const CommitComposer: Component<Props> = (props) => {
       setBusy(false)
     }
     if (succeeded) {
-      setMsg('')
-      setAmendMode(false)
-      setMenuPos(undefined)
+      localStorage.removeItem(KEY(originTaskId))
+      if (props.taskId === originTaskId) {
+        setAmendMode(false)
+        setMsg('')
+        setMenuPos(undefined)
+      }
     }
   }
 
@@ -115,6 +120,7 @@ export const CommitComposer: Component<Props> = (props) => {
       else runWith('commit')
     } else if (e.key === 'Escape' && amendMode()) {
       e.preventDefault()
+      e.stopPropagation()
       cancelAmend()
     }
   }

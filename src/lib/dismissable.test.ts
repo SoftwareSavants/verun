@@ -104,4 +104,30 @@ describe('useDismissable', () => {
     expect(closeSecond).toHaveBeenCalledOnce()
     expect(closeFirst).not.toHaveBeenCalled()
   })
+
+  test('ignores Escape during IME composition', () => {
+    const close = vi.fn()
+    overlay(close)
+
+    const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true })
+    document.body.dispatchEvent(ev)
+
+    expect(close).not.toHaveBeenCalled()
+  })
+
+  test('keeps a top dismissable registered if its close handler declines to close', () => {
+    let blocked = true
+    const close = vi.fn(() => {
+      if (!blocked) ctrl.setOpen(false)
+    })
+    const ctrl = overlay(close)
+
+    press('Escape')
+    expect(close).toHaveBeenCalledTimes(1)
+
+    // Still open (e.g. submit finished), so Escape must still close it
+    blocked = false
+    press('Escape')
+    expect(close).toHaveBeenCalledTimes(2)
+  })
 })

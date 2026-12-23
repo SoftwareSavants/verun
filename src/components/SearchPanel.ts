@@ -133,6 +133,7 @@ class VscodeSearchPanel implements Panel {
     if (!query.eq(this.query)) {
       this.query = query
       this.view.dispatch({ effects: setSearchQuery.of(query) })
+      this.updateMatchCount()
     }
   }
 
@@ -140,6 +141,10 @@ class VscodeSearchPanel implements Panel {
     const query = getSearchQuery(this.view.state)
     if (!query.search) {
       this.matchInfo.textContent = ''
+      return
+    }
+    if (!query.valid) {
+      this.matchInfo.textContent = 'Invalid regex'
       return
     }
     const iter = query.getCursor(this.view.state.doc)

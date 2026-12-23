@@ -1,4 +1,4 @@
-import { Component, For, Show, createSignal, createEffect, on } from 'solid-js'
+import { Component, For, Show, createSignal, createEffect, on, onCleanup } from 'solid-js'
 import { clsx } from 'clsx'
 import { getFileIcon } from '../lib/fileIcons'
 
@@ -62,32 +62,39 @@ export const FileMention: Component<Props> = (props) => {
     item?.scrollIntoView({ block: 'nearest' })
   }))
 
-  const handleKeyDown = (e: KeyboardEvent) => {
+  const handleKeyDown = (e: KeyboardEvent): boolean => {
     const items = filtered()
-    if (items.length === 0) return
+    if (items.length === 0) return false
 
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault()
         setSelectedIndex(i => (i + 1) % items.length)
-        break
+        return true
       case 'ArrowUp':
         e.preventDefault()
         setSelectedIndex(i => (i - 1 + items.length) % items.length)
-        break
+        return true
       case 'Enter':
       case 'Tab':
         e.preventDefault()
         props.onSelect(items[selectedIndex()])
-        break
+        return true
       case 'Escape':
         e.preventDefault()
         props.onDismiss()
-        break
+        return true
+      default:
+        return false
     }
   }
 
   ;(window as any).__fileMentionKeyDown = handleKeyDown
+  onCleanup(() => {
+    if ((window as any).__fileMentionKeyDown === handleKeyDown) {
+      delete (window as any).__fileMentionKeyDown
+    }
+  })
 
   // File icons imported from ../lib/fileIcons
 

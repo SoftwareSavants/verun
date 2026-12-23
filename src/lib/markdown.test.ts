@@ -69,6 +69,14 @@ describe('links in rendered markdown', () => {
     expect(openFile).toHaveBeenCalledWith('task-1', 'src/a.ts', 'a.ts')
     expect(setPendingGoToLine).toHaveBeenCalledWith({ taskId: 'task-1', relativePath: 'src/a.ts', line: 12, column: 3 })
   })
+
+  test('Cmd/Ctrl-click on a #fragment anchor does not open tauri://localhost in the browser', () => {
+    vi.mocked(openUrl).mockClear()
+    const div = host(renderMarkdown('[jump](#details)'))
+    const a = div.querySelector('a[href="#details"]')!
+    expect(click(a, true).defaultPrevented).toBe(true)
+    expect(openUrl).not.toHaveBeenCalled()
+  })
 })
 
 describe('code blocks', () => {

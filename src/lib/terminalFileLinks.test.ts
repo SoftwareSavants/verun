@@ -89,37 +89,49 @@ test('only exposes filesystem-validated candidates, including unusual real filen
   expect(validate).toHaveBeenCalledWith(expect.objectContaining({ path: 'accounting.invoices' }))
 })
 
-test('a plain click on a path triggers the popover callback when no text is selected; Cmd/Ctrl-click opens directly', () => {
+test('plain click on a terminal path does nothing; Cmd/Ctrl-click invokes the handler and hover/leave track hovered link', () => {
   const lines = ['see src/a.ts:4']
-  let selected = false
   const term = {
     cols: 40,
-    hasSelection: () => selected,
+    hasSelection: () => false,
     buffer: { active: { length: 1, getLine: (row: number) => lines[row] === undefined ? undefined : {
       isWrapped: false, getCell: (x: number) => ({ getChars: () => lines[row][x] ?? '', getWidth: () => 1 }),
     } } },
   } as unknown as Terminal
   const open = vi.fn()
-  const onPlainClick = vi.fn()
+  const onModClick = vi.fn()
+  const onHover = vi.fn()
+  const onLeave = vi.fn()
   let links: ILink[] | undefined
-  createFileLinkProvider(term, open, undefined, onPlainClick).provideLinks(1, value => { links = value })
+  createFileLinkProvider(term, open, undefined, { onModClick, onHover, onLeave }).provideLinks(1, value => { links = value })
 
-  // Drag-selection suppresses popover
-  selected = true
-  links![0].activate(new MouseEvent('click'), links![0].text)
-  expect(open).not.toHaveBeenCalled()
-  expect(onPlainClick).not.toHaveBeenCalled()
-
-  // Plain click without selection triggers popover
-  selected = false
+  // Plain click does nothing (never interferes with text selection)
   const plain = new MouseEvent('click', { clientX: 80, clientY: 90 })
   links![0].activate(plain, links![0].text)
   expect(open).not.toHaveBeenCalled()
-  expect(onPlainClick).toHaveBeenCalledWith(plain, expect.objectContaining({ path: 'src/a.ts', line: 4 }))
+  expect(onModClick).not.toHaveBeenCalled()
 
-  // Cmd/Ctrl-click opens directly
-  onPlainClick.mockClear()
-  links![0].activate(new MouseEvent('click', { metaKey: true, ctrlKey: true }), links![0].text)
-  expect(open).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/a.ts', line: 4 }))
-  expect(onPlainClick).not.toHaveBeenCalled()
+  // Cmd/Ctrl-click invokes the popover callback with event + link
+  const modClick = new MouseEvent('click', { metaKey: true, ctrlKey: true, clientX: 80, clientY: 90 })
+  links![0].activate(modClick, links![0].text)
+  expect(onModClick).toHaveBeenCalledWith(modClick, expect.objectContaining({ path: 'src/a.ts', line: 4 }))
+  expect(open).not.toHaveBeenCalled()
+
+  // Hover/leave callbacks allow right-click context menu to offer link actions
+  links![0].hover?.(new MouseEvent('mousemove'), links![0].text)
+  expect(onHover).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/a.ts', line: 4 }))
+  links![0].leave?.(new MouseEvent('mouseleave'), links![0].text)
+  expect(onLeave).toHaveBeenCalled()
+
+  // Middle/right-click or active selection never activates a file link
+  onModClick.mockClear()
+  links![0].activate(new MouseEvent('click', { button: 2, metaKey: true, ctrlKey: true }), links![0].text)
+  expect(onModClick).not.toHaveBeenCalled()
+
+  let selected = true
+  const selTerm = { ...term, hasSelection: () => selected } as unknown as Terminal
+  let selLinks: ILink[] | undefined
+  createFileLinkProvider(selTerm, open, undefined, { onModClick }).provideLinks(1, value => { selLinks = value })
+  selLinks![0].activate(new MouseEvent('click', { button: 0, metaKey: true, ctrlKey: true }), selLinks![0].text)
+  expect(onModClick).not.toHaveBeenCalled()
 })

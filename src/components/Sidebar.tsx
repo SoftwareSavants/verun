@@ -390,7 +390,14 @@ export const Sidebar: Component = () => {
             </span>
           }>
             {(() => {
-              let cancelled = false;
+              let settled = false;
+              const commit = (raw: string) => {
+                if (settled) return;
+                settled = true;
+                const val = raw.trim();
+                if (val && val !== (task().name || '')) updateTaskName(task().id, val);
+                setRenamingTaskId(null);
+              };
               return (
                 <input
                   class="text-xs bg-surface-0 text-text-primary ring-1 ring-accent/60 rounded px-1.5 py-0.5 w-full outline-none"
@@ -398,22 +405,18 @@ export const Sidebar: Component = () => {
                   ref={(el) => requestAnimationFrame(() => { el.focus(); el.select() })}
                   onKeyDown={(e) => {
                     e.stopPropagation()
+                    if (e.isComposing || e.keyCode === 229) return
                     if (e.key === 'Enter') {
-                      const val = e.currentTarget.value.trim()
-                      if (val) updateTaskName(task().id, val)
-                      setRenamingTaskId(null)
+                      e.preventDefault()
+                      commit(e.currentTarget.value)
                     } else if (e.key === 'Escape') {
-                      cancelled = true
+                      settled = true
                       setRenamingTaskId(null)
                     }
                   }}
-                  onBlur={(e) => {
-                    if (cancelled) return
-                    const val = e.currentTarget.value.trim()
-                    if (val) updateTaskName(task().id, val)
-                    setRenamingTaskId(null)
-                  }}
+                  onBlur={(e) => commit(e.currentTarget.value)}
                   onClick={(e) => e.stopPropagation()}
+                  onDblClick={(e) => e.stopPropagation()}
                 />
               );
             })()}

@@ -117,4 +117,25 @@ describe('Enter in a dialog that confirms', () => {
 
     expect(onCancel).toHaveBeenCalledOnce()
   })
+
+  test('Escape closes only the dialog and does not leak to behind-window listeners', () => {
+    const behind = vi.fn()
+    window.addEventListener('keydown', behind)
+    const { onCancel, view } = open()
+
+    fireEvent.keyDown(view.getByLabelText('Reason'), { key: 'Escape' })
+    window.removeEventListener('keydown', behind)
+
+    expect(onCancel).toHaveBeenCalledOnce()
+    expect(behind).not.toHaveBeenCalled()
+  })
+
+  test('Enter during IME composition does not confirm the dialog', () => {
+    const { onConfirm, view } = open()
+
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true })
+    view.getByLabelText('Reason').dispatchEvent(ev)
+
+    expect(onConfirm).not.toHaveBeenCalled()
+  })
 })

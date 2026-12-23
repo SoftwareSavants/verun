@@ -22,9 +22,11 @@ vi.mock('../store/agents', () => ({
   agents: [
     {
       id: 'claude', name: 'Claude Code', installed: true, cliVersion: '1.0.0',
+      updateHint: 'npm i -g @anthropic-ai/claude-code',
       models: [
         { id: 'opus', label: 'Opus', description: 'Deep work' },
         { id: 'sonnet', label: 'Sonnet', description: 'Balanced' },
+        { id: 'future', label: 'Future Model', description: 'Needs update', minVersion: '2.0.0' },
       ],
     },
     { id: 'codex', name: 'Codex', installed: true, models: [{ id: 'gpt', label: 'GPT', description: 'Coding' }] },
@@ -444,5 +446,12 @@ describe('<NewSessionMenu />', () => {
       expect(screen.queryByText('Started outside Verun')).toBeNull()
       expect(screen.queryByTitle('Continue this session in Verun')).toBeNull()
     })
+  })
+
+  test('clicking a model whose minVersion exceeds cliVersion shows the agent updateHint', () => {
+    show()
+    hover('Claude Code')
+    fireEvent.click(model(/Future Model/))
+    expect(screen.getByText('npm i -g @anthropic-ai/claude-code')).toBeTruthy()
   })
 })

@@ -14,9 +14,20 @@ import { getXtermTheme, getXtermFontConfig, subscribeXtermToAppearance } from '.
 import { createFileLinkProvider } from '../lib/terminalFileLinks'
 import { openTerminalFile } from '../lib/openTerminalFile'
 import { terminalPasteText } from '../lib/terminalMode'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
-import { TerminalLinkPopover, showTerminalLinkPopover, closeTerminalLinkPopover } from './TerminalLinkPopover'
-import { Copy, ClipboardPaste, Search, CheckSquare, Trash2 } from 'lucide-solid'
+import {
+  TerminalLinkPopover,
+  showTerminalLinkPopover,
+  closeTerminalLinkPopover,
+  setHoveredTerminalLink,
+  getHoveredTerminalLink,
+  formatTerminalFileLabel,
+  revealTerminalFileLink,
+  type HoveredTerminalLink,
+} from './TerminalLinkPopover'
+import { Copy, ClipboardPaste, Search, CheckSquare, Trash2, ExternalLink, FileText, FolderOpen } from 'lucide-solid'
+import { addToast } from '../store/ui'
 import '@xterm/xterm/css/xterm.css'
 
 /**
@@ -34,9 +45,10 @@ const isShiftEnter = (e: KeyboardEvent) =>
 export function setupCaptureKeyHandler(container: HTMLElement, term: XTerm, terminalId: string, isStopped?: Accessor<boolean>, onToggleSearch?: () => void) {
   container.addEventListener('keydown', (e: KeyboardEvent) => {
     const mod = modPressed(e)
+    const key = e.key.toLowerCase()
     const inInput = (e.target as HTMLElement).tagName === 'INPUT'
 
-    if (mod && e.key === 'f') {
+    if (mod && !e.shiftKey && !e.altKey && key === 'f') {
       e.preventDefault()
       e.stopImmediatePropagation()
       onToggleSearch?.()
@@ -45,20 +57,20 @@ export function setupCaptureKeyHandler(container: HTMLElement, term: XTerm, term
     // Let standard text-editing shortcuts pass through to input elements
     if (inInput) return
 
-    if (mod && e.key === 'c') {
+    if (mod && !e.shiftKey && !e.altKey && key === 'c') {
       e.preventDefault()
       e.stopImmediatePropagation()
       const selection = term.getSelection()
       if (selection) navigator.clipboard.writeText(selection)
       return
     }
-    if (mod && e.key === 'a') { e.preventDefault(); term.selectAll(); return }
-    if (mod && e.key === 'k') { e.preventDefault(); term.clear(); return }
+    if (mod && !e.shiftKey && !e.altKey && key === 'a') { e.preventDefault(); term.selectAll(); return }
+    if (mod && !e.shiftKey && !e.altKey && key === 'k') { e.preventDefault(); term.clear(); return }
     if (mod && e.key === 'ArrowUp') { e.preventDefault(); term.scrollToTop(); return }
     if (mod && e.key === 'ArrowDown') { e.preventDefault(); term.scrollToBottom(); return }
     // Block PTY writes when stopped
     if (isStopped?.()) return
-    if (mod && e.key.toLowerCase() === 'v') {
+    if (mod && !e.shiftKey && !e.altKey && key === 'v') {
       e.preventDefault()
       e.stopImmediatePropagation()
       // Images and Finder files paste as quoted paths (agents attach image
@@ -111,21 +123,25 @@ export function setupXtermPassthrough(term: XTerm) {
   })
 }
 
-function attachResizeObserver(container: HTMLElement, entry: XtermEntry, terminalId: string): ResizeObserver {
+function attachResizeObserver(container: HTMLElement, entry: XtermEntry, terminalId: string): () => void {
   let resizeTimer: ReturnType<typeof setTimeout> | undefined
   const observer = new ResizeObserver(() => {
     if (container.clientWidth < 10 || container.clientHeight < 10) return
     clearTimeout(resizeTimer)
     resizeTimer = setTimeout(() => {
+      if (container.clientWidth < 10 || container.clientHeight < 10) return
       entry.fitAddon.fit()
       ipc.ptyResize(terminalId, entry.term.rows, entry.term.cols)
     }, 100)
   })
   observer.observe(container)
-  return observer
+  return () => {
+    clearTimeout(resizeTimer)
+    observer.disconnect()
+  }
 }
 
-function initialFit(entry: XtermEntry, terminalId: string) {
+function initialFit(container: HTMLElement, entry: XtermEntry, terminalId: string) {
   // Wait for the monospace web font to load before doing the first fit -
   // otherwise xterm measures cell metrics off the fallback font, comes up
   // with a tiny cols count, sends a bad ptyResize, and the TUI inside the
@@ -141,6 +157,7 @@ function initialFit(entry: XtermEntry, terminalId: string) {
 
   fontsReady
     .then(() => requestAnimationFrame(() => {
+      if (container.clientWidth < 10 || container.clientHeight < 10) return
       entry.fitAddon.fit()
       ipc.ptyResize(terminalId, entry.term.rows, entry.term.cols)
       // Position the viewport at the latest content BEFORE refresh() paints,
@@ -148,7 +165,10 @@ function initialFit(entry: XtermEntry, terminalId: string) {
       // after refresh produces a one-frame flash of the top of the scrollback.
       entry.term.scrollToBottom()
       entry.term.refresh(0, entry.term.rows - 1)
-      entry.term.focus()
+      const active = document.activeElement
+      if (!active || active === document.body || container.contains(active)) {
+        entry.term.focus()
+      }
     }))
     .catch(() => {})
 }
@@ -212,7 +232,7 @@ export const ShellTerminal: Component<Props> = (props) => {
   let containerRef!: HTMLDivElement
   let terminalRef: HTMLDivElement | undefined
   let searchInputRef: HTMLInputElement | undefined
-  let resizeObserver: ResizeObserver | undefined
+  let detachResizeObserver: (() => void) | undefined
   let searchAddonRef: SearchAddon | undefined
   let resultsDisposable: { dispose(): void } | undefined
   let unsubAppearance: (() => void) | undefined
@@ -235,15 +255,11 @@ export const ShellTerminal: Component<Props> = (props) => {
   }
 
   const toggleSearch = () => {
-    if (showSearch()) {
-      closeSearch()
-    } else {
-      setShowSearch(true)
-      requestAnimationFrame(() => {
-        searchInputRef?.focus()
-        searchInputRef?.select()
-      })
-    }
+    if (!showSearch()) setShowSearch(true)
+    requestAnimationFrame(() => {
+      searchInputRef?.focus()
+      searchInputRef?.select()
+    })
   }
 
   const findNext = () => {
@@ -330,10 +346,13 @@ export const ShellTerminal: Component<Props> = (props) => {
         existing.term.scrollToBottom()
         existing.term.focus()
       })
-      resizeObserver = attachResizeObserver(terminalRef, existing, props.terminalId)
+      detachResizeObserver = attachResizeObserver(terminalRef, existing, props.terminalId)
       unsubAppearance = subscribeXtermToAppearance(
         existing.term,
-        () => existing.fitAddon.fit(),
+        () => {
+          existing.fitAddon.fit()
+          ipc.ptyResize(props.terminalId, existing.term.rows, existing.term.cols)
+        },
         () => renewRenderer(existing),
       )
       unsubLifecycle = attachRendererLifecycle(existing)
@@ -372,8 +391,7 @@ export const ShellTerminal: Component<Props> = (props) => {
       // `click` event so Popover's backdrop `onClick` doesn't close it immediately.
       setTimeout(() => showTerminalLinkPopover(state), 0)
     }
-    const onWebPlainClick = (e: MouseEvent, uri: string) => {
-      if (term.hasSelection()) return
+    const onWebModClick = (e: MouseEvent, uri: string) => {
       openLinkPopover({
         terminalId: props.terminalId,
         kind: 'web',
@@ -382,22 +400,33 @@ export const ShellTerminal: Component<Props> = (props) => {
         y: e.clientY + 6,
       })
     }
-    term.options.linkHandler = {
-      activate: (e, uri) => openWebLink(e, uri, onWebPlainClick),
+    const webHooks = {
+      hover: (_e: MouseEvent, uri: string) => setHoveredTerminalLink(props.terminalId, { kind: 'web', uri }),
+      leave: () => setHoveredTerminalLink(props.terminalId, null),
+      hasSelection: () => term.hasSelection(),
     }
-    term.loadAddon(createWebLinksAddon(onWebPlainClick))
+    term.options.linkHandler = {
+      activate: (e, uri) => openWebLink(e, uri, onWebModClick, webHooks.hasSelection),
+      hover: webHooks.hover,
+      leave: webHooks.leave,
+    }
+    term.loadAddon(createWebLinksAddon(onWebModClick, webHooks))
     term.registerLinkProvider(createFileLinkProvider(
       term,
       link => { void openTerminalFile(props.terminalId, link) },
       async link => { await ipc.resolveTerminalFile(props.terminalId, link.path); return true },
-      (e, link) => {
-        openLinkPopover({
-          terminalId: props.terminalId,
-          kind: 'file',
-          link,
-          x: e.clientX,
-          y: e.clientY + 6,
-        })
+      {
+        onModClick: (e, link) => {
+          openLinkPopover({
+            terminalId: props.terminalId,
+            kind: 'file',
+            link,
+            x: e.clientX,
+            y: e.clientY + 6,
+          })
+        },
+        onHover: (link) => setHoveredTerminalLink(props.terminalId, { kind: 'file', link }),
+        onLeave: () => setHoveredTerminalLink(props.terminalId, null),
       },
     ))
     const unicode11 = new Unicode11Addon()
@@ -445,11 +474,14 @@ export const ShellTerminal: Component<Props> = (props) => {
 
     // The registry's entry is the one every later renderer swap updates.
     const entry = registerXterm(props.terminalId, term, fitAddon, searchAddon, initialWebgl, makeWebgl)
-    initialFit(entry, props.terminalId)
-    resizeObserver = attachResizeObserver(terminalRef, entry, props.terminalId)
+    initialFit(terminalRef, entry, props.terminalId)
+    detachResizeObserver = attachResizeObserver(terminalRef, entry, props.terminalId)
     unsubAppearance = subscribeXtermToAppearance(
       term,
-      () => fitAddon.fit(),
+      () => {
+        fitAddon.fit()
+        ipc.ptyResize(props.terminalId, term.rows, term.cols)
+      },
       () => renewRenderer(entry),
     )
     unsubLifecycle = attachRendererLifecycle(entry)
@@ -458,21 +490,64 @@ export const ShellTerminal: Component<Props> = (props) => {
   onCleanup(() => {
     // Hidden xterms stop parsing output; the store may dispose this one later
     // (LRU) and a remount redraws it from the Rust replay buffer.
+    setHoveredTerminalLink(props.terminalId, null)
     releaseXterm(props.terminalId)
-    resizeObserver?.disconnect()
+    detachResizeObserver?.()
     resultsDisposable?.dispose()
     unsubAppearance?.()
     unsubLifecycle?.()
   })
 
-  const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number } | null>(null)
+  const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number; link: HoveredTerminalLink | null } | null>(null)
   const mod = isMac ? '⌘' : 'Ctrl+'
 
   const terminalMenuItems = (): ContextMenuItem[] => {
     const term = getXtermEntry(props.terminalId)?.term
     const selection = term?.getSelection() ?? ''
     const stopped = !!props.isStopped?.()
+    const link = contextMenu()?.link ?? null
+    const linkItems: ContextMenuItem[] = []
+    if (link?.kind === 'web') {
+      linkItems.push(
+        {
+          label: 'Open Link',
+          icon: ExternalLink,
+          action: () => { void openUrl(link.uri) },
+        },
+        {
+          label: 'Copy Link',
+          icon: Copy,
+          action: () => {
+            void navigator.clipboard.writeText(link.uri).then(() => addToast('Link copied', 'info')).catch(() => {})
+          },
+        },
+        { separator: true },
+      )
+    } else if (link?.kind === 'file') {
+      const label = formatTerminalFileLabel(link.link)
+      linkItems.push(
+        {
+          label: 'Open File',
+          icon: FileText,
+          action: () => { void openTerminalFile(props.terminalId, link.link) },
+        },
+        {
+          label: 'Reveal in Finder',
+          icon: FolderOpen,
+          action: () => { void revealTerminalFileLink(props.terminalId, link.link) },
+        },
+        {
+          label: 'Copy Path',
+          icon: Copy,
+          action: () => {
+            void navigator.clipboard.writeText(label).then(() => addToast('Path copied', 'info')).catch(() => {})
+          },
+        },
+        { separator: true },
+      )
+    }
     return [
+      ...linkItems,
       {
         label: 'Copy',
         icon: Copy,
@@ -576,7 +651,7 @@ export const ShellTerminal: Component<Props> = (props) => {
         onContextMenu={(e) => {
           e.preventDefault()
           closeTerminalLinkPopover(props.terminalId)
-          setContextMenu({ x: e.clientX, y: e.clientY })
+          setContextMenu({ x: e.clientX, y: e.clientY, link: getHoveredTerminalLink(props.terminalId) })
         }}
       />
       <TerminalLinkPopover terminalId={props.terminalId} />

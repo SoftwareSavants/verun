@@ -1271,17 +1271,22 @@ export const CodeEditor: Component<Props> = (props) => {
   onCleanup(() => { unsubTabClose(); unsubTaskCleanup(); unsubBeforeActiveEditorChange() })
 
   const save = async () => {
-    if (isExternalFile(props.relativePath)) return
+    const targetTaskId = props.taskId
+    const targetPath = props.relativePath
+    const contentToSave = editorView ? editorView.state.doc.toString() : currentContent
+    if (isExternalFile(targetPath)) return
     try {
-      const task = await ipc.getTask(props.taskId)
+      const task = await ipc.getTask(targetTaskId)
       if (task) {
-        const ok = await checkBeforeSave(props.taskId, props.relativePath, task.worktreePath, currentContent)
+        const ok = await checkBeforeSave(targetTaskId, targetPath, task.worktreePath, contentToSave)
         if (!ok) return // conflict dialog is now showing; resolution writes the file
       }
-      await ipc.writeTextFile(props.taskId, props.relativePath, currentContent)
-      setOriginalContent(currentContent)
-      setCachedOriginal(props.taskId, props.relativePath, currentContent)
-      setTabDirty(props.taskId, props.relativePath, false)
+      await ipc.writeTextFile(targetTaskId, targetPath, contentToSave)
+      if (props.taskId === targetTaskId && props.relativePath === targetPath) {
+        setOriginalContent(contentToSave)
+      }
+      setCachedOriginal(targetTaskId, targetPath, contentToSave)
+      setTabDirty(targetTaskId, targetPath, false)
     } catch (e) {
       console.error('Save failed:', e)
     }
@@ -1312,9 +1317,10 @@ export const CodeEditor: Component<Props> = (props) => {
   }
 
   let unsubLspReady: (() => void) | undefined
+  let loadSeq = 0
 
   // ── Editor lifecycle ──────────────────────────────────────────────
-  const createEditor = async (doc: string, path: string, worktreePath: string) => {
+  const createEditor = async (doc: string, path: string, worktreePath: string, seq: number) => {
     // Save outgoing editor snapshot (selection + history) as JSON so we can
     // rebuild with fresh extensions on restore — caching EditorState directly
     // pins stale plugin references (notably the LSP plugin's LSPClient).
@@ -1329,7 +1335,7 @@ export const CodeEditor: Component<Props> = (props) => {
       editorView = undefined
     }
 
-    if (!editorParentRef) return
+    if (!editorParentRef || seq !== loadSeq) return
 
     const newKey = cacheKey(props.taskId, path)
     currentFileKey = newKey
@@ -1365,12 +1371,16 @@ export const CodeEditor: Component<Props> = (props) => {
         : 'typescript'
       try {
         const client = await getLspClient(props.taskId, worktreePath)
+        if (seq !== loadSeq) return
         extensions.push(lspCompartment.of(client.plugin(lspFileUri, lspLanguageId)))
       } catch (e) {
+        if (seq !== loadSeq) return
         console.warn('LSP not available:', e)
         extensions.push(lspCompartment.of([]))
       }
     }
+
+    if (!editorParentRef || seq !== loadSeq) return
 
     // Restore selection + history from the cached snapshot if the doc still matches.
     const cached = editorStateCache.get(newKey)
@@ -1428,11 +1438,13 @@ export const CodeEditor: Component<Props> = (props) => {
   createEffect(on(
     [() => props.relativePath, () => reloadNonce(props.taskId, props.relativePath)],
     async ([path]) => {
-    const cached = getCachedContent(props.taskId, path)
-    const cachedOriginal = getCachedOriginal(props.taskId, path)
+    const seq = ++loadSeq
+    const targetTaskId = props.taskId
+    const cached = getCachedContent(targetTaskId, path)
+    const cachedOriginal = getCachedOriginal(targetTaskId, path)
     // The file shown changed on disk (an agent's edit): apply just the changed
     // span to the open document, keeping cursor, scroll, folds and undo.
-    if (editorView && currentFileKey === cacheKey(props.taskId, path) && cached !== undefined && cachedOriginal !== undefined) {
+    if (editorView && currentFileKey === cacheKey(targetTaskId, path) && cached !== undefined && cachedOriginal !== undefined) {
       setOriginalContent(cachedOriginal)
       const shown = editorView.state.doc.toString()
       if (shown !== cached) {
@@ -1449,40 +1461,45 @@ export const CodeEditor: Component<Props> = (props) => {
       currentContent = cached
       setOriginalContent(cachedOriginal)
       try {
-        const task = await ipc.getTask(props.taskId)
-        await createEditor(cached, path, task?.worktreePath ?? '')
+        const task = await ipc.getTask(targetTaskId)
+        if (seq !== loadSeq) return
+        await createEditor(cached, path, task?.worktreePath ?? '', seq)
       } catch {
-        await createEditor(cached, path, '')
+        if (seq !== loadSeq) return
+        await createEditor(cached, path, '', seq)
       }
-      setLoading(false)
+      if (seq === loadSeq) setLoading(false)
       return
     }
 
     setLoading(true)
     try {
-      const task = await ipc.getTask(props.taskId)
-      if (!task) return
+      const task = await ipc.getTask(targetTaskId)
+      if (!task || seq !== loadSeq) return
       // Loading from disk — clear any stale editor state
-      clearEditorStateCache(props.taskId, path)
+      clearEditorStateCache(targetTaskId, path)
       const fullPath = editorFilePath(task.worktreePath, path)
       const text = await ipc.readTextFile(fullPath)
+      if (seq !== loadSeq) return
       currentContent = text
       setOriginalContent(text)
-      setCachedContent(props.taskId, path, text)
-      setCachedOriginal(props.taskId, path, text)
-      setTabDirty(props.taskId, path, false)
+      setCachedContent(targetTaskId, path, text)
+      setCachedOriginal(targetTaskId, path, text)
+      setTabDirty(targetTaskId, path, false)
 
-      await createEditor(text, path, task.worktreePath)
+      await createEditor(text, path, task.worktreePath, seq)
     } catch (e) {
+      if (seq !== loadSeq) return
       currentContent = `Error loading file: ${e}`
-      await createEditor(currentContent, path, '')
+      await createEditor(currentContent, path, '', seq)
     } finally {
-      setLoading(false)
+      if (seq === loadSeq) setLoading(false)
     }
   }))
 
   // Cleanup — save state before destroying so it survives component remount
   onCleanup(() => {
+    loadSeq++
     unsubLspReady?.()
     unsubLspReady = undefined
     snapshotCurrentEditor()
@@ -1528,11 +1545,22 @@ export const CodeEditor: Component<Props> = (props) => {
   }
 
   const handlePaste = async () => {
-    if (!editorView) return
-    const text = await navigator.clipboard.readText()
-    editorView.dispatch(editorView.state.replaceSelection(text))
+    const view = editorView
+    if (!view || view.state.readOnly) return
     setContextMenu(null)
-    editorView.focus()
+    let text = ''
+    try {
+      text = await navigator.clipboard.readText()
+    } catch {
+      try {
+        text = await ipc.readClipboard()
+      } catch {
+        return
+      }
+    }
+    if (!text || view !== editorView || view.state.readOnly) return
+    view.dispatch(view.state.replaceSelection(text))
+    view.focus()
   }
 
   const handleSelectAll = () => {

@@ -640,4 +640,19 @@ describe('MessageInput UI slash commands', () => {
     expect(mocks.renameSessionTitle).toHaveBeenCalledWith('s1', 'Auth refactor')
     expect(mocks.sendMessage).not.toHaveBeenCalled()
   })
+
+  test('pressing Enter after typing @unknown when FileMention has no matches still sends the message', async () => {
+    mocks.sendMessage.mockResolvedValue(true)
+    ;(window as any).__fileMentionKeyDown = () => false
+    const { container } = render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    const el = editor(container)
+    const view = EditorView.findFromDOM(el)!
+    view.dispatch({ changes: { from: 0, to: 0, insert: 'ask @claude' }, selection: { anchor: 11 } })
+    enter(container)
+    await flush()
+    delete (window as any).__fileMentionKeyDown
+
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1)
+    expect(mocks.sendMessage.mock.calls[0].slice(0, 2)).toEqual(['s1', 'ask @claude'])
+  })
 })

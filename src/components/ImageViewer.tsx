@@ -4,6 +4,7 @@ import { Copy, Download, X } from 'lucide-solid'
 import { save } from '@tauri-apps/plugin-dialog'
 import * as ipc from '../lib/ipc'
 import { addToast } from '../store/ui'
+import { registerDismissable } from '../lib/dismissable'
 import { BlobImage } from './BlobImage'
 
 interface Props {
@@ -34,14 +35,8 @@ export const ImageViewer: Component<Props> = (props) => {
 
   createEffect(() => {
     if (!props.open) return
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        props.onClose()
-      }
-    }
-    window.addEventListener('keydown', handler)
-    onCleanup(() => window.removeEventListener('keydown', handler))
+    const unregister = registerDismissable(() => props.onClose())
+    onCleanup(unregister)
   })
 
   const handleCopy = async () => {

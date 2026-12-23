@@ -3,6 +3,8 @@ import { modPressed } from './platform'
 import {
   selectedTaskId,
   showTaskBoard,
+  showSettings,
+  showArchived,
   setSelectedSessionIdForTask,
   rightPanelTab,
   setRightPanelTab,
@@ -52,8 +54,9 @@ export interface TaskShortcutsOptions {
 // drift between shells (issue #243).
 export function useTaskShortcuts(opts: TaskShortcutsOptions = {}) {
   const handleKey = (e: KeyboardEvent) => {
-    if (showTaskBoard()) return
+    if (showTaskBoard() || showSettings() || showArchived()) return
     const tid = selectedTaskId()
+    const key = e.key.toLowerCase()
 
     // Cmd+P — quick file open
     if (modPressed(e) && !e.shiftKey && e.key === 'p' && tid) {
@@ -90,7 +93,7 @@ export function useTaskShortcuts(opts: TaskShortcutsOptions = {}) {
       }
     }
     // Cmd+Shift+T — reopen closed tab
-    if (modPressed(e) && e.shiftKey && e.key === 't' && tid) {
+    if (modPressed(e) && e.shiftKey && key === 't' && tid) {
       e.preventDefault()
       reopenClosedTab(tid)
     }
@@ -98,7 +101,7 @@ export function useTaskShortcuts(opts: TaskShortcutsOptions = {}) {
     // Defaults to the *selected session*'s agent (falling back to the first
     // session, then the task's original agentType) so switching sessions
     // re-anchors the picker. Accounts are the project's: its own comes first.
-    if (modPressed(e) && !e.shiftKey && !e.altKey && e.key === 't' && tid) {
+    if (modPressed(e) && !e.shiftKey && !e.altKey && key === 't' && tid) {
       e.preventDefault()
       const task = taskById(tid)
       const list = sessionsForTask(tid)
@@ -145,7 +148,7 @@ export function useTaskShortcuts(opts: TaskShortcutsOptions = {}) {
       spawnTerminal(tid, 24, 80)
     }
     // Cmd+Shift+B / F5 — toggle the project's start command
-    const isStartStopKey = (modPressed(e) && e.shiftKey && e.key === 'b') || e.key === 'F5'
+    const isStartStopKey = (modPressed(e) && e.shiftKey && key === 'b') || e.key === 'F5'
     if (isStartStopKey && tid) {
       e.preventDefault()
       if (isStartCommandRunning(tid)) {

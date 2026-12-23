@@ -291,4 +291,40 @@ describe('dropping files on the chat', () => {
 
     expect(view.state.doc.toString()).toBe('hello from file')
   })
+
+  test('dropping a file after non-whitespace text inserts a leading space before @mention', async () => {
+    const { container } = renderChat()
+    await flush()
+    const el = editor(container)
+    const view = EditorView.findFromDOM(el)!
+    view.dispatch({ changes: { from: 0, to: 0, insert: 'Check' }, selection: { anchor: 5 } })
+
+    for (const h of drops['tauri://drag-drop'] ?? []) h({ payload: { paths: ['/Users/me/spec.pdf'], position: { x: 100, y: 100 } } })
+    await flush()
+
+    expect(view.state.doc.toString()).toContain('Check @')
+  })
+
+  test('dropping text onto an unrelated input inside the composer wrapper is not hijacked into the composer', async () => {
+    const { container } = renderChat()
+    await flush()
+    const el = editor(container)
+    const view = EditorView.findFromDOM(el)!
+    const composerWrapper = container.querySelector('[data-chat-drop-zone] > div') as HTMLElement
+    const extraInput = document.createElement('input')
+    composerWrapper.appendChild(extraInput)
+
+    const dropEvent = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(dropEvent, 'dataTransfer', {
+      value: {
+        files: [],
+        types: ['text/plain'],
+        getData: (type: string) => (type === 'text/plain' ? 'keep for input' : ''),
+      },
+    })
+    extraInput.dispatchEvent(dropEvent)
+    await flush()
+
+    expect(view.state.doc.toString()).toBe('')
+  })
 })

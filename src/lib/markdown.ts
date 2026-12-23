@@ -190,6 +190,14 @@ export function handleMarkdownLinkClick(e: MouseEvent, taskId?: string) {
   const rawHref = anchor.getAttribute('href')
   if (!rawHref) return
 
+  if (rawHref.startsWith('#')) {
+    const targetId = rawHref.slice(1)
+    if (targetId) {
+      document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+    return
+  }
+
   if (!isFileLinkHref(rawHref) || !taskId) {
     openUrl(anchor.href)
     return

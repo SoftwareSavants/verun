@@ -29,6 +29,7 @@ export const Popover: Component<Props> = (props) => {
         onContextMenu={(e) => { e.preventDefault(); props.onClose() }}
       />
       <div
+        data-context-menu=""
         class={`${props.pos ? 'fixed' : ''} z-50 whitespace-normal bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl animate-in ${props.class || ''}`}
         style={props.pos ? {
           ...(props.align === 'end' ? { right: `${window.innerWidth - props.pos.x}px` } : { left: `${props.pos.x}px` }),
@@ -47,7 +48,11 @@ export const Popover: Component<Props> = (props) => {
             el.style.bottom = 'auto'
           })
         }}
-        onMouseDown={(e) => e.preventDefault()}
+        onMouseDown={(e) => {
+          if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) return
+          e.preventDefault()
+        }}
+        onContextMenu={(e) => e.preventDefault()}
       >
         {props.children}
       </div>

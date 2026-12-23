@@ -131,14 +131,17 @@ export const Layout: Component = () => {
         e.preventDefault()
         setShowSettings(!showSettings())
       }
-      if (e.key === 'Escape' && showTaskBoard()) { e.preventDefault(); setShowTaskBoard(false) }
-      if (e.key === 'Escape' && showSettings()) {
-        e.preventDefault()
-        setShowSettings(false)
-      }
-      if (e.key === 'Escape' && showArchived()) {
-        e.preventDefault()
-        setShowArchived(false)
+      if (e.key === 'Escape') {
+        if (showSettings()) {
+          e.preventDefault()
+          setShowSettings(false)
+        } else if (showArchived()) {
+          e.preventDefault()
+          setShowArchived(false)
+        } else if (showTaskBoard()) {
+          e.preventDefault()
+          setShowTaskBoard(false)
+        }
       }
       // Cmd+Shift+P — command palette
       if (modPressed(e) && e.shiftKey && e.key.toLowerCase() === 'p') {

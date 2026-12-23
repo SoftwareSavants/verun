@@ -48,7 +48,7 @@ export const NewSessionMenu: Component<Props> = (props) => {
   const [modelQuery, setModelQuery] = createSignal('')
   const [recentQuery, setRecentQuery] = createSignal('')
   const [enterTick, setEnterTick] = createSignal(0)
-  const [updateModel, setUpdateModel] = createSignal<ModelOption | null>(null)
+  const [updateRequired, setUpdateRequired] = createSignal<{ model: ModelOption; hint: string } | null>(null)
 
   const installedAgents = () => {
     const list = agents.filter(a => a.installed)
@@ -183,8 +183,9 @@ export const NewSessionMenu: Component<Props> = (props) => {
   const handleModelClick = (model: ModelOption) => {
     const row = hoveredRow()!
     if (model.minVersion && !meetsVersionReq(row.agent.cliVersion, model.minVersion)) {
+      const hint = row.agent.updateHint ?? row.agent.installHint ?? ''
       closeMenu()
-      setUpdateModel(model)
+      setUpdateRequired({ model, hint })
       return
     }
     handleSelect(row.agent.id, model.id, row.choice?.selection)
@@ -526,11 +527,11 @@ export const NewSessionMenu: Component<Props> = (props) => {
       </Show>
 
       <UpdateRequiredDialog
-        open={!!updateModel()}
-        modelName={updateModel()?.label ?? ''}
-        minVersion={updateModel()?.minVersion ?? ''}
-        updateHint={hoveredAgentInfo()?.updateHint ?? hoveredAgentInfo()?.installHint ?? ''}
-        onClose={() => setUpdateModel(null)}
+        open={!!updateRequired()}
+        modelName={updateRequired()?.model.label ?? ''}
+        minVersion={updateRequired()?.model.minVersion ?? ''}
+        updateHint={updateRequired()?.hint ?? ''}
+        onClose={() => setUpdateRequired(null)}
       />
     </>
   )

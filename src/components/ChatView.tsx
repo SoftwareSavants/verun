@@ -1842,13 +1842,18 @@ export const ChatView: Component<Props> = (props) => {
     if (status === 'running') scheduleAutoScroll()
   }))
 
+  let programmaticScroll = false
+  let smoothingToBottom = false
+
   const scheduleAutoScroll = () => {
     if (!autoScroll || !containerRef || scrollRafPending) return
     scrollRafPending = true
     requestAnimationFrame(() => {
       scrollRafPending = false
       if (autoScroll && containerRef) {
+        programmaticScroll = true
         containerRef.scrollTop = containerRef.scrollHeight
+        requestAnimationFrame(() => { programmaticScroll = false })
         noteSeen()
         updateViewportMarks()
       }
@@ -1857,6 +1862,7 @@ export const ChatView: Component<Props> = (props) => {
 
   const scrollToBottom = () => {
     if (!containerRef) return
+    smoothingToBottom = true
     containerRef.scrollTo({ top: containerRef.scrollHeight, behavior: 'smooth' })
     autoScroll = true
     setIsAtBottom(true)
@@ -1896,10 +1902,21 @@ export const ChatView: Component<Props> = (props) => {
     }
   }
 
+  const handleWheel = (e: WheelEvent) => {
+    if (e.deltaY < 0) {
+      autoScroll = false
+      smoothingToBottom = false
+    }
+  }
+
   const handleScroll = () => {
-    if (!containerRef || scrollRafPending) return
+    if (!containerRef || programmaticScroll) return
     const { scrollTop, scrollHeight, clientHeight } = containerRef
     const distFromBottom = scrollHeight - scrollTop - clientHeight
+    if (smoothingToBottom) {
+      if (distFromBottom < 30) smoothingToBottom = false
+      else return
+    }
     autoScroll = distFromBottom < 30
     setIsAtBottom(distFromBottom < 200)
     noteSeen()
@@ -1958,6 +1975,7 @@ export const ChatView: Component<Props> = (props) => {
         ref={containerRef}
         data-chat-scroll
         class="w-full h-full overflow-y-auto overflow-x-hidden"
+        onWheel={handleWheel}
         onScroll={handleScroll}
         onClick={handleLinkClick}
       >

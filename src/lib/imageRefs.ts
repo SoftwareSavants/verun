@@ -43,17 +43,36 @@ export function referencedImageIndices(text: string): Set<number> {
  * inline references stay contiguous with the remaining image attachments.
  */
 export function removeImageRefAndRenumber(text: string, removedIndex: number): string {
-  const stripped = text.replace(IMAGE_REF_RE, (full, numStr: string) => {
-    const n = Number.parseInt(numStr, 10)
-    if (n === removedIndex) return ''
-    if (n > removedIndex) return formatImageRef(n - 1)
-    return full
-  })
-  return stripped
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/^ +/, '')
-    .replace(/ +\n/g, '\n')
-    .replace(/\n +/g, '\n')
+  const ranges = findImageRefRanges(text)
+  if (ranges.length === 0) return text
+  let out = ''
+  let cursor = 0
+  for (const r of ranges) {
+    if (r.index === removedIndex) {
+      let before = text.slice(cursor, r.from)
+      let nextCursor = r.to
+      const charBefore = before.length > 0 ? before[before.length - 1] : (out.length > 0 ? out[out.length - 1] : '')
+      const charAfter = text[nextCursor] ?? ''
+      if (charBefore === ' ' && charAfter === ' ') {
+        nextCursor += 1
+      } else if ((charBefore === '' || charBefore === '\n') && charAfter === ' ') {
+        nextCursor += 1
+      } else if (charBefore === ' ' && (charAfter === '' || charAfter === '\n')) {
+        if (before.length > 0) before = before.slice(0, -1)
+        else if (out.endsWith(' ')) out = out.slice(0, -1)
+      }
+      out += before
+      cursor = nextCursor
+    } else if (r.index > removedIndex) {
+      out += text.slice(cursor, r.from) + formatImageRef(r.index - 1)
+      cursor = r.to
+    } else {
+      out += text.slice(cursor, r.to)
+      cursor = r.to
+    }
+  }
+  out += text.slice(cursor)
+  return out
 }
 
 /**

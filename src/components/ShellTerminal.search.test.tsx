@@ -113,4 +113,18 @@ describe('Escape in the find box', () => {
     expect(behind).toHaveBeenCalledOnce()
     expect(screen.queryByPlaceholderText(FIND)).not.toBeNull()
   })
+
+  test('pressing Cmd+F while find box is already open keeps it open and preserves the query', () => {
+    const input = openFindBox()
+    fireEvent.input(input, { target: { value: 'error' } })
+    expect(input.value).toBe('error')
+
+    // Press Cmd+F again from inside the terminal
+    const host = input.closest('.relative')!
+    fireEvent.keyDown(host, { key: 'f', ctrlKey: true, metaKey: true })
+
+    const stillOpen = screen.queryByPlaceholderText(FIND) as HTMLInputElement | null
+    expect(stillOpen).not.toBeNull()
+    expect(stillOpen!.value).toBe('error')
+  })
 })

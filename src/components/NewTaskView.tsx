@@ -99,6 +99,7 @@ export function NewTaskView(props: {
   const mentionBasePath = () => directory() ?? project()?.repoPath
   const unavailable = () => agents.find(a => a.id === agent())?.installed === false
   let textarea!: HTMLTextAreaElement
+  let draggingInternalText = false
   let fileInput: HTMLInputElement | undefined
   let dropZoneEl: HTMLElement | undefined
 
@@ -263,6 +264,7 @@ export function NewTaskView(props: {
 
   const handleDragOver = (e: DragEvent) => {
     if (source() !== 'local' || sending()) return
+    if (draggingInternalText) return
     e.preventDefault()
     if (hasDraggedFiles(e.dataTransfer)) setDragOver(true)
   }
@@ -273,6 +275,10 @@ export function NewTaskView(props: {
   const handleDrop = async (e: DragEvent) => {
     if (source() !== 'local' || sending()) return
     setDragOver(false)
+    if (draggingInternalText) {
+      draggingInternalText = false
+      return
+    }
     const files = e.dataTransfer?.files
     if (files && files.length > 0) {
       e.preventDefault()
@@ -783,6 +789,8 @@ export function NewTaskView(props: {
                 disabled={sending()}
                 class="w-full min-h-24 max-h-60 resize-none bg-transparent text-sm text-text-primary px-4 pt-3.5 pb-2 outline-none leading-relaxed placeholder:text-text-dim"
                 onInput={e => updateMessage(e.currentTarget.value)}
+                onDragStart={() => { draggingInternalText = true }}
+                onDragEnd={() => { draggingInternalText = false }}
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); handleSendClick() } }}
               />
               {attachmentStrip()}

@@ -105,6 +105,18 @@ Before creating a PR, run `gh issue list` (or search by keyword) to find any ope
 - `Closes #123` when the PR fully resolves the issue
 - `Related to #123` when the PR touches or partially addresses it
 
+## Pre-Ship UX Checklist
+
+Before shipping any UI or interaction change, proactively verify these common failure modes (and add regression tests for each relevant path):
+
+- **Links & selection**: Plain left-click on links in terminals/markdown must stay free for selecting text (`⌘`/Ctrl-click opens or shows link popover; right-click offers link actions); ignore non-primary buttons (`e.button !== 0`) and active selections (`hasSelection()`).
+- **Drag-and-drop & paste**: Support plain text, URLs (`text/uri-list`), text files, binary/image files, and Finder paths; guard internal textarea/editor drags, ignore drops over unrelated inputs/overlays/approvals, and verify leading-space separation for inserted `@mention`/`[Image #N]` tokens.
+- **Keyboard, IME & Escape stacking**: Register overlays/dialogs/lightboxes with `registerDismissable` (never raw bubble-phase `Escape` listeners); ignore `e.isComposing || e.keyCode === 229` and `e.defaultPrevented`; normalize `e.key.toLowerCase()` + `!e.shiftKey` for CapsLock safety; never intercept `Enter` on Tab-focused buttons/selects.
+- **Hidden views & focus**: `TaskPanel` stays mounted with `display: none` behind Settings/Archived/TaskBoard — guard global key handlers, auto-focus, dictation targets, and resize/initialFit against hidden containers (`clientWidth < 10`), covering modals, and active inputs.
+- **Popovers & context menus**: Allow `mousedown` focus on `input, textarea, select, [contenteditable="true"]` inside popovers; mark panels with `data-context-menu=""` and block nested right-click menus.
+- **Async stale-target guards**: Snapshot target IDs (`taskId`, `sessionId`, `relativePath`) and bump a sequence counter before `await` so fast tab/task switches never overwrite another file or wipe another task's draft; flush debounced drafts on switch/unmount.
+- **Scroll & streaming**: Distinguish programmatic auto-scroll from user scroll-up (`wheel` / `scrollTop`) so users can scroll up smoothly while output streams.
+
 ## Definition of Done
 
 A task is only complete when:

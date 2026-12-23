@@ -910,15 +910,20 @@ export const TaskPanel: Component = () => {
                               }
                             >
                               {(() => {
-                                let cancelled = false;
+                                let settled = false;
+                                const initialName = session.name || AGENT_DISPLAY_NAMES[session.agentType];
+                                const commit = (raw: string) => {
+                                  if (settled) return;
+                                  settled = true;
+                                  const val = raw.trim();
+                                  if (val && val !== initialName) renameSession(session.id, val);
+                                  setRenamingSessionId(null);
+                                };
                                 return (
                                   <input
                                     aria-label="Rename session"
                                     class="text-[11px] bg-surface-1 text-text-primary ring-1 ring-accent/60 rounded px-1 py-0 w-28 outline-none"
-                                    value={
-                                      session.name ||
-                                      AGENT_DISPLAY_NAMES[session.agentType]
-                                    }
+                                    value={initialName}
                                     ref={(el) =>
                                       requestAnimationFrame(() => {
                                         el.focus();
@@ -927,22 +932,18 @@ export const TaskPanel: Component = () => {
                                     }
                                     onKeyDown={(e) => {
                                       e.stopPropagation();
+                                      if (e.isComposing || e.keyCode === 229) return;
                                       if (e.key === "Enter") {
-                                        const val = e.currentTarget.value.trim();
-                                        if (val) renameSession(session.id, val);
-                                        setRenamingSessionId(null);
+                                        e.preventDefault();
+                                        commit(e.currentTarget.value);
                                       } else if (e.key === "Escape") {
-                                        cancelled = true;
+                                        settled = true;
                                         setRenamingSessionId(null);
                                       }
                                     }}
-                                    onBlur={(e) => {
-                                      if (cancelled) return;
-                                      const val = e.currentTarget.value.trim();
-                                      if (val) renameSession(session.id, val);
-                                      setRenamingSessionId(null);
-                                    }}
+                                    onBlur={(e) => commit(e.currentTarget.value)}
                                     onClick={(e) => e.stopPropagation()}
+                                    onDblClick={(e) => e.stopPropagation()}
                                   />
                                 );
                               })()}

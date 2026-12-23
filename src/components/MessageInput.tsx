@@ -1,7 +1,7 @@
 import { Component, createMemo, createSignal, createEffect, on, Show, For, onMount, onCleanup } from 'solid-js'
 import { sendMessage, abortMessage, steerSession, clearOutputItems, appendLocalSystemMessage, renameSessionTitle, pendingApprovals, approveToolUse, denyToolUse, answerQuestion, respondToElicitation, sessionCosts, sessionTokens, outputItems, tryDrainSteps, sessionById, updateSessionModel, rateLimitFor, sendStep } from '../store/sessions'
 import { planModeForSession, setPlanModeForSession, thinkingModeForSession, setThinkingModeForSession, fastModeForSession, setFastModeForSession, planFilePathForSession, setPlanFilePathForSession, codexLivePlanForSession } from '../store/sessionContext'
-import { addToast, selectedTaskId, chatPrefillRequest, setChatPrefillRequest, showTaskBoard } from '../store/ui'
+import { addToast, selectedTaskId, chatPrefillRequest, setChatPrefillRequest, showTaskBoard, showSettings, showArchived } from '../store/ui'
 import { isSetupRunning, setupFailed, queueMessage, queuedMessages, clearQueuedMessage } from '../store/setup'
 import { taskById } from '../store/tasks'
 import { addStep, getSteps, updateStep, extractStep } from '../store/steps'
@@ -315,9 +315,28 @@ export const MessageInput: Component<Props> = (props) => {
 
   // Debounced localStorage persistence for drafts
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null
+  let pendingDraftSid: string | null = null
+  const flushPendingDraft = () => {
+    if (!draftSaveTimer) return
+    clearTimeout(draftSaveTimer)
+    draftSaveTimer = null
+    const sid = pendingDraftSid
+    pendingDraftSid = null
+    if (!sid) return
+    const msg = sessionMessages()[sid] ?? ''
+    const atts = sessionAttachments()[sid] ?? []
+    saveDraftMessage(sid, msg)
+    saveDraftAttachments(sid, atts)
+  }
   const persistDraft = (sid: string) => {
+    if (draftSaveTimer && pendingDraftSid && pendingDraftSid !== sid) {
+      flushPendingDraft()
+    }
     if (draftSaveTimer) clearTimeout(draftSaveTimer)
+    pendingDraftSid = sid
     draftSaveTimer = setTimeout(() => {
+      draftSaveTimer = null
+      pendingDraftSid = null
       const msg = sessionMessages()[sid] ?? ''
       const atts = sessionAttachments()[sid] ?? []
       saveDraftMessage(sid, msg)
@@ -325,9 +344,14 @@ export const MessageInput: Component<Props> = (props) => {
     }, 500)
   }
   const clearPersistedDraft = (sid: string) => {
-    if (draftSaveTimer) clearTimeout(draftSaveTimer)
+    if (draftSaveTimer && pendingDraftSid === sid) {
+      clearTimeout(draftSaveTimer)
+      draftSaveTimer = null
+      pendingDraftSid = null
+    }
     clearDraft(sid)
   }
+  onCleanup(flushPendingDraft)
 
   const setMessageRaw = (v: string) => {
     const sid = props.sessionId
@@ -346,16 +370,24 @@ export const MessageInput: Component<Props> = (props) => {
       editorRef.setValue(v, { moveCursorToEnd: v.length > 0 })
     }
   }
-  // Dictation target while a session is open and on screen (the task board hides
-  // the task panel without unmounting it).
-  const dictationTarget = () => !!props.sessionId && !showTaskBoard()
+  // Dictation target while a session is open and on screen (Settings, Archived,
+  // and TaskBoard hide the task panel without unmounting it).
+  const isComposerVisible = () => !showTaskBoard() && !showSettings() && !showArchived()
+  const hasCoveringModal = () => !!document.querySelector('[role="dialog"], [data-new-task-palette], [data-new-session-palette]')
+  const dictationTarget = () => !!props.sessionId && isComposerVisible() && !currentApproval() && !showPlanViewer()
   const [pendingDictationSend, setPendingDictationSend] = createSignal<string | null>(null)
   const isDictatingHere = () => dictationTarget() && voiceState() !== 'idle' && !showVoiceFloatingPill()
   const willAutoSend = () => isDictatingHere() && (pendingDictationSend() === props.sessionId || voiceAutoSend())
 
   createEffect(on(() => props.sessionId, () => {
+    flushPendingDraft()
     setPendingDictationSend(null)
+    setHoveredImage(null)
   }, { defer: true }))
+
+  createEffect(() => {
+    if (currentApproval() || showPlanViewer()) setHoveredImage(null)
+  })
 
   // Disarm send-after-dictation if dictation finishes with no transcript (dropped/silent/cancelled/error).
   // Deferred by one microtask so a synchronous `live.insert` immediately following `release(take)` sees the armed flag first.
@@ -867,8 +899,11 @@ export const MessageInput: Component<Props> = (props) => {
     })
 
     const handler = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+      if (!isComposerVisible() || hasCoveringModal()) return
+      if (currentApproval() || showPlanViewer()) return
       const active = document.activeElement
-      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return
+      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')) return
       if (active && ((active as HTMLElement).isContentEditable || active.closest('.cm-editor'))) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
       if (e.key.length !== 1) return // non-printable
@@ -941,12 +976,14 @@ export const MessageInput: Component<Props> = (props) => {
   /** Insert @-mention tokens at the caret (or at the end if the input isn't focused). */
   const insertMentions = (filePaths: string[]) => {
     if (!editorRef || filePaths.length === 0) return
+    const cur = editorRef.getValue()
     const tokens = filePaths.map(p => `${formatMention(p)} `).join('')
     const focused = editorRef.hasFocus()
     const range = focused
       ? editorRef.getSelection()
-      : { from: editorRef.getValue().length, to: editorRef.getValue().length }
-    editorRef.replaceRange(range.from, range.to, tokens)
+      : { from: cur.length, to: cur.length }
+    const needsLeadSpace = range.from > 0 && !/\s$/.test(cur.slice(0, range.from))
+    editorRef.replaceRange(range.from, range.to, `${needsLeadSpace ? ' ' : ''}${tokens}`)
     editorRef.focus()
   }
 
@@ -1056,6 +1093,7 @@ export const MessageInput: Component<Props> = (props) => {
     }
 
     setSending(true)
+    setHoveredImage(null)
     setEditingMessageIdx(null)
     setEditingStepId(null)
     setSavedDraft('')
@@ -1368,21 +1406,21 @@ export const MessageInput: Component<Props> = (props) => {
   }
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    // Forward to file mention if open
-    if (showFileMention()) {
-      const handler = (window as any).__fileMentionKeyDown
+    if (e.isComposing || e.keyCode === 229) return
+
+    // Forward to file mention if open (only unmodified navigation/selection keys)
+    if (showFileMention() && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const handler = (window as any).__fileMentionKeyDown as ((ev: KeyboardEvent) => boolean | void) | undefined
       if (handler && ['ArrowDown', 'ArrowUp', 'Tab', 'Escape'].includes(e.key)) {
-        handler(e)
-        return
+        if (handler(e) !== false) return
       }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        handler?.(e)
-        return
+      if (handler && e.key === 'Enter' && !e.shiftKey) {
+        if (handler(e) !== false) return
       }
     }
 
     // Forward to command palette if open and actively mounted with items
-    if (showPalette() && skillContext()) {
+    if (showPalette() && skillContext() && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const handler = (window as any).__commandPaletteKeyDown as ((ev: KeyboardEvent) => boolean | void) | undefined
       if (handler && ['ArrowDown', 'ArrowUp', 'Tab', 'Escape'].includes(e.key)) {
         if (handler(e) !== false) return
@@ -1663,14 +1701,25 @@ export const MessageInput: Component<Props> = (props) => {
     onCleanup(() => { for (const u of unlisteners) u.then(fn => fn()).catch(() => {}) })
   })
 
+  const isOtherEditableTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Element)) return false
+    if (target.closest('.composer-editor')) return false
+    return !!target.closest('input, textarea, select, [contenteditable="true"]')
+  }
+
   const handleDragOver = (e: DragEvent) => {
+    if (currentApproval() || showPlanViewer() || isOtherEditableTarget(e.target)) return
     e.preventDefault()
     if (hasDraggedFiles(e.dataTransfer)) setDragOver(true)
   }
-  const handleDragLeave = (_e: DragEvent) => { setDragOver(false) }
+  const handleDragLeave = (e: DragEvent) => {
+    if (e.currentTarget && e.relatedTarget instanceof Node && (e.currentTarget as HTMLElement).contains(e.relatedTarget)) return
+    setDragOver(false)
+  }
   const handleDrop = async (e: DragEvent) => {
     setDragOver(false)
     if (e.defaultPrevented) return
+    if (currentApproval() || showPlanViewer() || isOtherEditableTarget(e.target)) return
     const files = e.dataTransfer?.files
     if (files && files.length > 0) {
       e.preventDefault()
@@ -1688,13 +1737,18 @@ export const MessageInput: Component<Props> = (props) => {
   const isEditableFocused = (el: Element | null): boolean =>
     !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || (el as HTMLElement).isContentEditable || !!el.closest('.cm-editor'))
 
+  const isButtonLikeFocused = (el: Element | null): boolean =>
+    !!el && !!el.closest('button, a, select')
+
   // Keyboard shortcuts for approval/question UI
   onMount(() => {
     const approvalKeyHandler = (e: KeyboardEvent) => {
-      // Plan response: Enter to approve (only when feedback input or composer isn't focused)
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+      if (!isComposerVisible() || hasCoveringModal()) return
+      // Plan response: Enter to approve (only when feedback input, composer, or a button isn't focused)
       if (showPlanResponse() && !currentApproval()) {
         const isInputFocused = isEditableFocused(document.activeElement)
-        if (e.key === 'Enter' && !e.shiftKey && !isInputFocused && !planActionPending()) {
+        if (e.key === 'Enter' && !e.shiftKey && !isInputFocused && !isButtonLikeFocused(document.activeElement) && !planActionPending()) {
           e.preventDefault()
           handleApprovePlan()
           return
@@ -1727,6 +1781,7 @@ export const MessageInput: Component<Props> = (props) => {
       if (isQuestion()) {
         const q = currentQuestion()
         if (!q) return
+        if (e.key === 'Enter' && isButtonLikeFocused(document.activeElement)) return
         const isInputFocused = isEditableFocused(document.activeElement)
         const action = decideQuestionKeyAction({
           key: e.key,
@@ -1764,6 +1819,9 @@ export const MessageInput: Component<Props> = (props) => {
 
       // Skip shortcuts when plan viewer is active (it has its own input)
       if (showPlanViewer()) return
+
+      // If user tabbed to a button (e.g. Deny), let Enter press that button
+      if (e.key === 'Enter' && isButtonLikeFocused(document.activeElement)) return
 
       // Skip y/n shortcuts when an input is focused
       const isInputFocused = isEditableFocused(document.activeElement)

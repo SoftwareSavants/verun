@@ -35,11 +35,17 @@ export function findFileLinks(text: string): FileLink[] {
   return links
 }
 
+export interface FileLinkHooks {
+  onModClick?: (e: MouseEvent, link: FileLink) => void
+  onHover?: (link: FileLink) => void
+  onLeave?: () => void
+}
+
 export function createFileLinkProvider(
   term: Terminal,
   open: (link: FileLink) => void,
   validate?: (link: FileLink) => Promise<boolean>,
-  onPlainClick?: (e: MouseEvent, link: FileLink) => void,
+  hooks?: FileLinkHooks,
 ): ILinkProvider {
   return { provideLinks(y, callback) {
     const buffer = term.buffer.active
@@ -101,15 +107,16 @@ export function createFileLinkProvider(
       text: text.slice(link.start, link.end),
       range: { start: starts[link.start], end: ends[link.end - 1] },
       decorations: { pointerCursor: true, underline: true },
-      // Cmd/Ctrl-click opens immediately; a plain click without an active
-      // drag-selection shows a compact action popover at the cursor.
+      // Plain clicks do nothing so clicking/selecting text is never interrupted;
+      // Cmd/Ctrl-click triggers the popover callback (or opens directly).
+      // Hover/leave power right-click menus.
       activate: (e: MouseEvent) => {
-        if (modPressed(e)) {
-          open(link)
-        } else if (!term.hasSelection?.()) {
-          onPlainClick?.(e, link)
-        }
+        if (e.button !== 0 || !modPressed(e) || term.hasSelection?.()) return
+        if (hooks?.onModClick) hooks.onModClick(e, link)
+        else open(link)
       },
+      hover: () => hooks?.onHover?.(link),
+      leave: () => hooks?.onLeave?.(),
     })))
     if (!validate) { publish(candidates); return }
     // Validation uses Rust IPC, never browser filesystem access. Missing files

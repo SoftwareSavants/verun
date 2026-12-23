@@ -144,3 +144,33 @@ describe('Cmd+V in terminals', () => {
     expect(paste).toHaveBeenCalledWith("'/tmp/verun-paste/shot.png' ")
   })
 })
+
+describe('Terminal shortcuts with CapsLock and Shift modifiers', () => {
+  test('Cmd+F/C/A/K work with CapsLock (uppercase key) and Cmd+Shift+F is not hijacked', () => {
+    const container = document.createElement('div')
+    const selectAll = vi.fn()
+    const clear = vi.fn()
+    const onSearch = vi.fn()
+    const term = { getSelection: () => 'hello', selectAll, clear } as unknown as XTerm
+    Object.assign(navigator, { clipboard: { writeText: vi.fn(() => Promise.resolve()) } })
+    setupCaptureKeyHandler(container, term, 'term-1', undefined, onSearch)
+
+    // Cmd+Shift+F should pass through to workspace search, not trigger terminal find
+    const shiftFind = keydown({ key: 'F', metaKey: true, shiftKey: true })
+    container.dispatchEvent(shiftFind)
+    expect(onSearch).not.toHaveBeenCalled()
+    expect(shiftFind.defaultPrevented).toBe(false)
+
+    // CapsLock Cmd+F (uppercase F without shift) triggers terminal find
+    const capsFind = keydown({ key: 'F', metaKey: true, shiftKey: false })
+    container.dispatchEvent(capsFind)
+    expect(onSearch).toHaveBeenCalledTimes(1)
+    expect(capsFind.defaultPrevented).toBe(true)
+
+    // CapsLock Cmd+A and Cmd+K work
+    container.dispatchEvent(keydown({ key: 'A', metaKey: true }))
+    expect(selectAll).toHaveBeenCalledTimes(1)
+    container.dispatchEvent(keydown({ key: 'K', metaKey: true }))
+    expect(clear).toHaveBeenCalledTimes(1)
+  })
+})

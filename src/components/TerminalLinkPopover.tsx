@@ -4,15 +4,29 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import { editorFilePath } from '../lib/editorFilePath'
 import * as ipc from '../lib/ipc'
 import { openTerminalFile } from '../lib/openTerminalFile'
-import { isMac } from '../lib/platform'
 import type { FileLink } from '../lib/terminalFileLinks'
 import { taskById } from '../store/tasks'
 import { addToast } from '../store/ui'
 import { Popover } from './Popover'
 
+export type HoveredTerminalLink =
+  | { kind: 'web'; uri: string }
+  | { kind: 'file'; link: FileLink }
+
 export type TerminalLinkPopoverState =
   | { terminalId: string; kind: 'web'; uri: string; x: number; y: number }
   | { terminalId: string; kind: 'file'; link: FileLink; x: number; y: number }
+
+const hoveredLinks = new Map<string, HoveredTerminalLink>()
+
+export function setHoveredTerminalLink(terminalId: string, link: HoveredTerminalLink | null) {
+  if (link) hoveredLinks.set(terminalId, link)
+  else hoveredLinks.delete(terminalId)
+}
+
+export function getHoveredTerminalLink(terminalId: string): HoveredTerminalLink | null {
+  return hoveredLinks.get(terminalId) ?? null
+}
 
 const [activeLink, setActiveLink] = createSignal<TerminalLinkPopoverState | null>(null)
 
@@ -26,8 +40,19 @@ export function closeTerminalLinkPopover(terminalId?: string) {
   }
 }
 
-function formatFileLabel(link: FileLink): string {
+export function formatTerminalFileLabel(link: FileLink): string {
   return link.line > 1 ? `${link.path}:${link.line}` : link.path
+}
+
+export async function revealTerminalFileLink(terminalId: string, link: FileLink) {
+  try {
+    const { taskId, relativePath } = await ipc.resolveTerminalFile(terminalId, link.path)
+    const wt = taskById(taskId)?.worktreePath
+    const target = wt ? editorFilePath(wt, relativePath) : link.path
+    await ipc.revealInFinder(target)
+  } catch (error) {
+    addToast(error instanceof Error ? error.message : String(error), 'error')
+  }
 }
 
 const ITEM_CLS =
@@ -43,7 +68,6 @@ export const TerminalLinkPopover: Component<{ terminalId: string }> = (props) =>
     const state = activeLink()
     return state && state.terminalId === props.terminalId ? state : null
   }
-  const mod = isMac ? '⌘-click' : 'Ctrl-click'
 
   onCleanup(() => closeTerminalLinkPopover(props.terminalId))
 
@@ -59,14 +83,7 @@ export const TerminalLinkPopover: Component<{ terminalId: string }> = (props) =>
 
   const revealFile = async (terminalId: string, link: FileLink) => {
     close()
-    try {
-      const { taskId, relativePath } = await ipc.resolveTerminalFile(terminalId, link.path)
-      const wt = taskById(taskId)?.worktreePath
-      const target = wt ? editorFilePath(wt, relativePath) : link.path
-      await ipc.revealInFinder(target)
-    } catch (error) {
-      addToast(error instanceof Error ? error.message : String(error), 'error')
-    }
+    await revealTerminalFileLink(terminalId, link)
   }
 
   return (
@@ -99,7 +116,6 @@ export const TerminalLinkPopover: Component<{ terminalId: string }> = (props) =>
                 >
                   <ExternalLink size={12} class="shrink-0 text-text-dim" />
                   <span class="flex-1 truncate">Open</span>
-                  <span class="ml-3 text-[10px] text-text-dim shrink-0">{mod}</span>
                 </button>
                 <button
                   type="button"
@@ -114,7 +130,7 @@ export const TerminalLinkPopover: Component<{ terminalId: string }> = (props) =>
             )
           }
 
-          const label = formatFileLabel(state.link)
+          const label = formatTerminalFileLabel(state.link)
           return (
             <>
               <div
@@ -134,7 +150,6 @@ export const TerminalLinkPopover: Component<{ terminalId: string }> = (props) =>
               >
                 <FileText size={12} class="shrink-0 text-text-dim" />
                 <span class="flex-1 truncate">Open file</span>
-                <span class="ml-3 text-[10px] text-text-dim shrink-0">{mod}</span>
               </button>
               <button
                 type="button"

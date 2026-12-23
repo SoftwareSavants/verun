@@ -25,6 +25,13 @@ describe('imageRefs', () => {
     expect(removeImageRefAndRenumber('[Image #1] hello', 1)).toBe('hello')
   })
 
+  test('preserves code indentation and multi-space alignment when removing an image ref', () => {
+    const code = 'Fix [Image #1] in:\n```ts\n  function foo() {\n    return  42\n  }\n```'
+    expect(removeImageRefAndRenumber(code, 1)).toBe(
+      'Fix in:\n```ts\n  function foo() {\n    return  42\n  }\n```'
+    )
+  })
+
   test('parses both @file mentions and [Image #N] tokens in order', () => {
     const segs = parseRichMessageSegments('Check @src/App.tsx and [Image #1] vs [Image #2]')
     expect(segs).toEqual([

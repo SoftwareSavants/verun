@@ -164,7 +164,8 @@ export const CodeTextarea: Component<Props> = (props) => {
       class="code-textarea w-full rounded-lg bg-surface-1 ring-1 ring-outline/8 focus-within:ring-accent/40 overflow-hidden"
       onKeyDown={(e) => {
         // Cmd/Ctrl+Enter dispatched at DOM level in case the CM keymap is
-        // shadowed by an outer handler; the CM keymap also handles it.
+        // shadowed by an outer handler; skip if CM's Mod-Enter already handled it.
+        if (e.defaultPrevented) return
         if (modPressed(e) && e.key === 'Enter') {
           e.preventDefault()
           props.onSave?.()

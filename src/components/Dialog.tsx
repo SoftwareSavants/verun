@@ -1,4 +1,5 @@
 import { Component, JSX, Show, createEffect, onCleanup } from 'solid-js'
+import { registerDismissable } from '../lib/dismissable'
 
 interface Props {
   open: boolean
@@ -29,8 +30,9 @@ export const Dialog: Component<Props> = (props) => {
 
   createEffect(() => {
     if (!props.open) return
+    const unregister = registerDismissable(() => props.onClose())
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') props.onClose()
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if (e.key === 'Enter' && props.onConfirm) {
         // Native selects use Enter to commit their choice, not the dialog.
         if (e.target instanceof HTMLSelectElement) return
@@ -41,12 +43,17 @@ export const Dialog: Component<Props> = (props) => {
       }
     }
     window.addEventListener('keydown', handler)
-    onCleanup(() => window.removeEventListener('keydown', handler))
+    onCleanup(() => {
+      unregister()
+      window.removeEventListener('keydown', handler)
+    })
   })
 
   return (
     <Show when={props.open}>
       <div
+        role="dialog"
+        aria-modal="true"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
         onMouseDown={(e) => { mouseDownOnBackdrop = e.target === e.currentTarget }}
         onClick={(e) => {
