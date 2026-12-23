@@ -15,7 +15,7 @@ export const KeepAwakeButton: Component = () => {
   const report = (e: unknown) => console.error('keep awake:', e)
 
   const items = (): ContextMenuItem[] => [
-    { label: 'Keep awake while agents work', icon: keepAwakeAuto() ? Check : undefined, action: () => setKeepAwakeAuto(!keepAwakeAuto()) },
+    { label: 'Keep awake while agents work', checked: keepAwakeAuto(), icon: keepAwakeAuto() ? Check : undefined, action: () => setKeepAwakeAuto(!keepAwakeAuto()) },
     { separator: true },
     { heading: 'Keep screen on for' },
     ...KEEP_AWAKE_DURATIONS.map(d => ({

@@ -11,6 +11,9 @@ interface Props {
   placement?: 'below' | 'above'
   /** `end`: `pos.x` is the popover's right edge, for anchors near the right of a pane. */
   align?: 'start' | 'end'
+  /** Set false for instant 0ms popup (e.g. context menus). Defaults to true. */
+  animate?: boolean
+  role?: 'menu' | 'listbox' | 'dialog'
   class?: string
   children: JSX.Element
 }
@@ -30,7 +33,8 @@ export const Popover: Component<Props> = (props) => {
       />
       <div
         data-context-menu=""
-        class={`${props.pos ? 'fixed' : ''} z-50 whitespace-normal bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl animate-in ${props.class || ''}`}
+        role={props.role}
+        class={`${props.pos ? 'fixed' : ''} z-50 whitespace-normal bg-surface-2 ring-1 ring-outline/8 rounded-md shadow-xl ${props.animate === false ? '' : 'animate-in'} ${props.class || ''}`}
         style={props.pos ? {
           ...(props.align === 'end' ? { right: `${window.innerWidth - props.pos.x}px` } : { left: `${props.pos.x}px` }),
           ...(props.placement === 'above' ? { bottom: `${window.innerHeight - props.pos.y}px` } : { top: `${props.pos.y}px` }),

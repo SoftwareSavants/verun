@@ -4,6 +4,7 @@ mod activity;
 pub mod agent;
 mod blob;
 mod clipboard;
+mod context_menu;
 mod bts_scaffold;
 mod claude_control;
 mod claude_home;
@@ -598,6 +599,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             activity::session_activity_snapshot,
+            context_menu::show_context_menu,
             keep_awake::keep_awake_status,
             keep_awake::keep_awake_set_agents_working,
             keep_awake::keep_awake_set_manual,

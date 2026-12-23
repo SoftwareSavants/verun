@@ -914,3 +914,27 @@ export const scheduleSessionWakeup = (
 
 export const cancelSessionWakeups = (sessionId: string) =>
   invoke<void>('cancel_session_wakeups', { sessionId })
+
+export type NativeContextMenuItem =
+  | {
+      kind: 'action'
+      id: number
+      label: string
+      shortcut?: string
+      disabled?: boolean
+      danger?: boolean
+      checked?: boolean
+    }
+  | { kind: 'separator' }
+  | { kind: 'heading'; label: string }
+
+export interface ShowContextMenuRequest {
+  items: NativeContextMenuItem[]
+  x?: number
+  y?: number
+  placement?: 'below' | 'above'
+  theme?: 'light' | 'dark'
+}
+
+export const showContextMenu = (req: ShowContextMenuRequest) =>
+  invoke<number | null>('show_context_menu', { req })

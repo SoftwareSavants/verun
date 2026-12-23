@@ -80,9 +80,7 @@ export const CommitComposer: Component<Props> = (props) => {
     if (menuPos()) { setMenuPos(undefined); return }
     if (!chevronRef) return
     const r = chevronRef.getBoundingClientRect()
-    const menuWidth = 180
-    const menuHeight = 60
-    setMenuPos({ x: r.right - menuWidth, y: r.top - menuHeight - 4 })
+    setMenuPos({ x: r.left, y: r.top - 4 })
   }
 
   const enterAmendMode = () => {
@@ -173,6 +171,7 @@ export const CommitComposer: Component<Props> = (props) => {
       <ContextMenu
         open={!!menuPos()}
         pos={menuPos()}
+        placement="above"
         items={menuItems()}
         onClose={() => setMenuPos(undefined)}
         minWidth="min-w-44"
