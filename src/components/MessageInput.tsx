@@ -32,6 +32,7 @@ import { clearDraft, loadDraftAttachments, loadDraftMessage, onDraftAppended, sa
 import { formatCost as fmtCost, formatTokens as fmtTokens, formatDurationShort } from '../lib/format'
 import { decidePlanAction } from '../lib/planAction'
 import { isImagePath, mentionPathForFile } from '../lib/composerFiles'
+import { extractDroppedText, hasDraggedFiles, readDroppedTextFiles } from '../lib/composerDrop'
 import { formatMention } from '../lib/mentions'
 import { decideQuestionKeyAction, QUESTION_SKIP_MESSAGE } from '../lib/questionKeyAction'
 import { decideApprovalKeyAction } from '../lib/approvalKeyAction'
@@ -914,10 +915,27 @@ export const MessageInput: Component<Props> = (props) => {
     editorRef.focus()
   }
 
+  const insertDroppedText = (raw: string) => {
+    if (!editorRef || !props.sessionId || !raw) return
+    const focused = editorRef.hasFocus()
+    const range = focused
+      ? editorRef.getSelection()
+      : { from: editorRef.getValue().length, to: editorRef.getValue().length }
+    editorRef.insertText(raw, range)
+    editorRef.focus()
+  }
+
   const addFiles = async (files: FileList | File[]) => {
-    const results = await Promise.all(Array.from(files).map(fileToAttachmentRef))
+    const list = Array.from(files)
+    const imageFiles = list.filter(f => SUPPORTED_IMAGE_TYPES.has(f.type))
+    const otherFiles = list.filter(f => !SUPPORTED_IMAGE_TYPES.has(f.type))
+    const [results, droppedText] = await Promise.all([
+      Promise.all(imageFiles.map(fileToAttachmentRef)),
+      readDroppedTextFiles(otherFiles),
+    ])
     const valid = results.filter((a): a is AttachmentRef => a !== null)
     appendImagesWithInlineRefs(valid)
+    if (droppedText) insertDroppedText(droppedText)
   }
 
   /** Insert @-mention tokens at the caret (or at the end if the input isn't focused). */
@@ -1645,13 +1663,25 @@ export const MessageInput: Component<Props> = (props) => {
     onCleanup(() => { for (const u of unlisteners) u.then(fn => fn()).catch(() => {}) })
   })
 
-  const handleDragOver = (e: DragEvent) => { e.preventDefault(); setDragOver(true) }
-  const handleDragLeave = (e: DragEvent) => { e.preventDefault(); setDragOver(false) }
-  const handleDrop = async (e: DragEvent) => {
+  const handleDragOver = (e: DragEvent) => {
     e.preventDefault()
+    if (hasDraggedFiles(e.dataTransfer)) setDragOver(true)
+  }
+  const handleDragLeave = (_e: DragEvent) => { setDragOver(false) }
+  const handleDrop = async (e: DragEvent) => {
     setDragOver(false)
+    if (e.defaultPrevented) return
     const files = e.dataTransfer?.files
-    if (files && files.length > 0) await addFiles(files)
+    if (files && files.length > 0) {
+      e.preventDefault()
+      await addFiles(files)
+      return
+    }
+    const text = extractDroppedText(e.dataTransfer)
+    if (text) {
+      e.preventDefault()
+      insertDroppedText(text)
+    }
   }
 
 
@@ -2404,6 +2434,7 @@ export const MessageInput: Component<Props> = (props) => {
             onSelectionChange={(pos) => { if (!dictating) updateOverlays(undefined, pos) }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
+            onDropFiles={(files) => { setDragOver(false); void addFiles(files) }}
             onFocus={() => updateOverlays()}
             onBlur={() => {
               setShowPalette(false)

@@ -8,6 +8,7 @@ import {
   EditorView,
   WidgetType,
   drawSelection,
+  dropCursor,
   keymap,
   type Command as CmCommand,
   type DecorationSet,
@@ -28,6 +29,7 @@ import {
   insertNewline,
 } from '@codemirror/commands'
 import { modPressed } from '../lib/platform'
+import { extractDroppedText } from '../lib/composerDrop'
 import { findImageRefRanges } from '../lib/imageRefs'
 import { getBlobObjectUrl, peekBlobObjectUrl } from '../lib/blobCache'
 import type { AttachmentRef } from '../types'
@@ -109,6 +111,7 @@ interface Props {
   onSelectionChange?: (pos: number) => void
   onKeyDown?: (e: KeyboardEvent) => void
   onPaste?: (e: ClipboardEvent) => void
+  onDropFiles?: (files: FileList) => void
   onFocus?: () => void
   onBlur?: () => void
   onMentionClick?: (filePath: string) => void
@@ -575,6 +578,7 @@ export const ComposerEditor: Component<Props> = (props) => {
   const createExtensions = () => [
     composerTheme,
     drawSelection(),
+    dropCursor(),
     EditorView.lineWrapping,
     EditorView.contentAttributes.of({
       spellcheck: 'true',
@@ -618,6 +622,35 @@ export const ComposerEditor: Component<Props> = (props) => {
             selection: { anchor: nextPos },
             scrollIntoView: true,
             userEvent: 'input.paste',
+          })
+          return true
+        },
+        drop(e, v) {
+          if (props.editable === false) return false
+          const dt = e.dataTransfer
+          if (!dt) return false
+          if (dt.files && dt.files.length > 0) {
+            e.preventDefault()
+            props.onDropFiles?.(dt.files)
+            return true
+          }
+          // Let CodeMirror's built-in drop handler process standard "Text" drops
+          // (preserves drag-moving selected text inside the editor).
+          if (dt.getData('Text')) return false
+          const raw = extractDroppedText(dt)
+          if (!raw) return false
+          e.preventDefault()
+          const text = normalizeNewlines(raw)
+          const pos = v.posAtCoords({ x: e.clientX, y: e.clientY }, false)
+          const sel = v.state.selection.main
+          const from = pos ?? sel.from
+          const to = pos ?? sel.to
+          v.focus()
+          v.dispatch({
+            changes: { from, to, insert: text },
+            selection: { anchor: from + text.length },
+            scrollIntoView: true,
+            userEvent: 'input.drop',
           })
           return true
         },

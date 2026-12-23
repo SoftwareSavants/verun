@@ -16,6 +16,7 @@ import { dictationInsertText, insertDictation } from '../lib/dictationInsert'
 import { typeText } from '../lib/typeText'
 import { uploadAttachments } from '../lib/binary'
 import { isImagePath, mentionPathForFile } from '../lib/composerFiles'
+import { extractDroppedText, hasDraggedFiles, readDroppedTextFiles } from '../lib/composerDrop'
 import { formatMention } from '../lib/mentions'
 import { fileDrag, onFileDrop } from '../store/fileDrag'
 import * as ipc from '../lib/ipc'
@@ -110,11 +111,33 @@ export function NewTaskView(props: {
     }
   }
 
+  const insertDroppedText = (raw: string) => {
+    if (!raw) return
+    const text = raw.replace(/\r\n?/g, '\n')
+    const cur = message()
+    const focused = !!textarea && document.activeElement === textarea
+    const start = focused ? textarea.selectionStart : cur.length
+    const end = focused ? textarea.selectionEnd : cur.length
+    updateMessage(cur.slice(0, start) + text + cur.slice(end))
+    if (textarea) {
+      const nextPos = start + text.length
+      textarea.focus()
+      textarea.setSelectionRange(nextPos, nextPos)
+    }
+  }
+
   const addFiles = async (files: FileList | File[]) => {
     const originDraftId = draftId()
-    const results = await Promise.all(Array.from(files).map(fileToAttachmentRef))
+    const list = Array.from(files)
+    const imageFiles = list.filter(f => SUPPORTED_IMAGE_TYPES.has(f.type))
+    const otherFiles = list.filter(f => !SUPPORTED_IMAGE_TYPES.has(f.type))
+    const [results, droppedText] = await Promise.all([
+      Promise.all(imageFiles.map(fileToAttachmentRef)),
+      readDroppedTextFiles(otherFiles),
+    ])
     const valid = results.filter((a): a is AttachmentRef => a !== null)
     appendAttachmentsToDraft(originDraftId, valid)
+    if (droppedText && draftId() === originDraftId) insertDroppedText(droppedText)
   }
 
   /** Insert @-mention tokens at the textarea caret (or at the end if unfocused). */
@@ -241,7 +264,7 @@ export function NewTaskView(props: {
   const handleDragOver = (e: DragEvent) => {
     if (source() !== 'local' || sending()) return
     e.preventDefault()
-    setDragOver(true)
+    if (hasDraggedFiles(e.dataTransfer)) setDragOver(true)
   }
   const handleDragLeave = (e: DragEvent) => {
     if (!e.currentTarget || (e.relatedTarget instanceof Node && (e.currentTarget as HTMLElement).contains(e.relatedTarget))) return
@@ -249,10 +272,18 @@ export function NewTaskView(props: {
   }
   const handleDrop = async (e: DragEvent) => {
     if (source() !== 'local' || sending()) return
-    e.preventDefault()
     setDragOver(false)
     const files = e.dataTransfer?.files
-    if (files && files.length > 0) await addFiles(files)
+    if (files && files.length > 0) {
+      e.preventDefault()
+      await addFiles(files)
+      return
+    }
+    const text = extractDroppedText(e.dataTransfer)
+    if (text) {
+      e.preventDefault()
+      insertDroppedText(text)
+    }
   }
 
   createEffect(on(() => [props.projectId, project()?.id], (_, previous) => {

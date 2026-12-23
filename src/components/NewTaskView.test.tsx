@@ -584,3 +584,22 @@ test('pressing Enter while dictating stops recording and starts the task when tr
   mocks.targets[mocks.targets.length - 1].insert('build feature')
   await waitFor(() => expect(mocks.start).toHaveBeenCalledTimes(1))
 })
+
+test('dropping plain text onto the new task prompt inserts it at the caret', async () => {
+  render(() => <NewTaskView projectId="p" onClose={() => {}} />)
+  const ta = prompt()
+  fireEvent.input(ta, { target: { value: 'Fix bug' } })
+  ta.focus()
+  ta.setSelectionRange(4, 4)
+
+  const dropEvent = new Event('drop', { bubbles: true, cancelable: true })
+  Object.defineProperty(dropEvent, 'dataTransfer', {
+    value: {
+      files: [],
+      types: ['text/plain'],
+      getData: (type: string) => (type === 'text/plain' ? 'critical ' : ''),
+    },
+  })
+  ta.dispatchEvent(dropEvent)
+  await waitFor(() => expect(ta.value).toBe('Fix critical bug'))
+})

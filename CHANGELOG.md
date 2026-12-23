@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Composer text drag-and-drop: dragging plain text, links (`text/uri-list`), or plain-text files into the chat composer (`MessageInput` / `ComposerEditor`) or New Task prompt (`NewTaskView`) now inserts the text at the drop/caret position with a live CodeMirror `dropCursor()` instead of being swallowed by the file-only drop handler
 - Merge conflicts status moved from `Needs you` (attention/error styling) into `In review` (`review` column, amber icon) so conflicting PRs no longer pin tasks to the top of the sidebar or override running/background status
 - Live-update session status preservation: persisted and restored Claude terminal `ActivitySnapshot` (phase, pending waits, native session ID, background counts) across `restart_for_update` so surviving terminals no longer reset to "unknown status" (with hook relay retry on `ConnectionRefused` during the restart window); replaced the background-only guard on between-turn main-agent output with per-turn `aborted_turn` tracking so reattached chat sessions streaming live logs immediately flip to `running` while post-abort trailing chunks stay `idle`; promoted `busy` sessions to `running` on reattach and bidirectionally in `list_sessions`
 

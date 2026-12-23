@@ -210,4 +210,85 @@ describe('dropping files on the chat', () => {
     const sendBtn = container.querySelector('button[title="Send (Enter)"]') as HTMLButtonElement
     expect(sendBtn.disabled).toBe(true)
   })
+
+  test('dropping plain text onto the composer inserts it at the caret', async () => {
+    const { container } = renderChat()
+    await flush()
+    const el = editor(container)
+    const view = EditorView.findFromDOM(el)!
+    view.dispatch({ changes: { from: 0, to: 0, insert: 'Hello world' }, selection: { anchor: 6 } })
+    el.focus()
+
+    // Dispatch on the composer wrapper (outside .cm-content) with text/plain only
+    const composerWrapper = container.querySelector('[data-chat-drop-zone] > div') as HTMLElement
+    const dropEvent = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(dropEvent, 'dataTransfer', {
+      value: {
+        files: [],
+        types: ['text/plain'],
+        getData: (type: string) => (type === 'text/plain' ? 'brave ' : ''),
+      },
+    })
+    composerWrapper.dispatchEvent(dropEvent)
+    await flush()
+
+    expect(view.state.doc.toString()).toBe('Hello brave world')
+  })
+
+  test('dropping a dragged link (text/uri-list) onto the composer inserts the URL', async () => {
+    const { container } = renderChat()
+    await flush()
+    const el = editor(container)
+    const view = EditorView.findFromDOM(el)!
+
+    const dropEvent = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(dropEvent, 'dataTransfer', {
+      value: {
+        files: [],
+        types: ['text/uri-list'],
+        getData: (type: string) => (type === 'text/uri-list' ? '# comment\nhttps://verun.dev\n' : ''),
+      },
+    })
+    el.dispatchEvent(dropEvent)
+    await flush()
+
+    expect(view.state.doc.toString()).toBe('https://verun.dev')
+  })
+
+  test('dragging plain text over the composer does not show the file-drop banner', async () => {
+    const { container } = renderChat()
+    await flush()
+    const composerWrapper = container.querySelector('[data-chat-drop-zone] > div') as HTMLElement
+    const dragOver = new Event('dragover', { bubbles: true, cancelable: true })
+    Object.defineProperty(dragOver, 'dataTransfer', {
+      value: { files: [], types: ['text/plain'] },
+    })
+    composerWrapper.dispatchEvent(dragOver)
+    await flush()
+
+    expect(dragOver.defaultPrevented).toBe(true)
+    expect(container.textContent).not.toContain('Drop files here...')
+  })
+
+  test('dropping a plain-text File object inserts its text into the composer', async () => {
+    const { container } = renderChat()
+    await flush()
+    const el = editor(container)
+    const view = EditorView.findFromDOM(el)!
+
+    const txtFile = new File(['hello from file'], 'notes.txt', { type: 'text/plain' })
+    const composerWrapper = container.querySelector('[data-chat-drop-zone] > div') as HTMLElement
+    const dropEvent = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(dropEvent, 'dataTransfer', {
+      value: {
+        files: [txtFile],
+        types: ['Files'],
+        getData: () => '',
+      },
+    })
+    composerWrapper.dispatchEvent(dropEvent)
+    await flush()
+
+    expect(view.state.doc.toString()).toBe('hello from file')
+  })
 })
