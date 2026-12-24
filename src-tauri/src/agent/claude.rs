@@ -54,9 +54,14 @@ impl Agent for Claude {
         use crate::agent::ModelOption;
         vec![
             ModelOption::new(
-                "claude-opus-5-5",
-                "Claude Opus 5.5",
-                "Recommended for most workloads",
+                "claude-opus-5-6",
+                "Claude Opus 5.6",
+                "Recommended flagship for complex coding, vision, and agentic work",
+            ),
+            ModelOption::new(
+                "claude-sonnet-5-6",
+                "Claude Sonnet 5.6",
+                "Fast everyday coding and balanced intelligence",
             ),
             ModelOption::new(
                 "claude-fable-5-2",
@@ -64,25 +69,32 @@ impl Agent for Claude {
                 "Most capable for demanding reasoning and long-horizon work",
             ),
             ModelOption::new(
+                "claude-haiku-5-5",
+                "Claude Haiku 5.5",
+                "Fastest for quick answers and high-volume tasks",
+            ),
+            ModelOption::new(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                "Previous-generation Opus",
+            ),
+            ModelOption::new(
+                "claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                "Previous-generation Sonnet",
+            ),
+            ModelOption::new(
                 "claude-fable-5-1",
                 "Claude Fable 5.1",
                 "Previous-generation Fable",
             ),
-            ModelOption::new("claude-opus-5", "Claude Opus 5", "Previous-generation Opus"),
-            ModelOption::new(
-                "claude-sonnet-5",
-                "Claude Sonnet 5",
-                "Balanced speed and intelligence",
-            ),
-            ModelOption::new(
-                "claude-opus-4-8",
-                "Claude Opus 4.8",
-                "Previous-generation Opus",
-            ),
+            ModelOption::new("claude-opus-5", "Claude Opus 5", "Earlier Opus"),
+            ModelOption::new("claude-sonnet-5", "Claude Sonnet 5", "Earlier Sonnet"),
+            ModelOption::new("claude-opus-4-8", "Claude Opus 4.8", "Earlier Opus"),
             ModelOption::new(
                 "claude-haiku-4-5",
                 "Claude Haiku 4.5",
-                "Fastest for quick answers",
+                "Earlier Haiku",
             ),
         ]
     }

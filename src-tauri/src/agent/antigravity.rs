@@ -151,14 +151,19 @@ impl Agent for Antigravity {
                 "Frontier agentic coding & complex software engineering (1M context)",
             ),
             ModelOption::new(
-                "gemini-4-hydrogen",
-                "Gemini 4 Hydrogen",
-                "Fast everyday execution & lower-latency tasks",
+                "gemini-helium",
+                "Gemini Helium",
+                "High-speed workhorse for everyday coding & subagents (1M context)",
             ),
             ModelOption::new(
                 "gemini-4-carbon",
                 "Gemini 4 Carbon",
                 "Deep, long-horizon architecture & reasoning",
+            ),
+            ModelOption::new(
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                "Fast everyday execution & lower-latency tasks",
             ),
             ModelOption::new(
                 "gemini-4-argon",

@@ -46,8 +46,10 @@ impl Agent for Cursor {
             ModelOption::new("auto", "Auto", ""),
             ModelOption::new("composer-2-fast", "Composer 2 Fast", "Default"),
             ModelOption::new("composer-2", "Composer 2", "Balanced"),
-            ModelOption::new("gpt-5.3-codex", "Codex 5.3", "Coding"),
-            ModelOption::new("gpt-5.2", "GPT-5.2", "OpenAI"),
+            ModelOption::new("claude-opus-5-6", "Claude Opus 5.6", "Anthropic"),
+            ModelOption::new("claude-sonnet-5-6", "Claude Sonnet 5.6", "Anthropic"),
+            ModelOption::new("gpt-6.3-astra", "GPT-6.3 Astra", "OpenAI"),
+            ModelOption::new("gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI"),
         ]
     }
 

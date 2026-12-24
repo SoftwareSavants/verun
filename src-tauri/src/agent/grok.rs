@@ -101,8 +101,10 @@ impl Agent for Grok {
     /// logged in). First entry is the default.
     fn available_models(&self) -> Vec<ModelOption> {
         vec![
-            ModelOption::new("grok-4.6", "Grok 4.6", "xAI frontier coding model"),
-            ModelOption::new("grok-4.5", "Grok 4.5", "Previous Grok model"),
+            ModelOption::new("grok-4.7", "Grok 4.7", "xAI frontier coding and reasoning model"),
+            ModelOption::new("grok-4.6", "Grok 4.6", "Previous Grok coding model"),
+            ModelOption::new("grok-4.5", "Grok 4.5", "Earlier Grok model"),
+            ModelOption::new("grok-4.3", "Grok 4.3", "1M context window"),
         ]
     }
 

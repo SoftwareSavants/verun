@@ -1177,31 +1177,36 @@ mod tests {
     }
 
     #[test]
-    fn claude_available_models_default_to_opus_5_5() {
+    fn claude_available_models_default_to_opus_5_6_and_include_sonnet_5_6() {
         let models = Claude.available_models();
-        assert_eq!(models[0].id, "claude-opus-5-5");
-        assert_eq!(models[0].label, "Claude Opus 5.5");
-        assert_eq!(models[1].id, "claude-fable-5-2");
-        assert_eq!(models[1].label, "Claude Fable 5.2");
-        // Sessions pinned to the previous Fable keep a named model.
+        assert_eq!(models[0].id, "claude-opus-5-6");
+        assert_eq!(models[0].label, "Claude Opus 5.6");
+        assert_eq!(models[1].id, "claude-sonnet-5-6");
+        assert_eq!(models[1].label, "Claude Sonnet 5.6");
+        assert_eq!(models[2].id, "claude-fable-5-2");
+        assert_eq!(models[2].label, "Claude Fable 5.2");
+        assert!(models.iter().any(|m| m.id == "claude-haiku-5-5"));
+        // Sessions pinned to earlier models keep named entries.
+        assert!(models.iter().any(|m| m.id == "claude-opus-5-5"));
+        assert!(models.iter().any(|m| m.id == "claude-sonnet-5-5"));
         assert!(models.iter().any(|m| m.id == "claude-fable-5-1"));
     }
 
     #[test]
-    fn claude_available_models_include_opus_5_5() {
+    fn claude_available_models_include_opus_5_6() {
         let models = Claude.available_models();
         let opus = models
             .iter()
-            .find(|m| m.id == "claude-opus-5-5")
-            .expect("Opus 5.5 must be selectable");
-        assert_eq!(opus.label, "Claude Opus 5.5");
+            .find(|m| m.id == "claude-opus-5-6")
+            .expect("Opus 5.6 must be selectable");
+        assert_eq!(opus.label, "Claude Opus 5.6");
         let args = Claude.build_session_args(&SessionArgs {
             model: Some(&opus.id),
             ..default_args()
         });
         assert!(args
             .windows(2)
-            .any(|pair| pair == ["--model", "claude-opus-5-5"]));
+            .any(|pair| pair == ["--model", "claude-opus-5-6"]));
     }
 
     // ── Persistence + abort strategy + stream encoders ──────────────────
@@ -1481,12 +1486,16 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
                 "gpt-6-astra",
                 "gpt-6.1-sol",
                 "gpt-5.6-sol",
                 "gpt-5.6-terra",
                 "gpt-5.6-luna",
-                "gpt-5.5",
             ]
         );
     }
@@ -1664,7 +1673,9 @@ mod tests {
         assert!(!a.defers_resume_id_until_turn_end());
         assert!(!a.supports_effort());
         assert!(!a.supports_plan_mode());
-        assert_eq!(a.available_models()[0].id, "grok-4.6");
+        assert_eq!(a.available_models()[0].id, "grok-4.7");
+        assert!(a.available_models().iter().any(|m| m.id == "grok-4.6"));
+        assert!(a.available_models().iter().any(|m| m.id == "grok-4.3"));
         assert_eq!(a.model_list_args(), Some(vec!["models".to_string()]));
     }
 
@@ -2078,7 +2089,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_rpc_encode_turn_defaults_collaboration_model_to_gpt_6_astra() {
+    fn codex_rpc_encode_turn_defaults_collaboration_model_to_gpt_6_3_astra() {
         let bytes = Codex
             .rpc_encode_turn(
                 13,
@@ -2096,7 +2107,7 @@ mod tests {
         let v = parse_rpc_frame(&bytes);
         assert_eq!(
             v["params"]["collaborationMode"]["settings"]["model"],
-            "gpt-6-astra"
+            "gpt-6.3-astra"
         );
     }
 
@@ -2364,6 +2375,7 @@ mod tests {
         let models = agent.available_models();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids[0], "gemini-4-neon");
+        assert!(ids.contains(&"gemini-helium"));
         assert!(ids.contains(&"gemini-4-hydrogen"));
         assert!(ids.contains(&"gemini-4-carbon"));
     }

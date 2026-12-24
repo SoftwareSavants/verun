@@ -87,6 +87,10 @@ impl Agent for Codex {
         "npm i -g @openai/codex"
     }
 
+    fn update_hint(&self) -> &'static str {
+        "codex update"
+    }
+
     fn docs_url(&self) -> &'static str {
         "https://github.com/openai/codex#installation"
     }
@@ -95,34 +99,54 @@ impl Agent for Codex {
         use crate::agent::ModelOption;
         vec![
             ModelOption::new(
+                "gpt-6.3-astra",
+                "GPT-6.3 Astra",
+                "Most capable for complex code, design, and deep reasoning",
+            ),
+            ModelOption::new(
+                "gpt-6.2-sol",
+                "GPT-6.2 Sol",
+                "Latest workhorse model for everyday coding and agentic work",
+            ),
+            ModelOption::new(
+                "gpt-6.2-astra",
+                "GPT-6.2 Astra",
+                "Previous-generation Astra flagship",
+            ),
+            ModelOption::new(
+                "gpt-6.1-terra",
+                "GPT-6.1 Terra",
+                "Balanced everyday model with visual reasoning",
+            ),
+            ModelOption::new(
+                "gpt-6-luna",
+                "GPT-6 Luna",
+                "Fast and affordable for high-volume tasks",
+            ),
+            ModelOption::new(
                 "gpt-6-astra",
                 "GPT-6 Astra",
-                "Most capable for complex code, apps, and research",
+                "Earlier GPT-6 Astra flagship",
             ),
             ModelOption::new(
                 "gpt-6.1-sol",
                 "GPT-6.1 Sol",
-                "Latest workhorse model for coding and everyday work",
+                "Earlier GPT-6.1 workhorse model",
             ),
             ModelOption::new(
                 "gpt-5.6-sol",
                 "GPT-5.6 Sol",
-                "Most capable GPT-5.6 for complex coding and research",
+                "Previous-generation GPT-5.6 coding model",
             ),
             ModelOption::new(
                 "gpt-5.6-terra",
                 "GPT-5.6 Terra",
-                "Balanced everyday model at lower cost",
+                "Previous-generation balanced model",
             ),
             ModelOption::new(
                 "gpt-5.6-luna",
                 "GPT-5.6 Luna",
-                "Fast and affordable",
-            ),
-            ModelOption::new(
-                "gpt-5.5",
-                "GPT-5.5",
-                "Previous-generation flagship (retires Oct 2026)",
+                "Previous-generation fast model",
             ),
         ]
     }
@@ -335,7 +359,7 @@ impl Agent for Codex {
             CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS
         };
         let settings = json!({
-            "model": p.model.unwrap_or("gpt-6-astra"),
+            "model": p.model.unwrap_or("gpt-6.3-astra"),
             "reasoning_effort": p.effort.unwrap_or("medium"),
             "developer_instructions": developer_instructions,
         });
