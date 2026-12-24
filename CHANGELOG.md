@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.25.1 - 2026-12-24
+
+- Mobile companion voice transcription fix: added `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE` / `65534`) PCM `SubFormat` decoding in `decode_wav_to_16k_f32` so macOS `afconvert`-converted audio transcribes cleanly without `unsupported_wav_format` errors
+- Mobile companion Recent ordering & Terminal-task UI support: sorted `list_tasks` by latest session `lastActiveAt DESC` with `isRunning` and `isTerminal` metadata, bridged live Claude Terminal `session-activity` phases to mobile, routed mobile prompts (with attachments) and interrupt/abort commands directly into active Claude Terminal PTYs via bracketed paste so desktop terminals stay open while UI-mode output streams live, and normalized `agentProgress` / desktop-only items instead of leaking raw JSON
+
 ## 0.25.0 - 2026-12-24
 
 - Latest model catalog across providers: added Claude Opus 5.6 (new default), Claude Sonnet 5.6, Claude Sonnet 5.5, and Claude Haiku 5.5 for Claude Code; GPT-6.3 Astra (new default), GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra, and GPT-6 Luna for Codex (plus `codex update` hint); Grok 4.7 (new default) and Grok 4.3 for Grok; Gemini Helium for Antigravity; and updated Cursor fallback models

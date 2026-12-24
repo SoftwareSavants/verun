@@ -80,18 +80,58 @@ impl Bridge {
         }
 
         // session-output needs to carry the session_id explicitly because
-        // the frontend payload structure puts items under sessionId.
+        // the frontend payload structure puts items under sessionId. Normalize
+        // items here too so desktop-only variants (like agentProgress) never
+        // leak as raw JSON in live mobile streams.
         let tx = self.tx.clone();
         app.listen("session-output", move |ev| {
-            let json: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+            let mut json: serde_json::Value =
+                serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
             let session_id = json
                 .get("sessionId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
+                let normalized: Vec<serde_json::Value> = items
+                    .iter()
+                    .filter_map(|it| super::dispatch::normalize_output_item(it.clone()))
+                    .collect();
+                if normalized.is_empty() {
+                    return;
+                }
+                if let Some(obj) = json.as_object_mut() {
+                    obj.insert("items".into(), serde_json::Value::Array(normalized));
+                }
+            }
             let _ = tx.send(BridgeEvent::SessionOutput {
                 session_id,
                 payload: json,
+            });
+        });
+
+        // Bridge Claude terminal activity phases (`session-activity`) into
+        // `session-status` so terminal-mode tasks reflect live working/idle
+        // state in mobile UI mode.
+        let tx = self.tx.clone();
+        app.listen("session-activity", move |ev| {
+            let json: serde_json::Value =
+                serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+            let Some(session_id) = json.get("sessionId").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let phase = json.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+            let status = match phase {
+                "working" | "waiting" => "running",
+                "failed" => "error",
+                "idle" | "ended" => "idle",
+                _ => return,
+            };
+            let _ = tx.send(BridgeEvent::SessionStatus {
+                payload: serde_json::json!({
+                    "sessionId": session_id,
+                    "status": status,
+                }),
             });
         });
     }

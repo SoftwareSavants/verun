@@ -4,7 +4,7 @@
 //! serde deserialize time. All argument structs use `camelCase` to match
 //! `@verun-cloud/protocol`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -202,6 +202,7 @@ fn is_allowed_voice_mime(mime: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn select_companion_tasks(tasks: Vec<db::Task>, max_bytes: usize) -> Vec<db::Task> {
     let mut out = Vec::new();
     // Account for JSON array framing `[]` and `,` separators.
@@ -219,6 +220,55 @@ fn select_companion_tasks(tasks: Vec<db::Task>, max_bytes: usize) -> Vec<db::Tas
         }
         total_bytes += sep + item_len;
         out.push(task);
+    }
+    out
+}
+
+fn select_companion_tasks_with_activity(
+    tasks: Vec<db::Task>,
+    task_activity: &HashMap<String, i64>,
+    running_tasks: &HashSet<String>,
+    terminal_tasks: &HashSet<String>,
+    max_bytes: usize,
+) -> Vec<Value> {
+    let mut enriched: Vec<(i64, i64, Value)> = Vec::new();
+    for task in tasks {
+        if task.archived {
+            continue;
+        }
+        let last_active = task_activity
+            .get(&task.id)
+            .copied()
+            .unwrap_or(task.created_at)
+            .max(task.created_at);
+        let is_running = running_tasks.contains(&task.id);
+        let is_terminal = terminal_tasks.contains(&task.id);
+        let Ok(mut val) = serde_json::to_value(&task) else {
+            continue;
+        };
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("lastActiveAt".into(), Value::Number(last_active.into()));
+            obj.insert("isRunning".into(), Value::Bool(is_running));
+            obj.insert("isTerminal".into(), Value::Bool(is_terminal));
+        }
+        enriched.push((last_active, task.created_at, val));
+    }
+    // Sort most recently active first so mobile matches Desktop's Recent view
+    // and never drops active older tasks when applying the 56 KiB Noise cap.
+    enriched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = Vec::new();
+    let mut total_bytes: usize = 2;
+    for (_, _, val) in enriched {
+        let Ok(item_len) = serde_json::to_vec(&val).map(|b| b.len()) else {
+            continue;
+        };
+        let sep = if out.is_empty() { 0 } else { 1 };
+        if !out.is_empty() && total_bytes + sep + item_len > max_bytes {
+            break;
+        }
+        total_bytes += sep + item_len;
+        out.push(val);
     }
     out
 }
@@ -377,18 +427,109 @@ pub async fn dispatch_call(
         PhoneCommand::ListTasks => {
             let a: ListTasksArgs = decode(args)?;
             let tasks = db::list_tasks_for_project(&deps.pool, &a.project_id).await?;
-            let active = select_companion_tasks(tasks, MAX_LIST_TASKS_BYTES);
-            encode(&active)
+            let activity_rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+                "SELECT task_id, MAX(COALESCE(last_active_at, started_at)) \
+                 FROM sessions WHERE closed_at IS NULL GROUP BY task_id",
+            )
+            .fetch_all(&deps.pool)
+            .await
+            .unwrap_or_default();
+            let mut task_activity: HashMap<String, i64> = HashMap::new();
+            for (tid, ts) in activity_rows {
+                if let Some(ts) = ts {
+                    task_activity.insert(tid, ts);
+                }
+            }
+
+            let mut running_tasks: HashSet<String> = HashSet::new();
+            let mut terminal_tasks: HashSet<String> = HashSet::new();
+            let mut active_session_ids: HashSet<String> = deps
+                .active
+                .iter()
+                .filter(|e| e.value().busy.load(std::sync::atomic::Ordering::SeqCst))
+                .map(|e| e.key().clone())
+                .collect();
+
+            if let Some(app) = app {
+                if let Some(ct_map) = app.try_state::<crate::claude_terminal::ClaudeTerminalMap>() {
+                    for entry in ct_map.iter() {
+                        if deps.pty_map.contains_key(&entry.value().terminal_id) {
+                            terminal_tasks.insert(entry.value().task_id.clone());
+                        }
+                    }
+                }
+                if let Some(store) = app.try_state::<crate::activity::ActivityStore>() {
+                    for act in store.snapshot() {
+                        if matches!(
+                            act.phase,
+                            crate::activity::Phase::Working | crate::activity::Phase::Waiting
+                        ) {
+                            active_session_ids.insert(act.session_id);
+                        }
+                    }
+                }
+            }
+            for sid in active_session_ids {
+                if let Ok(Some(s)) = db::get_session(&deps.pool, &sid).await {
+                    running_tasks.insert(s.task_id);
+                }
+            }
+
+            let active = select_companion_tasks_with_activity(
+                tasks,
+                &task_activity,
+                &running_tasks,
+                &terminal_tasks,
+                MAX_LIST_TASKS_BYTES,
+            );
+            Ok(Value::Array(active))
         }
         PhoneCommand::ListSessions => {
             let a: ListSessionsArgs = decode(args)?;
             let mut sessions = db::list_sessions_for_task(&deps.pool, &a.task_id).await?;
-            task::reconcile_listed_sessions(&deps.active, &deps.db_tx, &mut sessions);
-            encode(&sessions)
+            let terminal_running = active_terminal_session_ids(app);
+            // Reconcile non-terminal sessions against `deps.active`, preserving
+            // live Claude Terminal sessions tracked by `ActivityStore`.
+            let mut non_terminal: Vec<db::Session> = Vec::with_capacity(sessions.len());
+            let mut order: Vec<(usize, bool)> = Vec::with_capacity(sessions.len());
+            let mut terminal_only: Vec<db::Session> = Vec::new();
+            for s in sessions.drain(..) {
+                if terminal_running.contains(&s.id) {
+                    order.push((terminal_only.len(), true));
+                    terminal_only.push(s);
+                } else {
+                    order.push((non_terminal.len(), false));
+                    non_terminal.push(s);
+                }
+            }
+            task::reconcile_listed_sessions(&deps.active, &deps.db_tx, &mut non_terminal);
+            for s in &mut terminal_only {
+                s.status = "running".to_string();
+            }
+            let mut non_term_opt: Vec<Option<db::Session>> =
+                non_terminal.into_iter().map(Some).collect();
+            let mut term_opt: Vec<Option<db::Session>> =
+                terminal_only.into_iter().map(Some).collect();
+            let merged: Vec<db::Session> = order
+                .into_iter()
+                .filter_map(|(idx, is_term)| {
+                    if is_term {
+                        term_opt[idx].take()
+                    } else {
+                        non_term_opt[idx].take()
+                    }
+                })
+                .collect();
+            encode(&merged)
         }
         PhoneCommand::GetSession => {
             let a: GetSessionArgs = decode(args)?;
-            let s = db::get_session(&deps.pool, &a.id).await?;
+            let mut s = db::get_session(&deps.pool, &a.id).await?;
+            if let Some(ref mut sess) = s {
+                if active_terminal_session_ids(app).contains(&sess.id) {
+                    sess.status = "running".to_string();
+                }
+            }
             encode(&s)
         }
         PhoneCommand::GetOutputLines => {
@@ -418,6 +559,16 @@ pub async fn dispatch_call(
         }
         PhoneCommand::InterruptSession => {
             let a: SessionIdArgs = decode(args)?;
+            if let Some(app) = app {
+                if let Some(tid) = live_claude_terminal_id(app, deps, &a.session_id) {
+                    crate::activity::terminal_interrupt(app, &tid);
+                    let map = deps.pty_map.clone();
+                    tokio::task::spawn_blocking(move || crate::pty::write_pty(&map, &tid, b"\x1b"))
+                        .await
+                        .map_err(|e| format!("pty_interrupt_join: {e}"))??;
+                    return Ok(serde_json::json!({ "ok": true }));
+                }
+            }
             task::interrupt_session(&deps.active, &a.session_id).await?;
             Ok(serde_json::json!({ "ok": true }))
         }
@@ -429,6 +580,14 @@ pub async fn dispatch_call(
         PhoneCommand::AbortMessage => {
             let app = app.ok_or_else(|| "headless_unsupported".to_string())?;
             let a: SessionIdArgs = decode(args)?;
+            if let Some(tid) = live_claude_terminal_id(app, deps, &a.session_id) {
+                crate::activity::terminal_interrupt(app, &tid);
+                let map = deps.pty_map.clone();
+                tokio::task::spawn_blocking(move || crate::pty::write_pty(&map, &tid, b"\x1b"))
+                    .await
+                    .map_err(|e| format!("pty_abort_join: {e}"))??;
+                return Ok(serde_json::json!({ "ok": true }));
+            }
             task::abort_message(app, &deps.db_tx, &deps.active, &a.session_id).await?;
             Ok(serde_json::json!({ "ok": true }))
         }
@@ -441,15 +600,28 @@ pub async fn dispatch_call(
             encode(&entries)
         }
         PhoneCommand::GetActiveSessions => {
-            // Only report sessions with an active turn in flight (`busy == true`),
-            // not persistent CLI processes sitting warm/idle between turns.
-            let ids: Vec<String> = deps
+            // Report both busy chat sessions and live Claude terminal sessions
+            // currently in Working/Waiting phase.
+            let mut ids: HashSet<String> = deps
                 .active
                 .iter()
                 .filter(|e| e.value().busy.load(std::sync::atomic::Ordering::SeqCst))
                 .map(|e| e.key().clone())
                 .collect();
-            encode(&ids)
+            if let Some(app) = app {
+                if let Some(store) = app.try_state::<crate::activity::ActivityStore>() {
+                    for act in store.snapshot() {
+                        if matches!(
+                            act.phase,
+                            crate::activity::Phase::Working | crate::activity::Phase::Waiting
+                        ) {
+                            ids.insert(act.session_id);
+                        }
+                    }
+                }
+            }
+            let out: Vec<String> = ids.into_iter().collect();
+            encode(&out)
         }
         PhoneCommand::UploadBlobChunk => {
             let a: UploadBlobChunkArgs = decode(args)?;
@@ -467,6 +639,35 @@ pub async fn dispatch_call(
     }
 }
 
+fn active_terminal_session_ids(app: Option<&AppHandle>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(app) = app else {
+        return out;
+    };
+    if let Some(store) = app.try_state::<crate::activity::ActivityStore>() {
+        for act in store.snapshot() {
+            if matches!(
+                act.phase,
+                crate::activity::Phase::Working | crate::activity::Phase::Waiting
+            ) {
+                out.insert(act.session_id);
+            }
+        }
+    }
+    out
+}
+
+fn live_claude_terminal_id(
+    app: &AppHandle,
+    deps: &BridgeDeps,
+    session_id: &str,
+) -> Option<String> {
+    let ct_map = app.try_state::<crate::claude_terminal::ClaudeTerminalMap>()?;
+    let entry = ct_map.get(session_id)?;
+    let tid = entry.terminal_id.clone();
+    deps.pty_map.contains_key(&tid).then_some(tid)
+}
+
 async fn send_message(
     app: &AppHandle,
     deps: &BridgeDeps,
@@ -478,6 +679,79 @@ async fn send_message(
     let t = db::get_task(&deps.pool, &session.task_id)
         .await?
         .ok_or_else(|| format!("task_not_found: {}", session.task_id))?;
+
+    // If this session currently has a live Claude Terminal PTY open on Desktop,
+    // inject the prompt directly into the terminal (bracketed paste + Enter) so
+    // the Desktop terminal stays open and claude_transcript_tail streams the
+    // turn live back to Mobile's UI mode.
+    if let Some(terminal_id) = live_claude_terminal_id(app, deps, &a.session_id) {
+        let mut prompt = a.message.trim().to_string();
+        if !a.attachments.is_empty() {
+            for att_ref in &a.attachments {
+                validate_sha256_hex(&att_ref.hash)?;
+                if !is_allowed_upload_media_mime(&att_ref.mime_type) {
+                    return Err("unsupported_media_mime".to_string());
+                }
+            }
+            let dir = deps
+                .app_data_dir
+                .as_deref()
+                .ok_or_else(|| "app_data_dir_unavailable".to_string())?;
+            let resolved = task::resolve_attachments(&a.attachments, dir).await?;
+            let media_dir = dir.join("companion-media");
+            tokio::fs::create_dir_all(&media_dir)
+                .await
+                .map_err(|e| format!("media_dir_failed: {e}"))?;
+            let mut notes = Vec::new();
+            for att in &resolved {
+                validate_sha256_hex(&att.hash)?;
+                let ext = ext_for_mime(&att.mime_type);
+                let file_path = media_dir.join(format!("{}.{ext}", att.hash));
+                if !file_path.exists() {
+                    tokio::fs::write(&file_path, &att.data)
+                        .await
+                        .map_err(|e| format!("media_write_failed: {e}"))?;
+                }
+                let kind = if att.mime_type.starts_with("video/") {
+                    "video"
+                } else {
+                    "image"
+                };
+                let safe_name = sanitize_attachment_name(&att.name);
+                notes.push(format!("[Attached {kind} ({safe_name}): {}]", file_path.display()));
+            }
+            if !notes.is_empty() {
+                if !prompt.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(&notes.join("\n"));
+            }
+        }
+        if prompt.is_empty() {
+            return Err("empty_message".to_string());
+        }
+        // Prevent embedded bracketed-paste terminator sequences from breaking framing.
+        let safe_prompt = prompt.replace("\x1b[201~", "");
+        let paste_payload = format!("\x1b[200~{safe_prompt}\x1b[201~").into_bytes();
+        let map1 = deps.pty_map.clone();
+        let tid1 = terminal_id.clone();
+        tokio::task::spawn_blocking(move || crate::pty::write_pty(&map1, &tid1, &paste_payload))
+            .await
+            .map_err(|e| format!("pty_write_join: {e}"))??;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let map2 = deps.pty_map.clone();
+        tokio::task::spawn_blocking(move || crate::pty::write_pty(&map2, &terminal_id, b"\r"))
+            .await
+            .map_err(|e| format!("pty_enter_join: {e}"))??;
+        let _ = deps
+            .db_tx
+            .send(db::DbWrite::TouchSession {
+                id: a.session_id,
+                at: task::epoch_ms(),
+            })
+            .await;
+        return Ok(());
+    }
 
     let (trust_str, repo_path) = tokio::join!(
         db::get_trust_level(&deps.pool, &session.task_id),
@@ -797,6 +1071,11 @@ fn decode_wav_to_16k_f32(wav: &[u8]) -> Result<Vec<f32>, String> {
             sample_rate =
                 u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]);
             bits_per_sample = u16::from_le_bytes([wav[pos + 14], wav[pos + 15]]);
+            // macOS afconvert writes WAVE_FORMAT_EXTENSIBLE (0xFFFE / 65534)
+            // with the underlying PCM format tag (0x0001) at SubFormat offset 24..26.
+            if audio_format == 0xFFFE && size >= 40 {
+                audio_format = u16::from_le_bytes([wav[pos + 24], wav[pos + 25]]);
+            }
         } else if id == b"data" {
             pcm_data = Some(&wav[pos..end]);
             break;
@@ -1108,21 +1387,21 @@ async fn close_session(
 
 /// Normalize a single stored `OutputItem` JSON object into the mobile
 /// `@verun-cloud/protocol` `OutputItem` union so `Frame.parse` never fails on
-/// desktop-only item variants.
-fn normalize_output_item(item: Value) -> Value {
+/// desktop-only item variants and internal JSON never leaks into prose.
+pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
     let Some(obj) = item.as_object() else {
-        return serde_json::json!({ "kind": "raw", "text": item.to_string() });
+        return Some(serde_json::json!({ "kind": "raw", "text": item.to_string() }));
     };
     match obj.get("kind").and_then(|v| v.as_str()) {
-        Some("text") => serde_json::json!({
+        Some("text") => Some(serde_json::json!({
             "kind": "text",
             "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
-        }),
-        Some("thinking") => serde_json::json!({
+        })),
+        Some("thinking") => Some(serde_json::json!({
             "kind": "thinking",
             "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
-        }),
-        Some("toolStart") => serde_json::json!({
+        })),
+        Some("toolStart") => Some(serde_json::json!({
             "kind": "toolStart",
             "tool": obj.get("tool").and_then(|v| v.as_str()).unwrap_or("tool"),
             "input": match obj.get("input") {
@@ -1130,16 +1409,35 @@ fn normalize_output_item(item: Value) -> Value {
                 Some(other) => other.to_string(),
                 None => String::new(),
             },
-        }),
-        Some("toolResult") => serde_json::json!({
+        })),
+        Some("toolResult") => Some(serde_json::json!({
             "kind": "toolResult",
             "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
             "isError": obj.get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
-        }),
-        Some("system") => serde_json::json!({
+        })),
+        Some("system") => Some(serde_json::json!({
             "kind": "system",
             "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
-        }),
+        })),
+        Some("agentProgress") => {
+            let label = obj
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    obj.get("description")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                })?;
+            Some(serde_json::json!({
+                "kind": "system",
+                "text": label,
+            }))
+        }
+        Some("compactBoundary") => Some(serde_json::json!({
+            "kind": "system",
+            "text": "Compacted conversation",
+        })),
         Some("errorMessage") => {
             let mut out = serde_json::json!({
                 "kind": "errorMessage",
@@ -1148,7 +1446,7 @@ fn normalize_output_item(item: Value) -> Value {
             if let Some(raw) = obj.get("raw").and_then(|v| v.as_str()) {
                 out["raw"] = Value::String(raw.to_string());
             }
-            out
+            Some(out)
         }
         Some("turnEnd") => {
             let mut out = serde_json::json!({
@@ -1162,12 +1460,12 @@ fn normalize_output_item(item: Value) -> Value {
                     }
                 }
             }
-            out
+            Some(out)
         }
-        Some("turnSnapshot") => serde_json::json!({
+        Some("turnSnapshot") => Some(serde_json::json!({
             "kind": "turnSnapshot",
             "messageUuid": obj.get("messageUuid").and_then(|v| v.as_str()).unwrap_or(""),
-        }),
+        })),
         Some("userMessage") => {
             let mut out = serde_json::json!({
                 "kind": "userMessage",
@@ -1181,13 +1479,15 @@ fn normalize_output_item(item: Value) -> Value {
                     out["attachments"] = Value::Array(atts.clone());
                 }
             }
-            out
+            Some(out)
         }
-        Some("raw") => serde_json::json!({
+        Some("raw") => Some(serde_json::json!({
             "kind": "raw",
             "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
-        }),
-        _ => serde_json::json!({ "kind": "raw", "text": item.to_string() }),
+        })),
+        // Drop unknown desktop-only structured kinds cleanly instead of dumping raw JSON.
+        Some(_) => None,
+        None => Some(serde_json::json!({ "kind": "raw", "text": item.to_string() })),
     }
 }
 
@@ -1200,7 +1500,9 @@ pub fn parse_output_lines_to_items(lines: &[db::OutputLine]) -> Vec<Value> {
                 Some("verun_items") => {
                     if let Some(arr) = parsed.get("items").and_then(|v| v.as_array()) {
                         for it in arr {
-                            items.push(normalize_output_item(it.clone()));
+                            if let Some(norm) = normalize_output_item(it.clone()) {
+                                items.push(norm);
+                            }
                         }
                         continue;
                     }
@@ -1243,7 +1545,9 @@ pub fn parse_output_lines_to_items(lines: &[db::OutputLine]) -> Vec<Value> {
                 _ => {}
             }
             if parsed.get("kind").is_some() {
-                items.push(normalize_output_item(parsed));
+                if let Some(norm) = normalize_output_item(parsed) {
+                    items.push(norm);
+                }
                 continue;
             }
         }
@@ -1676,5 +1980,119 @@ mod tests {
         )
         .await;
         assert!(bad_mime.is_err());
+    }
+
+    #[test]
+    fn decode_wav_accepts_wave_format_extensible_pcm_from_macos_afconvert() {
+        // macOS `afconvert -f WAVE -d LEI16@16000 -c 1` emits WAVE_FORMAT_EXTENSIBLE (0xFFFE)
+        // with a 40-byte `fmt ` chunk whose SubFormat GUID starts with 0x0001 (PCM).
+        let samples_i16: [i16; 3] = [0, 16384, -16384];
+        let data_len = (samples_i16.len() * 2) as u32;
+        let fmt_len = 40u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(4 + 8 + fmt_len + 8 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&fmt_len.to_le_bytes());
+        wav.extend_from_slice(&0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE (65534)
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16000u32.to_le_bytes()); // 16kHz
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes()); // 16-bit
+        wav.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        wav.extend_from_slice(&16u16.to_le_bytes()); // wValidBitsPerSample
+        wav.extend_from_slice(&4u32.to_le_bytes()); // dwChannelMask
+        // KSDATAFORMAT_SUBTYPE_PCM GUID (first two bytes = 0x0001 LE)
+        wav.extend_from_slice(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
+            0x9b, 0x71,
+        ]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples_i16 {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let out = decode_wav_to_16k_f32(&wav).expect("WAVE_FORMAT_EXTENSIBLE PCM must decode");
+        assert_eq!(out.len(), 3);
+        assert!((out[1] - 0.5).abs() < 1e-4);
+        assert!((out[2] + 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn normalize_output_item_folds_agent_progress_instead_of_dumping_raw_json() {
+        let lines = vec![db::OutputLine {
+            id: 1,
+            session_id: "s1".into(),
+            line: serde_json::json!({
+                "type": "verun_items",
+                "items": [
+                    {
+                        "kind": "agentProgress",
+                        "description": "List recent branches",
+                        "status": "running",
+                        "taskId": "b1"
+                    },
+                    {
+                        "kind": "agentProgress",
+                        "summary": "Listed branches",
+                        "status": "completed",
+                        "taskId": "b1"
+                    },
+                    {
+                        "kind": "text",
+                        "text": "Done!"
+                    }
+                ]
+            })
+            .to_string(),
+            emitted_at: 100,
+        }];
+        let items = parse_output_lines_to_items(&lines);
+        assert!(
+            items.iter().all(|it| it["kind"] != "raw"),
+            "agentProgress must never leak as raw JSON: {items:?}"
+        );
+        assert!(items.iter().any(|it| it["kind"] == "text" && it["text"] == "Done!"));
+    }
+
+    #[test]
+    fn select_companion_tasks_sorts_by_last_active_desc_before_budgeting() {
+        let make = |id: &str, created_at: i64| db::Task {
+            id: id.into(),
+            project_id: "p1".into(),
+            name: Some(format!("Task {id}")),
+            worktree_path: "/tmp/wt".into(),
+            existing_directory: false,
+            is_git: true,
+            branch: format!("b-{id}"),
+            created_at,
+            merge_base_sha: None,
+            port_offset: 0,
+            archived: false,
+            archived_at: None,
+            last_commit_message: None,
+            parent_task_id: None,
+            agent_type: "claude".into(),
+            last_pushed_sha: None,
+        };
+        let mut activity = HashMap::new();
+        activity.insert("old".to_string(), 9_000i64);
+        activity.insert("mid".to_string(), 5_000i64);
+        let ranked = select_companion_tasks_with_activity(
+            vec![make("old", 100), make("new", 2_000), make("mid", 1_000)],
+            &activity,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            MAX_LIST_TASKS_BYTES,
+        );
+        let ids: Vec<&str> = ranked
+            .iter()
+            .filter_map(|v| v.get("id").and_then(|s| s.as_str()))
+            .collect();
+        assert_eq!(ids, vec!["old", "mid", "new"]);
+        assert_eq!(ranked[0]["lastActiveAt"], 9_000);
     }
 }
