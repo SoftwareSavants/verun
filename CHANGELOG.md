@@ -2,6 +2,8 @@
 
 ## 0.25.2 - 2026-12-24
 
+- Mobile companion instant newest-first loading & scroll-up pagination: `backfill_chunks_for_session` now sends only the latest 45 rows / 80 KB (newest-first) with `{ oldestLineId, hasMore }` cursors instead of blasting 500 lines oldest-to-newest, `get_output_lines({ parsed: true, beforeId })` serves bounded 48 KB history pages, and `normalize_output_item` caps oversized tool inputs/outputs so no item ever exceeds Noise_IK's 65 KB ceiling
+- Mobile companion router concurrency & self-healing: decoupled `Frame::Call`, `Frame::Subscribe` backfill, and offline push HTTP dispatch from the main WebSocket loop (preserving strict sequential Noise encryption/decryption order), auto-recovered from Noise decrypt desync via `WireTag::SessionReset`, returned explicit `response_too_large` errors instead of silently dropping oversized results, and fanned out `session-status` and `tool-approval-request` to Dashboard subscribers
 - Mobile companion push notifications: stop sending false "Rate limit" pushes on routine Claude `rate_limit_event` (`status: "allowed"`) quota telemetry — carry `status` in `RateLimitInfoEvent` and only dispatch a `rate_limit` push when `status == "rejected"` (deduplicated per account + reset window)
 
 ## 0.25.1 - 2026-12-24
