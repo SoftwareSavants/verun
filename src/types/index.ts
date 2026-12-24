@@ -413,6 +413,8 @@ export interface RateLimitInfo {
   sessionId: string;
   /** Rate limits belong to the account the session runs on; see `accountKey`. */
   accountKey: string;
+  /** Quota decision reported by Claude ("allowed", "allowed_warning", "rejected"). */
+  status?: string;
   resetsAt: number;
   overageResetsAt: number;
   rateLimitType: string;

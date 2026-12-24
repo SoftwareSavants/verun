@@ -441,6 +441,8 @@ pub struct RateLimitInfoEvent {
     /// Limits belong to the account the session runs on, not to the session:
     /// the UI keeps one entry per `accounts::account_key`.
     pub account_key: String,
+    /// Quota decision reported by Claude (`"allowed"`, `"allowed_warning"`, `"rejected"`).
+    pub status: String,
     pub resets_at: i64,
     pub overage_resets_at: i64,
     pub rate_limit_type: String,
@@ -455,6 +457,11 @@ impl RateLimitInfoEvent {
         Self {
             session_id: session_id.to_string(),
             account_key: account_key.to_string(),
+            status: info
+                .get("status")
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .to_string(),
             resets_at: info.get("resetsAt").and_then(|r| r.as_i64()).unwrap_or(0),
             overage_resets_at: info
                 .get("overageResetsAt")
@@ -3961,6 +3968,7 @@ mod tests {
     #[test]
     fn rate_limit_event_carries_the_session_and_its_account() {
         let info = serde_json::json!({
+            "status": "allowed",
             "resetsAt": 1_700_000_000,
             "overageResetsAt": 1_700_003_600,
             "rateLimitType": "five_hour",
@@ -3972,6 +3980,7 @@ mod tests {
         assert_eq!(json["sessionId"], "s-001");
         // The UI files the limits under this key: one entry per account.
         assert_eq!(json["accountKey"], "a1");
+        assert_eq!(json["status"], "allowed");
         assert_eq!(json["resetsAt"], 1_700_000_000);
         assert_eq!(json["overageResetsAt"], 1_700_003_600);
         assert_eq!(json["rateLimitType"], "five_hour");
@@ -3985,6 +3994,7 @@ mod tests {
             RateLimitInfoEvent::from_info("s-001", "default:claude", &serde_json::json!({}));
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["accountKey"], "default:claude");
+        assert_eq!(json["status"], "");
         assert_eq!(json["resetsAt"], 0);
         assert_eq!(json["overageResetsAt"], 0);
         assert_eq!(json["rateLimitType"], "");

@@ -273,7 +273,18 @@ async fn build_push_for_event(
             }
         }
         BridgeEvent::RateLimitInfo { payload } => {
+            // Claude emits `rate_limit_event` with `status: "allowed"` on every
+            // normal turn as quota-window telemetry. Only notify when a request
+            // is actually rejected by a rate limit.
+            if payload.get("status").and_then(|v| v.as_str()) != Some("rejected") {
+                return None;
+            }
             let session_id = payload.get("sessionId")?.as_str()?;
+            let account_key = payload
+                .get("accountKey")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(session_id);
             let resets_at = payload.get("resetsAt").and_then(|v| v.as_i64()).unwrap_or(0);
             let body = serde_json::json!({
                 "kind": "rate_limit",
@@ -283,7 +294,7 @@ async fn build_push_for_event(
             Some((
                 "rate_limit",
                 false,
-                format!("rate_limit:{session_id}:{resets_at}"),
+                format!("rate_limit:{account_key}:{resets_at}"),
                 serde_json::to_vec(&body).ok()?,
             ))
         }
@@ -563,5 +574,55 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, RouterError::UnknownOrRevokedPeer("phone-rev".into()));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_push_only_fires_when_status_is_rejected() {
+        let deps = fake_deps().await;
+
+        // Routine Claude turn telemetry (`status: "allowed"`, even with `overageStatus: "rejected"`)
+        // must NOT send a push notification.
+        for payload in [
+            serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "default:claude",
+                "status": "allowed",
+                "resetsAt": 1_700_000_000,
+                "overageStatus": "rejected",
+                "isUsingOverage": false,
+            }),
+            serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "default:claude",
+                "status": "allowed_warning",
+                "resetsAt": 1_700_000_000,
+            }),
+            serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "default:claude",
+                "resetsAt": 1_700_000_000,
+            }),
+        ] {
+            let ev = BridgeEvent::RateLimitInfo { payload };
+            assert!(
+                build_push_for_event(&deps, &ev).await.is_none(),
+                "expected no push for non-rejected rate_limit_event"
+            );
+        }
+
+        // Only an actual rejected rate limit triggers a push, deduplicated per account+reset.
+        let rejected = BridgeEvent::RateLimitInfo {
+            payload: serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "acct-1",
+                "status": "rejected",
+                "resetsAt": 1_700_000_000,
+            }),
+        };
+        let (kind, _, idem_key, _) = build_push_for_event(&deps, &rejected)
+            .await
+            .expect("rejected rate limit must trigger push");
+        assert_eq!(kind, "rate_limit");
+        assert_eq!(idem_key, "rate_limit:acct-1:1700000000");
     }
 }
