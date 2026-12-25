@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Pre-commit hook only runs the half of the suite the staged files can affect: docs-only commits skip checks, frontend-only commits skip the Rust build/tests/clippy, Rust-only commits skip `tsc` and vitest (`make check` still runs everything)
+- `make check` no longer runs `cargo check` before `cargo clippy` (clippy already type-checks the crate), and `make setup` no longer compiles the unused `cargo-watch` and duplicate `tauri-cli` from source
+- Release workflow caches Rust dependency builds (`Swatinem/rust-cache`) on all four platform jobs so releases stop recompiling every crate from scratch
+
 
 ## 0.25.1 - 2026-12-24
 

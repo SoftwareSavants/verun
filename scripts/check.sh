@@ -18,8 +18,10 @@ if [ "$CHECK_RUST" = "1" ]; then
   echo "→ Ensuring MCP relay sidecar placeholder..."
   node src-tauri/scripts/copy-relay-sidecar.mjs
 
-  echo "→ Checking Rust..."
-  cargo check --manifest-path src-tauri/Cargo.toml
+  # Clippy is a superset of `cargo check` (same type-check pass plus lints), so a
+  # separate `cargo check` step would only compile the crate a second time.
+  echo "→ Checking Rust (clippy)..."
+  cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 
   echo "→ Running Rust tests..."
   cargo test --manifest-path src-tauri/Cargo.toml
@@ -28,11 +30,6 @@ fi
 if [ "$CHECK_FRONTEND" = "1" ]; then
   echo "→ Running frontend tests..."
   pnpm test
-fi
-
-if [ "$CHECK_RUST" = "1" ]; then
-  echo "→ Clippy..."
-  cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 fi
 
 echo "✓ All checks passed"
