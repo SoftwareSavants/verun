@@ -1754,7 +1754,12 @@ fn latest_assistant_text_uuid(jsonl_path: &Path) -> Option<String> {
     let reader = BufReader::new(f);
     let mut last: Option<String> = None;
     for line in reader.lines().map_while(Result::ok) {
-        if line.is_empty() {
+        // Cheap reject before parsing: this runs at the end of every turn over
+        // the whole transcript, and most of its bytes are user/tool-result
+        // lines. Any `type=assistant` line has the bare token `"assistant"`
+        // (inside another string it would be escaped), so skipping lines
+        // without it never drops a match.
+        if !line.contains("\"assistant\"") {
             continue;
         }
         let v: serde_json::Value = match serde_json::from_str(&line) {
@@ -3620,6 +3625,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn latest_assistant_text_uuid_picks_the_last_assistant_line_with_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let lines = [
+            // A user line that merely mentions the word, escaped inside a string.
+            r#"{"type":"user","uuid":"u1","message":{"content":"say \"assistant\" please"}}"#,
+            r#"{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"hi"}]}}"#,
+            // Spaced JSON still counts.
+            r#"{ "type": "assistant", "uuid": "a2", "message": { "content": [ { "type": "text", "text": "more" } ] } }"#,
+            // Tool-use only: not a text reply.
+            r#"{"type":"assistant","uuid":"a3","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","uuid":"u2","message":{"content":[{"type":"tool_result","content":"big output"}]}}"#,
+            "not json",
+            "",
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(latest_assistant_text_uuid(&path).as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn latest_assistant_text_uuid_is_none_without_assistant_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"user","uuid":"u1","message":{"content":"the \"assistant\" is quiet"}}"#,
+        )
+        .unwrap();
+        assert_eq!(latest_assistant_text_uuid(&path), None);
+        assert_eq!(latest_assistant_text_uuid(&dir.path().join("missing")), None);
+    }
 
     #[test]
     fn parse_text_delta() {
