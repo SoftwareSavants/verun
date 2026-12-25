@@ -14,10 +14,6 @@ fi
 rustup target add aarch64-apple-darwin
 rustup target add x86_64-apple-darwin
 
-# Rust tools
-cargo install cargo-watch
-cargo install tauri-cli --version "^2"
-
 # Check pnpm
 if ! command -v pnpm &> /dev/null; then
   echo "→ Installing pnpm..."
