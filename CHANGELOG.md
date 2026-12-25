@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- End-of-turn snapshot lookup skips JSON-parsing transcript lines that cannot be assistant messages, so finding the last assistant reply no longer parses every tool result in the session on every turn
+
 ## 0.25.1 - 2026-12-24
 
 - Mobile companion voice transcription fix: added `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE` / `65534`) PCM `SubFormat` decoding in `decode_wav_to_16k_f32` so macOS `afconvert`-converted audio transcribes cleanly without `unsupported_wav_format` errors
