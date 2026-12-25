@@ -2044,7 +2044,9 @@ pub async fn stream_and_capture(
                         let line = String::from_utf8_lossy(&raw_line)
                             .trim_end_matches(['\r', '\n'])
                             .to_string();
-                        eprintln!("[verun][stream][{session_id}] {line}");
+                        if crate::logfile::log_raw_stream() {
+                            eprintln!("[verun][stream][{session_id}] {line}");
+                        }
 
                         // Cleanly skip non-JSON garbage (e.g. `[SandboxDebug]` lines the CLI
                         // can interleave under permission/sandbox modes). Matches the
