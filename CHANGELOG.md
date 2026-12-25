@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Dev builds keep line tables only for the app crate and no debug info for dependencies, roughly halving each worktree's `src-tauri/target` (set `CARGO_PROFILE_DEV_DEBUG=2` for full debugger info)
+
 ## 0.25.1 - 2026-12-24
 
 - Mobile companion voice transcription fix: added `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE` / `65534`) PCM `SubFormat` decoding in `decode_wav_to_16k_f32` so macOS `afconvert`-converted audio transcribes cleanly without `unsupported_wav_format` errors
