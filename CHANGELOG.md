@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Dev builds keep line tables only for the app crate and no debug info for dependencies, roughly halving each worktree's `src-tauri/target` (set `CARGO_PROFILE_DEV_DEBUG=2` for full debugger info)
 - End-of-turn snapshot lookup skips JSON-parsing transcript lines that cannot be assistant messages, so finding the last assistant reply no longer parses every tool result in the session on every turn
 - Streaming chat replies longer than 8,000 characters re-render their markdown every 100 ms (250 ms past 32,000) instead of every frame, bounding the cost of re-parsing the whole reply on each delta; shorter replies and finished messages are unchanged
 - Claude terminal transcript tails back off from 100 ms to 250 ms after 2 s and 500 ms after 10 s without new output, so idle terminals stop issuing ten `stat` calls a second each (a growing transcript keeps the 100 ms cadence)
