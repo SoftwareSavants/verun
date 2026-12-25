@@ -3,6 +3,8 @@
 ## Unreleased
 
 - `make check` no longer runs `cargo check` before `cargo clippy` (clippy already type-checks the crate), and `make setup` no longer compiles the unused `cargo-watch` and duplicate `tauri-cli` from source
+- Release workflow caches Rust dependency builds (`Swatinem/rust-cache`) on all four platform jobs so releases stop recompiling every crate from scratch
+
 
 ## 0.25.1 - 2026-12-24
 

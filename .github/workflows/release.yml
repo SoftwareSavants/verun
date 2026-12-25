@@ -71,6 +71,11 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -149,6 +154,11 @@ jobs:
         with:
           targets: x86_64-apple-darwin
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -219,6 +229,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -265,6 +280,11 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
