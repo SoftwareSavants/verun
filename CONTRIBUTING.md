@@ -33,7 +33,7 @@ make dev
 | Command | What it does |
 |---------|-------------|
 | `make dev` | Start dev server (uses separate bundle ID and database from release builds) |
-| `make check` | Run all checks: TypeScript, cargo check, clippy, tests |
+| `make check` | Run all checks: TypeScript, clippy, tests |
 | `make test` | Rust tests only |
 | `make lint` | Clippy only |
 | `pnpm check` | TypeScript type check only |

@@ -10,16 +10,15 @@ node src-tauri/scripts/copy-relay-sidecar.mjs
 echo "→ Checking frontend types..."
 pnpm check
 
-echo "→ Checking Rust..."
-cargo check --manifest-path src-tauri/Cargo.toml
+# Clippy is a superset of `cargo check` (same type-check pass plus lints), so a
+# separate `cargo check` step would only compile the crate a second time.
+echo "→ Checking Rust (clippy)..."
+cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 
 echo "→ Running Rust tests..."
 cargo test --manifest-path src-tauri/Cargo.toml
 
 echo "→ Running frontend tests..."
 pnpm test
-
-echo "→ Clippy..."
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 
 echo "✓ All checks passed"
