@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Streaming chat replies longer than 8,000 characters re-render their markdown every 100 ms (250 ms past 32,000) instead of every frame, bounding the cost of re-parsing the whole reply on each delta; shorter replies and finished messages are unchanged
+
 ## 0.25.1 - 2026-12-24
 
 - Mobile companion voice transcription fix: added `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE` / `65534`) PCM `SubFormat` decoding in `decode_wav_to_16k_f32` so macOS `afconvert`-converted audio transcribes cleanly without `unsupported_wav_format` errors
