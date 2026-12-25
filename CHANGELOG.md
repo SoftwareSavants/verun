@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Quote AI responses to reply: right-clicking selected text, code blocks, links, or messages inside chat now offers **Quote** / **Quote Message** alongside Copy (plus a **Quote in reply** button next to Copy on assistant replies), inserting a markdown blockquote (`> ...`) into the composer and focusing it ready to reply
+
 ## 0.25.2 - 2026-12-29
 
 - Mobile companion background responsiveness on macOS: disabled macOS App Nap (`NSAppSleepDisabled` in `Info.plist` plus an `NSProcessInfo` `UserInitiatedAllowingIdleSystemSleep` activity guard while the companion runtime is active) so WebSocket RPCs, transcript loads, and Whisper voice transcription stay instant even when Verun Desktop is unfocused, hidden, or minimized

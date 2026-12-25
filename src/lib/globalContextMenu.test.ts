@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
-import { resolveGlobalContextMenu, type GlobalContextMenuDeps } from './globalContextMenu'
+import { formatQuotedReply, resolveGlobalContextMenu, type GlobalContextMenuDeps } from './globalContextMenu'
 
 function makeDeps(overrides: Partial<GlobalContextMenuDeps> = {}): GlobalContextMenuDeps {
   return {
@@ -7,6 +7,7 @@ function makeDeps(overrides: Partial<GlobalContextMenuDeps> = {}): GlobalContext
     openFile: vi.fn(),
     revealInFinder: vi.fn(),
     copyText: vi.fn(),
+    quoteText: vi.fn(),
     readClipboard: vi.fn(() => Promise.resolve('pasted')),
     getActiveTaskId: () => 't1',
     getWorktreePath: () => '/repo/wt',
@@ -181,5 +182,89 @@ describe('resolveGlobalContextMenu', () => {
     const div = document.createElement('div')
     document.body.appendChild(div)
     expect(resolveGlobalContextMenu(makeContextEvent(div), makeDeps())).toBeNull()
+  })
+
+  test('formatQuotedReply prefixes each line as a markdown blockquote with trailing blank line for reply', () => {
+    expect(formatQuotedReply('  Should I merge PR #117?  ')).toBe('> Should I merge PR #117?\n\n')
+    expect(formatQuotedReply('Line one\r\n\r\nLine two')).toBe('> Line one\n>\n> Line two\n\n')
+    expect(formatQuotedReply('   ')).toBe('')
+  })
+
+  test('selecting text inside an AI chat response offers Quote alongside Copy', () => {
+    const scroller = document.createElement('div')
+    scroller.setAttribute('data-chat-scroll', '')
+    const prose = document.createElement('div')
+    prose.className = 'prose-verun'
+    const p = document.createElement('p')
+    p.textContent = 'Should I merge PR #117 into main?'
+    prose.appendChild(p)
+    scroller.appendChild(prose)
+    document.body.appendChild(scroller)
+    setDomSelection('Should I merge PR #117 into main?')
+
+    const deps = makeDeps()
+    const menu = resolveGlobalContextMenu(makeContextEvent(p), deps)
+    expect(menu).not.toBeNull()
+
+    const labels = menu!.items.filter((i): i is Extract<typeof i, { label: string }> => 'label' in i).map(i => i.label)
+    expect(labels).toEqual(['Copy', 'Quote'])
+
+    const quoteItem = menu!.items.find(i => 'label' in i && i.label === 'Quote') as { action: () => void }
+    quoteItem.action()
+    expect(deps.quoteText).toHaveBeenCalledWith('Should I merge PR #117 into main?')
+  })
+
+  test('selecting text inside a code block in chat offers Copy, Quote, and Copy Code', () => {
+    const scroller = document.createElement('div')
+    scroller.setAttribute('data-chat-scroll', '')
+    const wrap = document.createElement('div')
+    wrap.setAttribute('data-code-block', '')
+    const pre = document.createElement('pre')
+    const code = document.createElement('code')
+    code.textContent = 'const answer = 42;'
+    pre.appendChild(code)
+    wrap.appendChild(pre)
+    scroller.appendChild(wrap)
+    document.body.appendChild(scroller)
+    setDomSelection('answer = 42')
+
+    const deps = makeDeps()
+    const menu = resolveGlobalContextMenu(makeContextEvent(code), deps)
+    const labels = menu!.items.filter((i): i is Extract<typeof i, { label: string }> => 'label' in i).map(i => i.label)
+    expect(labels).toEqual(['Copy', 'Quote', 'Copy Code'])
+
+    const quoteItem = menu!.items.find(i => 'label' in i && i.label === 'Quote') as { action: () => void }
+    quoteItem.action()
+    expect(deps.quoteText).toHaveBeenCalledWith('answer = 42')
+  })
+
+  test('right-clicking an AI message in chat without selection offers Copy Message and Quote Message', () => {
+    const scroller = document.createElement('div')
+    scroller.setAttribute('data-chat-scroll', '')
+    const prose = document.createElement('div')
+    prose.className = 'prose-verun'
+    prose.textContent = 'Full AI reply text'
+    scroller.appendChild(prose)
+    document.body.appendChild(scroller)
+
+    const deps = makeDeps()
+    const menu = resolveGlobalContextMenu(makeContextEvent(prose), deps)
+    const labels = menu!.items.filter((i): i is Extract<typeof i, { label: string }> => 'label' in i).map(i => i.label)
+    expect(labels).toEqual(['Copy Message', 'Quote Message'])
+
+    const quoteItem = menu!.items.find(i => 'label' in i && i.label === 'Quote Message') as { action: () => void }
+    quoteItem.action()
+    expect(deps.quoteText).toHaveBeenCalledWith('Full AI reply text')
+  })
+
+  test('selecting text outside chat does not offer Quote', () => {
+    const settings = document.createElement('div')
+    settings.textContent = 'Settings label'
+    document.body.appendChild(settings)
+    setDomSelection('Settings label')
+
+    const menu = resolveGlobalContextMenu(makeContextEvent(settings), makeDeps())
+    const labels = menu!.items.filter((i): i is Extract<typeof i, { label: string }> => 'label' in i).map(i => i.label)
+    expect(labels).toEqual(['Copy'])
   })
 })

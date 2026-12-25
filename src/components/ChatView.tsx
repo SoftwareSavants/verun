@@ -14,7 +14,7 @@ import { openFile } from '../store/editorView'
 import { AgentBlockView } from './AgentBlockView'
 import { UnseenDivider, UnseenJump, TurnOutline } from './ChatCatchUp'
 import { turnOutline, unseenAnchor, loadSeen, markSeen } from '../lib/chatCatchUp'
-import { ChevronDown, ChevronRight, AlertTriangle, Copy, Check, ArrowUp, ArrowDown, X, GitBranch, RotateCw, Plus, ChevronUp, MessageCircleQuestion, Loader2, Sparkles, ChevronLeft } from 'lucide-solid'
+import { ChevronDown, ChevronRight, AlertTriangle, Copy, Check, ArrowUp, ArrowDown, X, GitBranch, RotateCw, Plus, ChevronUp, MessageCircleQuestion, Loader2, Sparkles, ChevronLeft, Quote } from 'lucide-solid'
 import { FileMentionBadge } from './FileMentionBadge'
 import { InlineImageBadge } from './InlineImageBadge'
 import { ImageViewer } from './ImageViewer'
@@ -28,7 +28,8 @@ import {
   sideQuestionPanel,
   sideQuestionState,
 } from '../store/sideQuestion'
-import { addToast } from '../store/ui'
+import { addToast, setChatPrefillRequest } from '../store/ui'
+import { formatQuotedReply } from '../lib/globalContextMenu'
 import { ContinueOnAccount } from './ContinueOnAccount'
 import { ContinueAfterReset } from './ContinueAfterReset'
 import { isUsageLimit } from '../lib/usageLimit'
@@ -772,6 +773,30 @@ const CopyButton: Component<{ text: string; label?: string }> = (props) => {
       <Show when={copied()} fallback={<Copy size={13} />}>
         <Check size={13} class="text-status-running" />
       </Show>
+    </button>
+  )
+}
+
+const QuoteButton: Component<{ text: string; replyEl?: () => HTMLElement | undefined }> = (props) => {
+  const handleQuote = () => {
+    const sel = window.getSelection()
+    const selected = sel?.toString().trim() ?? ''
+    const host = props.replyEl?.()
+    const useSelection = selected.length > 0 && (!host || !sel?.anchorNode || host.contains(sel.anchorNode))
+    const quoted = formatQuotedReply(useSelection ? selected : props.text)
+    if (!quoted) return
+    sel?.removeAllRanges()
+    setChatPrefillRequest({ text: quoted, mode: 'append' })
+  }
+  return (
+    <button
+      class="p-1 rounded-md text-text-dim hover:text-text-muted hover:bg-surface-2 transition-colors"
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={handleQuote}
+      title="Quote in reply"
+      aria-label="Quote in reply"
+    >
+      <Quote size={13} />
     </button>
   )
 }
@@ -2080,8 +2105,9 @@ export const ChatView: Component<Props> = (props) => {
               <Match when={block.type === 'assistant'}>
                 {(() => {
                   const b = block as AssistantBlock
+                  let replyRef: HTMLDivElement | undefined
                   return (
-                    <div class="relative group/reply min-w-0 px-5 py-1">
+                    <div ref={replyRef} class="relative group/reply min-w-0 px-5 py-1">
                       <AssistantMarkdown text={b.text} streaming={b.isStreaming} worktreePath={worktreePath()} quiet={foldAt(index()).narration} />
                       <Show when={b.isLastInTurn && !b.isStreaming}>
                         {/* The reply's actions float on its top edge while you point at it,
@@ -2090,6 +2116,7 @@ export const ChatView: Component<Props> = (props) => {
                           <Show when={b.durationMs && !foldAt(index()).replyMetaInRow}>
                             <span class="px-1 text-[10px] tabular-nums text-text-muted cursor-default" title={turnCostTitle(index())}>{formatDuration(b.durationMs!)}</span>
                           </Show>
+                          <QuoteButton text={b.text} replyEl={() => replyRef} />
                           <CopyButton text={b.text} />
                           <Show when={b.messageUuid && props.sessionId}>
                             <ForkButton

@@ -1,5 +1,6 @@
 import {
   Copy,
+  Quote,
   Scissors,
   ClipboardPaste,
   ExternalLink,
@@ -12,7 +13,7 @@ import {
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type { ContextMenuItem } from '../components/ContextMenu'
 import { openFile, setPendingGoToLine } from '../store/editorView'
-import { addToast, selectedTaskId } from '../store/ui'
+import { addToast, selectedTaskId, setChatPrefillRequest } from '../store/ui'
 import { tasks } from '../store/tasks'
 import * as ipc from './ipc'
 import { isMac } from './platform'
@@ -29,9 +30,24 @@ export interface GlobalContextMenuDeps {
   openFile: (taskId: string, relativePath: string, line?: number, column?: number) => void
   revealInFinder: (absPath: string) => void | Promise<void>
   copyText: (text: string, toastMessage?: string) => void | Promise<void>
+  quoteText: (text: string) => void
   readClipboard: () => Promise<string>
   getActiveTaskId: () => string | null
   getWorktreePath: (taskId: string) => string | undefined
+}
+
+/**
+ * Formats selected or copied AI text as a markdown blockquote followed by a
+ * blank line so the user can immediately type their reply underneath.
+ */
+export function formatQuotedReply(raw: string): string {
+  const trimmed = raw.replace(/\r\n?/g, '\n').trim()
+  if (!trimmed) return ''
+  const quoted = trimmed
+    .split('\n')
+    .map((line) => (line.trim().length > 0 ? `> ${line}` : '>'))
+    .join('\n')
+  return `${quoted}\n\n`
 }
 
 const MOD = isMac ? '⌘' : 'Ctrl+'
@@ -110,6 +126,12 @@ export function defaultGlobalContextMenuDeps(): GlobalContextMenuDeps {
           if (toastMessage) addToast(toastMessage, 'info')
         })
         .catch(() => {})
+    },
+    quoteText: (text) => {
+      const quoted = formatQuotedReply(text)
+      if (!quoted) return
+      window.getSelection()?.removeAllRanges()
+      setChatPrefillRequest({ text: quoted, mode: 'append' })
     },
     readClipboard: async () => {
       try {
@@ -194,6 +216,7 @@ export function resolveGlobalContextMenu(
   }
 
   const selection = window.getSelection()?.toString().trim() ?? ''
+  const inChat = !!target.closest('[data-chat-scroll]')
 
   // 2. Anchor links (web URLs, mailto, or file links in rendered markdown)
   const anchor = target.closest<HTMLAnchorElement>('a[href]')
@@ -242,6 +265,13 @@ export function resolveGlobalContextMenu(
               void deps.copyText(selection, 'Copied')
             },
           })
+          if (inChat) {
+            items.push({
+              label: 'Quote',
+              icon: Quote,
+              action: () => deps.quoteText(selection),
+            })
+          }
         }
         return { ...pos, items }
       }
@@ -272,6 +302,13 @@ export function resolveGlobalContextMenu(
           },
         })
       }
+      if (inChat && selection) {
+        items.push({
+          label: 'Quote',
+          icon: Quote,
+          action: () => deps.quoteText(selection),
+        })
+      }
       return { ...pos, items }
     }
   }
@@ -291,6 +328,13 @@ export function resolveGlobalContextMenu(
           void deps.copyText(selection, 'Copied')
         },
       })
+      if (inChat) {
+        items.push({
+          label: 'Quote',
+          icon: Quote,
+          action: () => deps.quoteText(selection),
+        })
+      }
     }
     if (codeText) {
       items.push({
@@ -346,6 +390,13 @@ export function resolveGlobalContextMenu(
         void deps.copyText(selection, 'Copied')
       },
     })
+    if (inChat) {
+      items.push({
+        label: 'Quote',
+        icon: Quote,
+        action: () => deps.quoteText(selection),
+      })
+    }
     return { ...pos, items }
   }
 
@@ -354,18 +405,23 @@ export function resolveGlobalContextMenu(
   if (prose) {
     const text = (prose.innerText || prose.textContent || '').trim()
     if (text) {
-      return {
-        ...pos,
-        items: [
-          {
-            label: 'Copy Message',
-            icon: Copy,
-            action: () => {
-              void deps.copyText(text, 'Message copied')
-            },
+      const items: ContextMenuItem[] = [
+        {
+          label: 'Copy Message',
+          icon: Copy,
+          action: () => {
+            void deps.copyText(text, 'Message copied')
           },
-        ],
+        },
+      ]
+      if (inChat) {
+        items.push({
+          label: 'Quote Message',
+          icon: Quote,
+          action: () => deps.quoteText(text),
+        })
       }
+      return { ...pos, items }
     }
   }
 
