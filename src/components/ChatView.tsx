@@ -2,6 +2,7 @@ import { Component, For, Show, Switch, Match, batch, createEffect, createMemo, o
 import { createStore, reconcile, unwrap } from 'solid-js/store'
 import { clsx } from 'clsx'
 import { renderMarkdown, handleMarkdownLinkClick, getWorktreePath } from '../lib/markdown'
+import { streamRenderInterval } from '../lib/streamThrottle'
 import type { OutputItem, SessionStatus, AttachmentRef, AgentProgress } from '../types'
 import { AGENT_TOOLS, agentState, isTaskFinished, mergeAgentProgress } from '../lib/subagents'
 import { describeStep, relativeCommand } from '../lib/steps'
@@ -63,25 +64,35 @@ function formatTokensWithCache(t: { input: number; output: number; cacheRead: nu
   return [inPart, outPart].filter(Boolean).join(' / ') + cacheStr
 }
 
-/** `source`, updated at most once per animation frame while `live` - and
- *  immediately once it isn't. */
+/** `source`, updated at most once per animation frame while `live` (less often
+ *  once it is long, see `streamRenderInterval`) - and immediately once it isn't. */
 function frameThrottled(source: () => string, live: () => boolean): () => string {
   const [value, setValue] = createSignal(untrack(source))
   let frame = 0
-  createEffect(() => {
-    const next = source()
-    if (!live()) {
-      if (frame) { cancelAnimationFrame(frame); frame = 0 }
-      setValue(next)
-      return
-    }
-    if (frame) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const cancel = () => {
+    if (frame) { cancelAnimationFrame(frame); frame = 0 }
+    if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+  }
+  const schedule = () => {
     frame = requestAnimationFrame(() => {
       frame = 0
       setValue(untrack(source))
     })
+  }
+  createEffect(() => {
+    const next = source()
+    if (!live()) {
+      cancel()
+      setValue(next)
+      return
+    }
+    if (frame || timer !== undefined) return
+    const wait = streamRenderInterval(next.length)
+    if (wait <= 0) { schedule(); return }
+    timer = setTimeout(() => { timer = undefined; schedule() }, wait)
   })
-  onCleanup(() => { if (frame) cancelAnimationFrame(frame) })
+  onCleanup(cancel)
   return value
 }
 
