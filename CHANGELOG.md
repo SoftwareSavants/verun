@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Release workflow caches Rust dependency builds (`Swatinem/rust-cache`) on all four platform jobs so releases stop recompiling every crate from scratch
+
 ## 0.25.1 - 2026-12-24
 
 - Mobile companion voice transcription fix: added `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE` / `65534`) PCM `SubFormat` decoding in `decode_wav_to_16k_f32` so macOS `afconvert`-converted audio transcribes cleanly without `unsupported_wav_format` errors
