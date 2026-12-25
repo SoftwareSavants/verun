@@ -3,6 +3,12 @@
 ## Unreleased
 
 - Streaming chat replies longer than 8,000 characters re-render their markdown every 100 ms (250 ms past 32,000) instead of every frame, bounding the cost of re-parsing the whole reply on each delta; shorter replies and finished messages are unchanged
+- Claude terminal transcript tails back off from 100 ms to 250 ms after 2 s and 500 ms after 10 s without new output, so idle terminals stop issuing ten `stat` calls a second each (a growing transcript keeps the 100 ms cadence)
+- Release builds no longer write every raw agent stream-json line to `verun.log` (one locked stderr write per token delta per running session); set `VERUN_LOG_STREAM=1` to turn it back on for debugging, dev builds are unchanged
+- Pre-commit hook only runs the half of the suite the staged files can affect: docs-only commits skip checks, frontend-only commits skip the Rust build/tests/clippy, Rust-only commits skip `tsc` and vitest (`make check` still runs everything)
+- `make check` no longer runs `cargo check` before `cargo clippy` (clippy already type-checks the crate), and `make setup` no longer compiles the unused `cargo-watch` and duplicate `tauri-cli` from source
+- Release workflow caches Rust dependency builds (`Swatinem/rust-cache`) on all four platform jobs so releases stop recompiling every crate from scratch
+
 
 ## 0.25.1 - 2026-12-24
 
