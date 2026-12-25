@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Claude terminal transcript tails back off from 100 ms to 250 ms after 2 s and 500 ms after 10 s without new output, so idle terminals stop issuing ten `stat` calls a second each (a growing transcript keeps the 100 ms cadence)
+
 ## 0.25.1 - 2026-12-24
 
 - Mobile companion voice transcription fix: added `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE` / `65534`) PCM `SubFormat` decoding in `decode_wav_to_16k_f32` so macOS `afconvert`-converted audio transcribes cleanly without `unsupported_wav_format` errors
