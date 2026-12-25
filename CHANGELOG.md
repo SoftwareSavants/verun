@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Release builds no longer write every raw agent stream-json line to `verun.log` (one locked stderr write per token delta per running session); set `VERUN_LOG_STREAM=1` to turn it back on for debugging, dev builds are unchanged
+
 ## 0.25.1 - 2026-12-24
 
 - Mobile companion voice transcription fix: added `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE` / `65534`) PCM `SubFormat` decoding in `decode_wav_to_16k_f32` so macOS `afconvert`-converted audio transcribes cleanly without `unsupported_wav_format` errors
