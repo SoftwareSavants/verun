@@ -597,6 +597,9 @@ export const readClipboard = () =>
 export const readClipboardPaste = () =>
   invoke<ClipboardPaste>('read_clipboard_paste')
 
+export const writeClipboard = (text: string) =>
+  invoke<void>('write_clipboard', { text })
+
 export const copyImageToClipboard = (mimeType: string, data: Uint8Array) =>
   invoke<void>('copy_image_to_clipboard', data.buffer as ArrayBuffer, {
     headers: { 'mime-type': mimeType },

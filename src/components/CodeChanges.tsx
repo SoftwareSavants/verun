@@ -1,6 +1,7 @@
 import { Component, createSignal, createMemo, createEffect, on, Show } from 'solid-js'
 import { GitCompare, FileText, ClipboardCopy, FolderOpen, ExternalLink, Tag, Plus, Minus, X, Undo2 } from 'lucide-solid'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { copyToClipboard } from '../lib/clipboard'
 import { ChangesHeader } from './ChangesHeader'
 import { FileSection, type SectionKind, type BulkAction } from './FileSection'
 import { FileRow } from './FileRow'
@@ -269,9 +270,9 @@ export const CodeChanges: Component<Props> = (props) => {
       { label: 'Reveal in File Tree', icon: FolderOpen,    action: () => { revealFileInTree(props.taskId, path); closeFileMenu() } },
       { label: 'Reveal in Finder',    icon: FolderOpen,    action: () => { ipc.revealInFinder(fullPath(path)); closeFileMenu() } },
       { separator: true },
-      { label: 'Copy Name',           icon: Tag,           action: () => { navigator.clipboard.writeText(name); closeFileMenu() } },
-      { label: 'Copy Relative Path',  icon: ClipboardCopy, action: () => { navigator.clipboard.writeText(path); closeFileMenu() } },
-      { label: 'Copy Absolute Path',  icon: ClipboardCopy, action: () => { navigator.clipboard.writeText(fullPath(path)); closeFileMenu() } },
+      { label: 'Copy Name',           icon: Tag,           action: () => { void copyToClipboard(name).catch(() => {}); closeFileMenu() } },
+      { label: 'Copy Relative Path',  icon: ClipboardCopy, action: () => { void copyToClipboard(path).catch(() => {}); closeFileMenu() } },
+      { label: 'Copy Absolute Path',  icon: ClipboardCopy, action: () => { void copyToClipboard(fullPath(path)).catch(() => {}); closeFileMenu() } },
     )
     return items
   }

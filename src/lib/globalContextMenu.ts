@@ -16,6 +16,7 @@ import { openFile, setPendingGoToLine } from '../store/editorView'
 import { addToast, selectedTaskId, setChatPrefillRequest } from '../store/ui'
 import { tasks } from '../store/tasks'
 import * as ipc from './ipc'
+import { copyToClipboard } from './clipboard'
 import { isMac } from './platform'
 import { editorFilePath } from './editorFilePath'
 
@@ -120,8 +121,7 @@ export function defaultGlobalContextMenuDeps(): GlobalContextMenuDeps {
       void ipc.revealInFinder(absPath).catch(() => {})
     },
     copyText: (text, toastMessage) => {
-      void navigator.clipboard
-        .writeText(text)
+      void copyToClipboard(text)
         .then(() => {
           if (toastMessage) addToast(toastMessage, 'info')
         })

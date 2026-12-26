@@ -3,6 +3,7 @@ import { ContextMenu, type ContextMenuItem } from './ContextMenu'
 import { Scissors, Copy, ClipboardPaste, CheckSquare } from 'lucide-solid'
 import { isMac } from '../lib/platform'
 import * as ipc from '../lib/ipc'
+import { copyToClipboard } from '../lib/clipboard'
 import {
   Decoration,
   EditorView,
@@ -897,7 +898,7 @@ export const ComposerEditor: Component<Props> = (props) => {
         action: () => {
           if (!view || !sel || sel.empty) return
           const text = view.state.sliceDoc(sel.from, sel.to)
-          void navigator.clipboard.writeText(text).catch(() => {})
+          void copyToClipboard(text).catch(() => {})
           view.dispatch({ changes: { from: sel.from, to: sel.to, insert: '' }, userEvent: 'delete.cut' })
           view.focus()
         },
@@ -910,7 +911,7 @@ export const ComposerEditor: Component<Props> = (props) => {
         action: () => {
           if (!view || !sel || sel.empty) return
           const text = view.state.sliceDoc(sel.from, sel.to)
-          void navigator.clipboard.writeText(text).catch(() => {})
+          void copyToClipboard(text).catch(() => {})
           view.focus()
         },
       },

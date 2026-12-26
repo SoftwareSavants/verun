@@ -20,6 +20,7 @@ import { clsx } from 'clsx'
 import type { AttachmentRef, TrustLevel, AgentType } from '../types'
 import { agents } from '../store/agents'
 import * as ipc from '../lib/ipc'
+import { copyToClipboard } from '../lib/clipboard'
 import { Popover } from './Popover'
 import { ImageViewer } from './ImageViewer'
 import { BlobImage } from './BlobImage'
@@ -1315,7 +1316,7 @@ export const MessageInput: Component<Props> = (props) => {
           break
         }
         try {
-          await navigator.clipboard.writeText(lastReply)
+          await copyToClipboard(lastReply)
           addToast('Copied last reply to clipboard', 'success')
         } catch (e) {
           addToast(e instanceof Error ? e.message : 'Failed to copy to clipboard', 'error')

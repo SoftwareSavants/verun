@@ -6,6 +6,7 @@ import { EditorState, StateField, StateEffect, RangeSet, Facet, Text, Transactio
 import { setChatPrefillRequest } from '../store/ui'
 import { mainView, setMainView } from '../store/editorView'
 import { ContextMenu } from './ContextMenu'
+import { copyToClipboard } from '../lib/clipboard'
 import { defaultKeymap, history, historyField, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { syntaxHighlighting, indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } from '@codemirror/language'
 import { verunHighlightStyle } from './verunHighlightStyle'
@@ -1528,7 +1529,7 @@ export const CodeEditor: Component<Props> = (props) => {
     const { from, to } = editorView.state.selection.main
     const sel = editorView.state.sliceDoc(from, to)
     if (sel) {
-      navigator.clipboard.writeText(sel)
+      void copyToClipboard(sel).catch(() => {})
       editorView.dispatch(editorView.state.replaceSelection(''))
     }
     setContextMenu(null)
@@ -1539,7 +1540,7 @@ export const CodeEditor: Component<Props> = (props) => {
     if (!editorView) return
     const { from, to } = editorView.state.selection.main
     const sel = editorView.state.sliceDoc(from, to)
-    if (sel) navigator.clipboard.writeText(sel)
+    if (sel) void copyToClipboard(sel).catch(() => {})
     setContextMenu(null)
     editorView.focus()
   }
@@ -1594,7 +1595,7 @@ export const CodeEditor: Component<Props> = (props) => {
   }
 
   const handleCopyPath = () => {
-    navigator.clipboard.writeText(props.relativePath)
+    void copyToClipboard(props.relativePath).catch(() => {})
     setContextMenu(null)
   }
 

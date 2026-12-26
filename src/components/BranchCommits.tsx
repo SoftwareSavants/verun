@@ -6,6 +6,7 @@ import { clsx } from 'clsx'
 import { taskGit } from '../store/git'
 import type { BranchCommit } from '../types'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
+import { copyToClipboard } from '../lib/clipboard'
 
 interface Props {
   taskId: string
@@ -79,12 +80,12 @@ export const BranchCommits: Component<Props> = (props) => {
     items.push({
       label: 'Copy SHA',
       icon: ClipboardCopy,
-      action: () => { navigator.clipboard.writeText(m.commit.hash); closeMenu() },
+      action: () => { void copyToClipboard(m.commit.hash).catch(() => {}); closeMenu() },
     })
     items.push({
       label: 'Copy message',
       icon: Tag,
-      action: () => { navigator.clipboard.writeText(m.commit.message); closeMenu() },
+      action: () => { void copyToClipboard(m.commit.message).catch(() => {}); closeMenu() },
     })
     const url = commitUrl(m.commit.hash)
     if (url) {

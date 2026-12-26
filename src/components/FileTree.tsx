@@ -13,6 +13,7 @@ import { isExpanded, toggleExpanded, expandDir, collapseDir, openFile, openFileP
 import { taskById } from '../store/tasks'
 import { listen } from '@tauri-apps/api/event'
 import * as ipc from '../lib/ipc'
+import { copyToClipboard } from '../lib/clipboard'
 import type { FileEntry, FileTreeChangedEvent } from '../types'
 
 interface Props {
@@ -144,14 +145,14 @@ export const FileTree: Component<Props> = (props) => {
   const handleCopyPath = () => {
     const menu = contextMenu()
     if (!menu) return
-    navigator.clipboard.writeText(menu.entry.relativePath)
+    void copyToClipboard(menu.entry.relativePath).catch(() => {})
     setContextMenu(null)
   }
 
   const handleCopyAbsPath = () => {
     const menu = contextMenu()
     if (!menu) return
-    navigator.clipboard.writeText(getFullPath(menu.entry.relativePath))
+    void copyToClipboard(getFullPath(menu.entry.relativePath)).catch(() => {})
     setContextMenu(null)
   }
 
@@ -204,7 +205,7 @@ export const FileTree: Component<Props> = (props) => {
   const handleCopyName = () => {
     const menu = contextMenu()
     if (!menu) return
-    navigator.clipboard.writeText(menu.entry.name)
+    void copyToClipboard(menu.entry.name).catch(() => {})
     setContextMenu(null)
   }
 

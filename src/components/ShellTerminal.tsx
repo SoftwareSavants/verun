@@ -9,6 +9,7 @@ import { registerXterm, getXtermEntry, consumeInitialReplay, markSeqWritten, rej
 import { registerActiveTerminalPaste } from '../store/voice'
 import type { XtermEntry } from '../store/terminals'
 import * as ipc from '../lib/ipc'
+import { copyToClipboard } from '../lib/clipboard'
 import { isMac, modPressed } from '../lib/platform'
 import { getXtermTheme, getXtermFontConfig, subscribeXtermToAppearance } from '../lib/terminalTheme'
 import { createFileLinkProvider } from '../lib/terminalFileLinks'
@@ -61,7 +62,7 @@ export function setupCaptureKeyHandler(container: HTMLElement, term: XTerm, term
       e.preventDefault()
       e.stopImmediatePropagation()
       const selection = term.getSelection()
-      if (selection) navigator.clipboard.writeText(selection)
+      if (selection) void copyToClipboard(selection).catch(() => {})
       return
     }
     if (mod && !e.shiftKey && !e.altKey && key === 'a') { e.preventDefault(); term.selectAll(); return }
@@ -518,7 +519,7 @@ export const ShellTerminal: Component<Props> = (props) => {
           label: 'Copy Link',
           icon: Copy,
           action: () => {
-            void navigator.clipboard.writeText(link.uri).then(() => addToast('Link copied', 'info')).catch(() => {})
+            void copyToClipboard(link.uri).then(() => addToast('Link copied', 'info')).catch(() => {})
           },
         },
         { separator: true },
@@ -540,7 +541,7 @@ export const ShellTerminal: Component<Props> = (props) => {
           label: 'Copy Path',
           icon: Copy,
           action: () => {
-            void navigator.clipboard.writeText(label).then(() => addToast('Path copied', 'info')).catch(() => {})
+            void copyToClipboard(label).then(() => addToast('Path copied', 'info')).catch(() => {})
           },
         },
         { separator: true },
@@ -554,7 +555,7 @@ export const ShellTerminal: Component<Props> = (props) => {
         shortcut: `${mod}C`,
         disabled: !selection,
         action: () => {
-          if (selection) void navigator.clipboard.writeText(selection).catch(() => {})
+          if (selection) void copyToClipboard(selection).catch(() => {})
           term?.focus()
         },
       },

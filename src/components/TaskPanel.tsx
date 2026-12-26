@@ -1,4 +1,5 @@
 import { TaskHeading } from './TaskHeading';
+import { copyToClipboard } from '../lib/clipboard';
 import { clsx } from "clsx";
 import {
   AlertCircle,
@@ -1324,7 +1325,7 @@ export const TaskPanel: Component = () => {
                               label: "Copy Relative Path",
                               icon: ClipboardCopy,
                               action: () =>
-                                navigator.clipboard.writeText(tabMenu()!.path),
+                                void copyToClipboard(tabMenu()!.path).catch(() => {}),
                             },
                           ]
                         : []

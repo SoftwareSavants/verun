@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Native clipboard copy from context menus: added in-process Rust `write_clipboard` (`NSPasteboard` on macOS) and routed all context-menu copy actions (Copy Link, Copy, Copy Path, Copy Code, Copy Message, Cut, etc.) through `copyToClipboard` so WKWebView's DOM user-gesture restriction no longer rejects copies triggered from native `NSMenu` callbacks; restored `action()`-before-`onClose()` ordering in `ContextMenu` so file-tree and tab menu actions read live menu state before clearing it
 - Quote AI responses to reply: right-clicking selected text, code blocks, links, or messages inside chat now offers **Quote** / **Quote Message** alongside Copy (plus a **Quote in reply** button next to Copy on assistant replies), inserting a markdown blockquote (`> ...`) into the composer and focusing it ready to reply
 
 ## 0.25.2 - 2026-12-29

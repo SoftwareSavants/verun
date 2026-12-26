@@ -758,6 +758,7 @@ pub fn run() {
             // Clipboard
             ipc::read_clipboard,
             ipc::read_clipboard_paste,
+            ipc::write_clipboard,
             ipc::copy_image_to_clipboard,
             ipc::write_binary_file,
             // Accounts

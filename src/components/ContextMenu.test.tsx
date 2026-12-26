@@ -53,9 +53,10 @@ describe('<ContextMenu /> native macOS bridge', () => {
   test('invokes native showContextMenu on macOS Tauri without rendering HTML menu, then runs selected action', async () => {
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
     mocks.showContextMenu.mockResolvedValueOnce(1)
+    const order: string[] = []
     const onCopy = vi.fn()
-    const onDelete = vi.fn()
-    const onClose = vi.fn()
+    const onDelete = vi.fn(() => order.push('action'))
+    const onClose = vi.fn(() => order.push('close'))
 
     render(() => (
       <ContextMenu
@@ -88,6 +89,7 @@ describe('<ContextMenu /> native macOS bridge', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
     expect(onDelete).toHaveBeenCalledTimes(1)
     expect(onCopy).not.toHaveBeenCalled()
+    expect(order).toEqual(['action', 'close'])
   })
 })
 

@@ -8,6 +8,7 @@ import { openFilePinned, revealFileInTree, setMainView, setPendingGoToLine, main
 import { getFileIcon } from '../lib/fileIcons'
 import { clsx } from 'clsx'
 import { ContextMenu } from './ContextMenu'
+import { copyToClipboard } from '../lib/clipboard'
 import type { Problem, DiagnosticSeverity } from '../types'
 
 interface Props {
@@ -245,11 +246,11 @@ export const ProblemsPanel: Component<Props> = (props) => {
     }
   }
 
-  const copyMessage = (p: Problem) => navigator.clipboard.writeText(p.message)
-  const copyLine = (p: Problem) => navigator.clipboard.writeText(`${p.file}:${p.line}:${p.column}`)
+  const copyMessage = (p: Problem) => void copyToClipboard(p.message).catch(() => {})
+  const copyLine = (p: Problem) => void copyToClipboard(`${p.file}:${p.line}:${p.column}`).catch(() => {})
   const copyAll = (p: Problem) => {
     const text = `${p.file}(${p.line},${p.column}): ${p.severity} ${p.code || ''}: ${p.message}`
-    navigator.clipboard.writeText(text)
+    void copyToClipboard(text).catch(() => {})
   }
 
   const loading = () => isProblemsLoading(props.taskId)

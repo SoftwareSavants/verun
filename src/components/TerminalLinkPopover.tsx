@@ -3,6 +3,7 @@ import { Copy, ExternalLink, FileText, FolderOpen } from 'lucide-solid'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { editorFilePath } from '../lib/editorFilePath'
 import * as ipc from '../lib/ipc'
+import { copyToClipboard } from '../lib/clipboard'
 import { openTerminalFile } from '../lib/openTerminalFile'
 import type { FileLink } from '../lib/terminalFileLinks'
 import { taskById } from '../store/tasks'
@@ -74,8 +75,7 @@ export const TerminalLinkPopover: Component<{ terminalId: string }> = (props) =>
   const close = () => closeTerminalLinkPopover(props.terminalId)
 
   const copyText = (text: string, toast: string) => {
-    void navigator.clipboard
-      .writeText(text)
+    void copyToClipboard(text)
       .then(() => addToast(toast, 'info'))
       .catch(() => {})
     close()

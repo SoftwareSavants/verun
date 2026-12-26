@@ -118,9 +118,12 @@ export const ContextMenu: Component<Props> = (props) => {
     })
       .then((selectedId) => {
         if (cancelled || seq !== nativeSeq) return
-        props.onClose()
-        if (selectedId !== null && selectedId !== undefined) {
-          actionMap.get(selectedId)?.()
+        try {
+          if (selectedId !== null && selectedId !== undefined) {
+            actionMap.get(selectedId)?.()
+          }
+        } finally {
+          props.onClose()
         }
       })
       .catch(() => {
@@ -185,8 +188,11 @@ export const ContextMenu: Component<Props> = (props) => {
         if (item && 'label' in item && !item.disabled) {
           e.preventDefault()
           e.stopPropagation()
-          props.onClose()
-          item.action()
+          try {
+            item.action()
+          } finally {
+            props.onClose()
+          }
         }
       }
     }
@@ -236,8 +242,11 @@ export const ContextMenu: Component<Props> = (props) => {
                     onMouseLeave={() => { if (activeIndex() === idx()) setActiveIndex(-1) }}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
-                      props.onClose()
-                      action.action()
+                      try {
+                        action.action()
+                      } finally {
+                        props.onClose()
+                      }
                     }}
                   >
                     <Show when={hasAnyChecked()}>

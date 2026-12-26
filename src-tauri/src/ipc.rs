@@ -2997,6 +2997,11 @@ pub async fn read_clipboard_paste() -> Result<crate::clipboard::ClipboardPaste, 
     crate::clipboard::read_paste().await
 }
 
+#[tauri::command]
+pub async fn write_clipboard(text: String) -> Result<(), String> {
+    crate::clipboard::write_text(text).await
+}
+
 fn ext_for_mime(mime_type: &str) -> &'static str {
     match mime_type {
         "image/png" => "png",

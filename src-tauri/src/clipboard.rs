@@ -209,6 +209,89 @@ pub async fn read_paste() -> Result<ClipboardPaste, String> {
     Ok(ClipboardPaste::Text { text })
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn write_text_to_pasteboard(
+    pb: &objc2_app_kit::NSPasteboard,
+    text: &str,
+) -> Result<(), String> {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSPasteboardTypeString;
+    use objc2_foundation::NSString;
+
+    autoreleasepool(|_| {
+        pb.clearContents();
+        let ns = NSString::from_str(text);
+        let ok = pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
+        if ok {
+            Ok(())
+        } else {
+            Err("Failed to write text to macOS pasteboard".to_string())
+        }
+    })
+}
+
+/// Write UTF-8 text to the system clipboard natively (bypasses WKWebView's
+/// DOM user-gesture requirement so native NSMenu actions copy reliably).
+pub async fn write_text(text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+            write_text_to_pasteboard(&pb, &text)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to launch xclip: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("Failed to write to xclip: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("Failed to wait for xclip: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("xclip exited with {status}"))
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("clip")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to launch clip: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("Failed to write to clip: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("Failed to wait for clip: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("clip exited with {status}"))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = text;
+            Err("Clipboard write is not supported on this platform".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Clipboard write task failed: {e}"))?
+}
+
 /// Mime type for image files the composer attaches inline (matches the
 /// frontend's SUPPORTED_IMAGE_TYPES). `None` means "mention it instead".
 pub fn image_mime_for_path(path: &str) -> Option<&'static str> {
@@ -431,6 +514,24 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![real]
             );
+        }
+
+        #[test]
+        fn write_text_to_pasteboard_sets_and_replaces_utf8_text() {
+            let pb = board();
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("p.png");
+
+            super::super::write_text_to_pasteboard(&pb, "https://github.com/SoftwareSavants/verun/pull/42").unwrap();
+            let probe = probe_pasteboard(&pb, &out);
+            assert_eq!(
+                probe.text.as_deref(),
+                Some("https://github.com/SoftwareSavants/verun/pull/42")
+            );
+
+            super::super::write_text_to_pasteboard(&pb, "héllo — second").unwrap();
+            let probe2 = probe_pasteboard(&pb, &out);
+            assert_eq!(probe2.text.as_deref(), Some("héllo — second"));
         }
     }
 }
