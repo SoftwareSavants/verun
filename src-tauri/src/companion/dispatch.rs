@@ -323,6 +323,10 @@ struct GetOutputLinesArgs {
     limit: Option<i64>,
     #[serde(default)]
     before_id: Option<i64>,
+    /// When true, return normalized mobile `OutputItem`s bounded under Noise's
+    /// 65 KB ceiling along with `{ items, oldestLineId, hasMore }` pagination cursor.
+    #[serde(default)]
+    parsed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -534,8 +538,26 @@ pub async fn dispatch_call(
         }
         PhoneCommand::GetOutputLines => {
             let a: GetOutputLinesArgs = decode(args)?;
-            let lines = db::get_output_lines(&deps.pool, &a.session_id, a.limit, a.before_id).await?;
-            encode(&lines)
+            if a.parsed {
+                let page_limit = a.limit.unwrap_or(INITIAL_BACKFILL_LINES).clamp(1, 100);
+                let mut rows =
+                    db::get_output_lines(&deps.pool, &a.session_id, Some(page_limit + 1), a.before_id)
+                        .await?;
+                let db_has_more = rows.len() as i64 > page_limit;
+                if db_has_more {
+                    rows.remove(0);
+                }
+                let page = build_newest_output_page(&rows, db_has_more, MAX_PAGE_RESULT_BYTES);
+                Ok(serde_json::json!({
+                    "items": page.items,
+                    "oldestLineId": page.oldest_line_id,
+                    "hasMore": page.has_more,
+                }))
+            } else {
+                let lines =
+                    db::get_output_lines(&deps.pool, &a.session_id, a.limit, a.before_id).await?;
+                encode(&lines)
+            }
         }
         PhoneCommand::SendMessage => {
             let app = app.ok_or_else(|| "headless_unsupported".to_string())?;
@@ -1387,37 +1409,76 @@ async fn close_session(
 
 /// Normalize a single stored `OutputItem` JSON object into the mobile
 /// `@verun-cloud/protocol` `OutputItem` union so `Frame.parse` never fails on
-/// desktop-only item variants and internal JSON never leaks into prose.
+const INITIAL_BACKFILL_LINES: i64 = 45;
+const MAX_BACKFILL_TOTAL_BYTES: usize = 80_000;
+const MAX_PAGE_RESULT_BYTES: usize = 48_000;
+const MAX_TOOL_INPUT_BYTES: usize = 2_048;
+const MAX_TOOL_RESULT_BYTES: usize = 6_144;
+const MAX_THINKING_BYTES: usize = 8_192;
+const MAX_TEXT_BYTES: usize = 32_768;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated]", &s[..end])
+}
+
+/// Normalize one raw output item into the mobile `@verun-cloud/protocol` shape so
+/// desktop-only item variants and internal JSON never leaks into prose, and huge
+/// tool payloads can never exceed Noise_IK's 65 KB frame limit.
 pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
     let Some(obj) = item.as_object() else {
-        return Some(serde_json::json!({ "kind": "raw", "text": item.to_string() }));
+        return Some(serde_json::json!({
+            "kind": "raw",
+            "text": truncate_utf8(&item.to_string(), MAX_TEXT_BYTES),
+        }));
     };
     match obj.get("kind").and_then(|v| v.as_str()) {
         Some("text") => Some(serde_json::json!({
             "kind": "text",
-            "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            "text": truncate_utf8(
+                obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                MAX_TEXT_BYTES,
+            ),
         })),
         Some("thinking") => Some(serde_json::json!({
             "kind": "thinking",
-            "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            "text": truncate_utf8(
+                obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                MAX_THINKING_BYTES,
+            ),
         })),
-        Some("toolStart") => Some(serde_json::json!({
-            "kind": "toolStart",
-            "tool": obj.get("tool").and_then(|v| v.as_str()).unwrap_or("tool"),
-            "input": match obj.get("input") {
+        Some("toolStart") => {
+            let raw_input = match obj.get("input") {
                 Some(Value::String(s)) => s.clone(),
                 Some(other) => other.to_string(),
                 None => String::new(),
-            },
-        })),
+            };
+            Some(serde_json::json!({
+                "kind": "toolStart",
+                "tool": obj.get("tool").and_then(|v| v.as_str()).unwrap_or("tool"),
+                "input": truncate_utf8(&raw_input, MAX_TOOL_INPUT_BYTES),
+            }))
+        }
         Some("toolResult") => Some(serde_json::json!({
             "kind": "toolResult",
-            "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            "text": truncate_utf8(
+                obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                MAX_TOOL_RESULT_BYTES,
+            ),
             "isError": obj.get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
         })),
         Some("system") => Some(serde_json::json!({
             "kind": "system",
-            "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            "text": truncate_utf8(
+                obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                MAX_TOOL_RESULT_BYTES,
+            ),
         })),
         Some("agentProgress") => {
             let label = obj
@@ -1483,11 +1544,17 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
         }
         Some("raw") => Some(serde_json::json!({
             "kind": "raw",
-            "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            "text": truncate_utf8(
+                obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                MAX_TEXT_BYTES,
+            ),
         })),
         // Drop unknown desktop-only structured kinds cleanly instead of dumping raw JSON.
         Some(_) => None,
-        None => Some(serde_json::json!({ "kind": "raw", "text": item.to_string() })),
+        None => Some(serde_json::json!({
+            "kind": "raw",
+            "text": truncate_utf8(&item.to_string(), MAX_TEXT_BYTES),
+        })),
     }
 }
 
@@ -1558,24 +1625,99 @@ pub fn parse_output_lines_to_items(lines: &[db::OutputLine]) -> Vec<Value> {
     items
 }
 
-/// Build one or more size-bounded `Frame::Backfill` chunks for `session_id`
-/// so no single Noise transport message exceeds 65,535 bytes.
+pub struct OutputPage {
+    pub items: Vec<Value>,
+    pub oldest_line_id: Option<i64>,
+    pub has_more: bool,
+}
+
+/// Walk chronologically ordered `rows` (ASC by `id`) from NEWEST to OLDEST so
+/// the latest messages are always preserved within `max_bytes`, returning the
+/// chronological items plus the pagination cursor for loading earlier rows.
+pub fn build_newest_output_page(
+    rows: &[db::OutputLine],
+    db_has_more: bool,
+    max_bytes: usize,
+) -> OutputPage {
+    let mut rev_groups: Vec<Vec<Value>> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut oldest_included_id: Option<i64> = None;
+    let mut trimmed_older = false;
+
+    for row in rows.iter().rev() {
+        let row_items = parse_output_lines_to_items(std::slice::from_ref(row));
+        if row_items.is_empty() {
+            // Track cursor even past skipped desktop-only rows so pagination never stalls.
+            if !trimmed_older {
+                oldest_included_id = Some(row.id);
+            }
+            continue;
+        }
+        let row_bytes: usize = row_items
+            .iter()
+            .map(|it| serde_json::to_vec(it).map(|b| b.len() + 2).unwrap_or(64))
+            .sum();
+        if !rev_groups.is_empty() && total_bytes + row_bytes > max_bytes {
+            trimmed_older = true;
+            break;
+        }
+        total_bytes += row_bytes;
+        oldest_included_id = Some(row.id);
+        rev_groups.push(row_items);
+    }
+
+    rev_groups.reverse();
+    let items: Vec<Value> = rev_groups.into_iter().flatten().collect();
+    OutputPage {
+        items,
+        oldest_line_id: oldest_included_id,
+        has_more: db_has_more || trimmed_older,
+    }
+}
+
+/// Build a fast, newest-first `Frame::Backfill` window (at most 45 rows / 80 KB)
+/// for `session_id` so sessions open immediately at the latest messages while
+/// supporting scroll-up pagination via `get_output_lines({ parsed: true, beforeId })`.
 pub async fn backfill_chunks_for_session(
     pool: &SqlitePool,
     session_id: &str,
 ) -> Result<Vec<Frame>, String> {
-    let lines = db::get_output_lines(pool, session_id, Some(500), None).await?;
-    let items = parse_output_lines_to_items(&lines);
-    Ok(chunk_backfill_items(session_id, items, MAX_BACKFILL_CHUNK_BYTES))
+    let mut rows =
+        db::get_output_lines(pool, session_id, Some(INITIAL_BACKFILL_LINES + 1), None).await?;
+    let db_has_more = rows.len() as i64 > INITIAL_BACKFILL_LINES;
+    if db_has_more {
+        rows.remove(0);
+    }
+    let page = build_newest_output_page(&rows, db_has_more, MAX_BACKFILL_TOTAL_BYTES);
+    Ok(chunk_backfill_items_with_cursor(
+        session_id,
+        page.items,
+        MAX_BACKFILL_CHUNK_BYTES,
+        page.oldest_line_id,
+        page.has_more,
+    ))
 }
 
+#[cfg(test)]
 pub fn chunk_backfill_items(session_id: &str, items: Vec<Value>, max_bytes: usize) -> Vec<Frame> {
+    chunk_backfill_items_with_cursor(session_id, items, max_bytes, None, false)
+}
+
+pub fn chunk_backfill_items_with_cursor(
+    session_id: &str,
+    items: Vec<Value>,
+    max_bytes: usize,
+    oldest_line_id: Option<i64>,
+    has_more: bool,
+) -> Vec<Frame> {
     if items.is_empty() {
         return vec![Frame::Backfill {
             session_id: session_id.to_string(),
             items: Value::Array(Vec::new()),
             chunk_index: Some(0),
             done: true,
+            oldest_line_id,
+            has_more: Some(has_more),
         }];
     }
 
@@ -1600,11 +1742,16 @@ pub fn chunk_backfill_items(session_id: &str, items: Vec<Value>, max_bytes: usiz
     chunks
         .into_iter()
         .enumerate()
-        .map(|(idx, batch)| Frame::Backfill {
-            session_id: session_id.to_string(),
-            items: Value::Array(batch),
-            chunk_index: Some(idx as u32),
-            done: idx + 1 == total,
+        .map(|(idx, batch)| {
+            let is_last = idx + 1 == total;
+            Frame::Backfill {
+                session_id: session_id.to_string(),
+                items: Value::Array(batch),
+                chunk_index: Some(idx as u32),
+                done: is_last,
+                oldest_line_id: if is_last { oldest_line_id } else { None },
+                has_more: if is_last { Some(has_more) } else { None },
+            }
         })
         .collect()
 }
@@ -1736,6 +1883,7 @@ mod tests {
                 items,
                 chunk_index,
                 done,
+                ..
             } => {
                 assert_eq!(session_id, "missing");
                 assert_eq!(*chunk_index, Some(0));
@@ -2094,5 +2242,73 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["old", "mid", "new"]);
         assert_eq!(ranked[0]["lastActiveAt"], 9_000);
+    }
+
+    #[test]
+    fn normalize_output_item_truncates_oversized_tool_payloads_under_noise_limit() {
+        let huge = "x".repeat(90_000);
+        let res = normalize_output_item(serde_json::json!({
+            "kind": "toolResult",
+            "text": huge,
+            "isError": false,
+        }))
+        .unwrap();
+        let text = res["text"].as_str().unwrap();
+        assert!(
+            text.len() < 10_000,
+            "toolResult must be bounded under Noise limit, got {} bytes",
+            text.len()
+        );
+        assert!(text.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn backfill_loads_newest_window_with_cursor_instead_of_entire_history() {
+        let p = pool().await;
+        sqlx::query("INSERT INTO projects (id, name, repo_path, created_at) VALUES ('p1', 'Proj', '/tmp/p', 1)")
+            .execute(&p)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tasks (id, project_id, name, worktree_path, branch, created_at) VALUES ('t1', 'p1', 'Task', '/tmp/p', 'main', 1)")
+            .execute(&p)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions (id, task_id, status, started_at) VALUES ('s1', 't1', 'idle', 1)")
+            .execute(&p)
+            .await
+            .unwrap();
+        for i in 1..=80 {
+            let line = serde_json::json!({
+                "type": "verun_items",
+                "items": [{ "kind": "text", "text": format!("msg-{i}") }]
+            })
+            .to_string();
+            sqlx::query("INSERT INTO output_lines (session_id, line, emitted_at) VALUES ('s1', ?, ?)")
+                .bind(line)
+                .bind(i)
+                .execute(&p)
+                .await
+                .unwrap();
+        }
+
+        let frames = backfill_chunks_for_session(&p, "s1").await.unwrap();
+        let all_items: Vec<Value> = frames
+            .iter()
+            .flat_map(|f| match f {
+                Frame::Backfill { items, .. } => items.as_array().cloned().unwrap_or_default(),
+                _ => vec![],
+            })
+            .collect();
+        assert!(
+            all_items.len() <= 45,
+            "initial backfill must only send latest page, got {}",
+            all_items.len()
+        );
+        assert_eq!(all_items.last().unwrap()["text"], "msg-80");
+        assert_ne!(all_items.first().unwrap()["text"], "msg-1");
+        let last_frame = frames.last().unwrap();
+        let serialized = serde_json::to_value(last_frame).unwrap();
+        assert_eq!(serialized["hasMore"], true);
+        assert!(serialized["oldestLineId"].as_i64().unwrap_or(0) > 1);
     }
 }

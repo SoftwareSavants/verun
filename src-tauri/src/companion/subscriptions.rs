@@ -100,6 +100,25 @@ impl SubscriptionMap {
             .collect()
     }
 
+    /// Like `recipients_for_session`, but also includes `Dashboard` subscribers
+    /// (used for lightweight global events like `session-status` and
+    /// `tool-approval-request` so the Tasks & Approvals tabs stay live).
+    pub fn recipients_for_session_or_dashboard(
+        &self,
+        session_id: &str,
+        task_id: Option<&str>,
+    ) -> Vec<String> {
+        let g = self.inner.read().unwrap();
+        g.iter()
+            .filter(|(_, s)| match s {
+                Scope::Session(sid) => sid == session_id,
+                Scope::Task(tid) => task_id == Some(tid.as_str()),
+                Scope::Dashboard => true,
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Phones that should receive a task-level event (`task-name`,
     /// `task-created`, etc). Dashboard subscribers always do; task-scoped
     /// subscribers do iff their task matches.

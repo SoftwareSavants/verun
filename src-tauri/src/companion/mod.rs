@@ -1,6 +1,7 @@
 //! Mobile companion: pairing, per-connection Noise_IK sessions, binary relay WS,
 //! event bridge, command dispatcher, and offline encrypted push dispatch.
 
+pub mod app_nap;
 pub mod auth;
 pub mod bridge;
 pub mod dispatch;

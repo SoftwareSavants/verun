@@ -88,10 +88,25 @@ pub async fn route_inbound_binary(
                 return Err(RouterError::UnknownOrRevokedPeer(from_device_id));
             }
 
-            let plain = sessions
-                .decrypt(&from_device_id, body)
-                .await
-                .map_err(RouterError::Decrypt)?;
+            let plain = match sessions.decrypt(&from_device_id, body).await {
+                Ok(p) => p,
+                Err(e) => {
+                    // Noise nonce desync (e.g. dropped frame across a network blip):
+                    // drop the wedged session and tell the paired phone to re-handshake
+                    // immediately instead of silently swallowing every subsequent RPC.
+                    sessions.remove(&from_device_id);
+                    let is_paired = paired::fetch_static_pk(&deps.pool, &from_device_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if is_paired {
+                        let reset = encode_session_payload(WireTag::SessionReset, &[]);
+                        return Ok(vec![encode_routed_frame(&from_device_id, &reset)]);
+                    }
+                    return Err(RouterError::Decrypt(e));
+                }
+            };
             let frame: Frame = serde_json::from_slice(&plain)
                 .map_err(|e| RouterError::FrameParse(e.to_string()))?;
 
@@ -182,9 +197,29 @@ async fn encrypt_frame_for(
     frame: &Frame,
 ) -> Option<Vec<u8>> {
     let plain = serde_json::to_vec(frame).ok()?;
-    let ct = sessions.encrypt(phone_device_id, &plain).await.ok()?;
-    let payload = encode_session_payload(WireTag::Transport, &ct);
-    Some(encode_routed_frame(phone_device_id, &payload))
+    match sessions.encrypt(phone_device_id, &plain).await {
+        Ok(ct) => {
+            let payload = encode_session_payload(WireTag::Transport, &ct);
+            Some(encode_routed_frame(phone_device_id, &payload))
+        }
+        Err(_) => {
+            // Never let an oversized Frame::Result silently vanish and hang the
+            // mobile RPC for 15 seconds — return a compact error frame instead.
+            if let Frame::Result { call_id, .. } = frame {
+                let fallback = Frame::Result {
+                    call_id: call_id.clone(),
+                    ok: false,
+                    data: None,
+                    error: Some("response_too_large".to_string()),
+                };
+                let fb_plain = serde_json::to_vec(&fallback).ok()?;
+                let ct = sessions.encrypt(phone_device_id, &fb_plain).await.ok()?;
+                let payload = encode_session_payload(WireTag::Transport, &ct);
+                return Some(encode_routed_frame(phone_device_id, &payload));
+            }
+            None
+        }
+    }
 }
 
 /// Build an encrypted push notification payload for high-priority events
@@ -273,7 +308,18 @@ async fn build_push_for_event(
             }
         }
         BridgeEvent::RateLimitInfo { payload } => {
+            // Claude emits `rate_limit_event` with `status: "allowed"` on every
+            // normal turn as quota-window telemetry. Only notify when a request
+            // is actually rejected by a rate limit.
+            if payload.get("status").and_then(|v| v.as_str()) != Some("rejected") {
+                return None;
+            }
             let session_id = payload.get("sessionId")?.as_str()?;
+            let account_key = payload
+                .get("accountKey")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(session_id);
             let resets_at = payload.get("resetsAt").and_then(|v| v.as_i64()).unwrap_or(0);
             let body = serde_json::json!({
                 "kind": "rate_limit",
@@ -283,7 +329,7 @@ async fn build_push_for_event(
             Some((
                 "rate_limit",
                 false,
-                format!("rate_limit:{session_id}:{resets_at}"),
+                format!("rate_limit:{account_key}:{resets_at}"),
                 serde_json::to_vec(&body).ok()?,
             ))
         }
@@ -354,7 +400,12 @@ pub async fn run_router_loop(
     mut bridge_rx: broadcast::Receiver<BridgeEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let push_cache = IdempotencyCache::default();
+    let push_cache = Arc::new(IdempotencyCache::default());
+    // Spawned RPC / backfill workers send completed `(phone_id, frames)` back
+    // here so ALL Noise encryption stays strictly serialized on this loop in
+    // exact outbound send order (preventing nonce races AND head-of-line stalls).
+    let (reply_tx, mut reply_rx) = mpsc::channel::<(String, Vec<Frame>)>(256);
+
     loop {
         tokio::select! {
             biased;
@@ -363,15 +414,159 @@ pub async fn run_router_loop(
                     return;
                 }
             }
+            reply = reply_rx.recv() => {
+                if let Some((phone_id, frames)) = reply {
+                    for frame in frames {
+                        if let Some(pkt) = encrypt_frame_for(&sessions, &phone_id, &frame).await {
+                            let _ = outbound.send(pkt).await;
+                        }
+                    }
+                }
+            }
             bin = inbound.recv() => {
                 let Some(bin) = bin else { return; };
-                let x_secret = keys.read().await.x_secret;
-                if let Ok(packets) =
-                    route_inbound_binary(Some(&app), &deps, &x_secret, &sessions, &subs, &bin).await
-                {
-                    for pkt in packets {
-                        let _ = outbound.send(pkt).await;
+                let Ok((from_device_id, payload)) = decode_routed_frame(&bin) else {
+                    continue;
+                };
+                let Ok((tag, body)) = decode_session_payload(payload) else {
+                    continue;
+                };
+                match tag {
+                    WireTag::HandshakeMsg1 => {
+                        let x_secret = keys.read().await.x_secret;
+                        if let Ok(Some(expected_pk)) =
+                            paired::fetch_static_pk(&deps.pool, &from_device_id).await
+                        {
+                            if let Ok(msg2) = sessions.accept_handshake(
+                                &from_device_id,
+                                &x_secret,
+                                &expected_pk,
+                                body,
+                            ) {
+                                let _ = paired::touch_last_seen(
+                                    &deps.pool,
+                                    &from_device_id,
+                                    crate::task::epoch_ms(),
+                                )
+                                .await;
+                                let resp_payload =
+                                    encode_session_payload(WireTag::HandshakeMsg2, &msg2);
+                                let _ = outbound
+                                    .send(encode_routed_frame(&from_device_id, &resp_payload))
+                                    .await;
+                            }
+                        }
                     }
+                    WireTag::Transport => {
+                        if !sessions.contains(&from_device_id) {
+                            let is_paired =
+                                paired::fetch_static_pk(&deps.pool, &from_device_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some();
+                            if is_paired {
+                                let reset = encode_session_payload(WireTag::SessionReset, &[]);
+                                let _ = outbound
+                                    .send(encode_routed_frame(&from_device_id, &reset))
+                                    .await;
+                            }
+                            continue;
+                        }
+                        let plain = match sessions.decrypt(&from_device_id, body).await {
+                            Ok(p) => p,
+                            Err(_) => {
+                                sessions.remove(&from_device_id);
+                                let is_paired =
+                                    paired::fetch_static_pk(&deps.pool, &from_device_id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .is_some();
+                                if is_paired {
+                                    let reset = encode_session_payload(WireTag::SessionReset, &[]);
+                                    let _ = outbound
+                                        .send(encode_routed_frame(&from_device_id, &reset))
+                                        .await;
+                                }
+                                continue;
+                            }
+                        };
+                        let Ok(frame) = serde_json::from_slice::<Frame>(&plain) else {
+                            continue;
+                        };
+                        match frame {
+                            Frame::Subscribe {
+                                kind,
+                                task_id,
+                                session_id,
+                            } => {
+                                if let Ok(scope) =
+                                    SubscriptionMap::from_subscribe(kind, task_id, session_id)
+                                {
+                                    let backfill_sid = match &scope {
+                                        Scope::Session(s) => Some(s.clone()),
+                                        _ => None,
+                                    };
+                                    subs.set(from_device_id.clone(), scope);
+                                    if let Some(sid) = backfill_sid {
+                                        let pool = deps.pool.clone();
+                                        let tx = reply_tx.clone();
+                                        let peer = from_device_id.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(chunks) =
+                                                backfill_chunks_for_session(&pool, &sid).await
+                                            {
+                                                let _ = tx.send((peer, chunks)).await;
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            Frame::Unsubscribe => {
+                                subs.clear(&from_device_id);
+                            }
+                            Frame::Call {
+                                call_id,
+                                command,
+                                args,
+                            } => {
+                                let app_c = app.clone();
+                                let deps_c = deps.clone();
+                                let tx = reply_tx.clone();
+                                let peer = from_device_id.clone();
+                                tokio::spawn(async move {
+                                    let result =
+                                        match dispatch_call(Some(&app_c), &deps_c, command, args)
+                                            .await
+                                        {
+                                            Ok(data) => Frame::Result {
+                                                call_id,
+                                                ok: true,
+                                                data: Some(data),
+                                                error: None,
+                                            },
+                                            Err(error) => Frame::Result {
+                                                call_id,
+                                                ok: false,
+                                                data: None,
+                                                error: Some(error),
+                                            },
+                                        };
+                                    let _ = tx.send((peer, vec![result])).await;
+                                });
+                            }
+                            Frame::PushTokenUpdate { token, platform: _ } => {
+                                let pool = deps.pool.clone();
+                                let peer = from_device_id.clone();
+                                tokio::spawn(async move {
+                                    let _ = paired::set_push_token(&pool, &peer, Some(&token)).await;
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    WireTag::HandshakeMsg2 | WireTag::SessionReset => {}
                 }
             }
             ev = bridge_rx.recv() => {
@@ -384,8 +579,21 @@ pub async fn run_router_loop(
                 for pkt in packets {
                     let _ = outbound.send(pkt).await;
                 }
+                let relay_c = relay.clone();
+                let cache_c = push_cache.clone();
+                let deps_c = deps.clone();
                 let x_secret = keys.read().await.x_secret;
-                dispatch_offline_pushes(&relay, &push_cache, &deps, &x_secret, &delivered, &ev).await;
+                tokio::spawn(async move {
+                    dispatch_offline_pushes(
+                        &relay_c,
+                        &cache_c,
+                        &deps_c,
+                        &x_secret,
+                        &delivered,
+                        &ev,
+                    )
+                    .await;
+                });
             }
         }
     }
@@ -563,5 +771,111 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, RouterError::UnknownOrRevokedPeer("phone-rev".into()));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_push_only_fires_when_status_is_rejected() {
+        let deps = fake_deps().await;
+
+        // Routine Claude turn telemetry (`status: "allowed"`, even with `overageStatus: "rejected"`)
+        // must NOT send a push notification.
+        for payload in [
+            serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "default:claude",
+                "status": "allowed",
+                "resetsAt": 1_700_000_000,
+                "overageStatus": "rejected",
+                "isUsingOverage": false,
+            }),
+            serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "default:claude",
+                "status": "allowed_warning",
+                "resetsAt": 1_700_000_000,
+            }),
+            serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "default:claude",
+                "resetsAt": 1_700_000_000,
+            }),
+        ] {
+            let ev = BridgeEvent::RateLimitInfo { payload };
+            assert!(
+                build_push_for_event(&deps, &ev).await.is_none(),
+                "expected no push for non-rejected rate_limit_event"
+            );
+        }
+
+        // Only an actual rejected rate limit triggers a push, deduplicated per account+reset.
+        let rejected = BridgeEvent::RateLimitInfo {
+            payload: serde_json::json!({
+                "sessionId": "s1",
+                "accountKey": "acct-1",
+                "status": "rejected",
+                "resetsAt": 1_700_000_000,
+            }),
+        };
+        let (kind, _, idem_key, _) = build_push_for_event(&deps, &rejected)
+            .await
+            .expect("rejected rate limit must trigger push");
+        assert_eq!(kind, "rate_limit");
+        assert_eq!(idem_key, "rate_limit:acct-1:1700000000");
+    }
+
+    #[tokio::test]
+    async fn corrupt_ciphertext_triggers_session_reset_for_paired_phone() {
+        let deps = fake_deps().await;
+        let desktop_sk = [4u8; 32];
+        let desktop_pk = *XPublic::from(&XSecret::from(desktop_sk)).as_bytes();
+        let phone_sk = [3u8; 32];
+        let phone_pk = *XPublic::from(&XSecret::from(phone_sk)).as_bytes();
+
+        paired::insert(
+            &deps.pool,
+            "phone-1",
+            "iPhone",
+            "ios",
+            &phone_pk,
+            &[9u8; 32],
+            1000,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let sessions = PhoneSessions::new();
+        let subs = SubscriptionMap::new();
+
+        // Establish a real Noise session first.
+        let params: NoiseParams = NOISE_PARAMS.parse().unwrap();
+        let mut init = Builder::new(params)
+            .local_private_key(&phone_sk)
+            .remote_public_key(&desktop_pk)
+            .prologue(SESSION_PROLOGUE)
+            .build_initiator()
+            .unwrap();
+        let mut msg1 = vec![0u8; 256];
+        let n = init.write_message(&[], &mut msg1).unwrap();
+        msg1.truncate(n);
+        let raw_hs = encode_routed_frame("phone-1", &encode_session_payload(WireTag::HandshakeMsg1, &msg1));
+        route_inbound_binary(None, &deps, &desktop_sk, &sessions, &subs, &raw_hs)
+            .await
+            .unwrap();
+        assert!(sessions.contains("phone-1"));
+
+        // Now send desynced / corrupted ciphertext -> Desktop must recover via SessionReset.
+        let bad = encode_routed_frame(
+            "phone-1",
+            &encode_session_payload(WireTag::Transport, &[0xdeu8; 32]),
+        );
+        let resp = route_inbound_binary(None, &deps, &desktop_sk, &sessions, &subs, &bad)
+            .await
+            .expect("decrypt desync for paired phone must return SessionReset");
+        assert_eq!(resp.len(), 1);
+        let (_, payload) = decode_routed_frame(&resp[0]).unwrap();
+        let (tag, _) = decode_session_payload(payload).unwrap();
+        assert_eq!(tag, WireTag::SessionReset);
+        assert!(!sessions.contains("phone-1"));
     }
 }

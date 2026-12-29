@@ -4,5 +4,7 @@
 <dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>Verun uses your microphone for voice dictation and for terminal applications such as Claude Code.</string>
+    <key>NSAppSleepDisabled</key>
+    <true/>
 </dict>
 </plist>

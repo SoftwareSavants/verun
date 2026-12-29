@@ -84,6 +84,10 @@ pub enum Frame {
         #[serde(skip_serializing_if = "Option::is_none")]
         chunk_index: Option<u32>,
         done: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        oldest_line_id: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        has_more: Option<bool>,
     },
 }
 
@@ -136,9 +140,13 @@ mod tests {
             items: serde_json::json!([]),
             chunk_index: Some(1),
             done: true,
+            oldest_line_id: Some(42),
+            has_more: Some(true),
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(s.contains("\"chunkIndex\":1"), "got: {s}");
+        assert!(s.contains("\"oldestLineId\":42"), "got: {s}");
+        assert!(s.contains("\"hasMore\":true"), "got: {s}");
         let back: Frame = serde_json::from_str(&s).unwrap();
         match back {
             Frame::Backfill {

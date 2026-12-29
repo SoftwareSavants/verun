@@ -189,7 +189,7 @@ pub async fn fanout_event(
         BridgeEvent::SessionStatus { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session_or_dashboard(session_id, task_id.as_deref());
             (EventKind::SessionStatus, payload, r)
         }
         BridgeEvent::SessionName { payload } => {
@@ -207,7 +207,7 @@ pub async fn fanout_event(
         BridgeEvent::ToolApprovalRequest { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session_or_dashboard(session_id, task_id.as_deref());
             (EventKind::ToolApprovalRequest, payload, r)
         }
         BridgeEvent::PolicyAutoApproved { payload } => {
@@ -359,5 +359,27 @@ mod tests {
         let out = fanout_event(&ev, &subs, &p).await;
         let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(ids, vec!["phone-s9".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn approvals_and_status_reach_dashboard_subscribers() {
+        let p = pool().await;
+        let subs = make_subs(&[
+            ("phone-dash", Scope::Dashboard),
+            ("phone-s1", Scope::Session("s1".into())),
+        ]);
+        let approval_ev = BridgeEvent::ToolApprovalRequest {
+            payload: json!({ "requestId": "r1", "sessionId": "s2", "toolName": "Bash" }),
+        };
+        let out = fanout_event(&approval_ev, &subs, &p).await;
+        let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
+        assert!(ids.contains(&"phone-dash".to_string()));
+
+        let status_ev = BridgeEvent::SessionStatus {
+            payload: json!({ "sessionId": "s2", "status": "running" }),
+        };
+        let out2 = fanout_event(&status_ev, &subs, &p).await;
+        let ids2: Vec<_> = out2.iter().map(|(id, _)| id.clone()).collect();
+        assert!(ids2.contains(&"phone-dash".to_string()));
     }
 }

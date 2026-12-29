@@ -26,6 +26,7 @@ pub struct CompanionRuntime {
     subs: Arc<SubscriptionMap>,
     ws_handle: JoinHandle<()>,
     router_handle: JoinHandle<()>,
+    _app_nap: super::app_nap::AppNapGuard,
 }
 
 impl CompanionRuntime {
@@ -131,12 +132,15 @@ pub async fn start(app: &AppHandle, state: &CompanionState) -> Option<CompanionR
         .await;
     });
 
+    let _app_nap = super::app_nap::AppNapGuard::acquire("Verun Mobile Companion active");
+
     Some(CompanionRuntime {
         shutdown: sd_tx,
         sessions,
         subs,
         ws_handle,
         router_handle,
+        _app_nap,
     })
 }
 

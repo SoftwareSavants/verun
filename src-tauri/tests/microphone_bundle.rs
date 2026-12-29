@@ -55,3 +55,17 @@ fn macos_builds_target_at_least_10_15_for_whisper_cpp() {
     let parts: Vec<u32> = min.split('.').map(|p| p.parse().unwrap()).collect();
     assert!(parts >= vec![10, 15], "{min} is below 10.15");
 }
+
+#[test]
+fn macos_bundle_disables_app_nap_for_background_companion() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let info = plist::Value::from_file(root.join("Info.plist")).unwrap();
+    assert_eq!(
+        info.as_dictionary()
+            .unwrap()
+            .get("NSAppSleepDisabled")
+            .and_then(plist::Value::as_boolean),
+        Some(true),
+        "NSAppSleepDisabled must be true so macOS App Nap never freezes Mobile Companion when unfocused"
+    );
+}
