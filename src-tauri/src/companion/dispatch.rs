@@ -52,13 +52,6 @@ const MAX_PENDING_UPLOAD_RAM_BYTES: usize = 64 * 1024 * 1024;
 /// Hard cap on a voice audio upload (5 MiB).
 const MAX_VOICE_UPLOAD_BYTES: usize = 5 * 1024 * 1024;
 
-/// Max decoded Whisper samples (5 minutes at 16 kHz mono).
-const MAX_VOICE_DECODED_SAMPLES: usize = 16_000 * 60 * 5;
-
-/// Max wall time for macOS `afconvert` audio transcoding.
-#[cfg(target_os = "macos")]
-const AFCONVERT_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// TTL for abandoned in-flight chunked uploads.
 const UPLOAD_TTL: Duration = Duration::from_secs(300);
 
@@ -1064,172 +1057,8 @@ async fn read_blob_chunk(deps: &BridgeDeps, a: ReadBlobChunkArgs) -> Result<Valu
     }))
 }
 
-/// Parse a 16-bit PCM RIFF/WAVE buffer into 16 kHz mono `f32` samples in `[-1.0, 1.0]`.
-fn decode_wav_to_16k_f32(wav: &[u8]) -> Result<Vec<f32>, String> {
-    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
-        return Err("invalid_wav_header".to_string());
-    }
-    let mut pos = 12usize;
-    let mut channels: u16 = 1;
-    let mut sample_rate: u32 = 16_000;
-    let mut bits_per_sample: u16 = 16;
-    let mut audio_format: u16 = 1;
-    let mut pcm_data: Option<&[u8]> = None;
-
-    while pos + 8 <= wav.len() {
-        let id = &wav[pos..pos + 4];
-        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]])
-            as usize;
-        pos += 8;
-        let Some(end) = pos.checked_add(size) else {
-            break;
-        };
-        if end > wav.len() {
-            break;
-        }
-        if id == b"fmt " && size >= 16 {
-            audio_format = u16::from_le_bytes([wav[pos], wav[pos + 1]]);
-            channels = u16::from_le_bytes([wav[pos + 2], wav[pos + 3]]);
-            sample_rate =
-                u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]);
-            bits_per_sample = u16::from_le_bytes([wav[pos + 14], wav[pos + 15]]);
-            // macOS afconvert writes WAVE_FORMAT_EXTENSIBLE (0xFFFE / 65534)
-            // with the underlying PCM format tag (0x0001) at SubFormat offset 24..26.
-            if audio_format == 0xFFFE && size >= 40 {
-                audio_format = u16::from_le_bytes([wav[pos + 24], wav[pos + 25]]);
-            }
-        } else if id == b"data" {
-            pcm_data = Some(&wav[pos..end]);
-            break;
-        }
-        // Chunks are word-aligned (padded to even byte count).
-        let Some(next) = end.checked_add(size % 2) else {
-            break;
-        };
-        pos = next;
-    }
-
-    let raw = pcm_data.ok_or_else(|| "wav_missing_data_chunk".to_string())?;
-    if audio_format != 1 || bits_per_sample != 16 {
-        return Err(format!(
-            "unsupported_wav_format: fmt={audio_format} bits={bits_per_sample}"
-        ));
-    }
-    if !(1..=8).contains(&channels) {
-        return Err(format!("invalid_wav_channels: {channels}"));
-    }
-    if !(8_000..=192_000).contains(&sample_rate) {
-        return Err(format!("invalid_wav_sample_rate: {sample_rate}"));
-    }
-
-    let frame_bytes = (channels as usize) * 2;
-    let frame_count = raw.len() / frame_bytes;
-    let ratio = (sample_rate as f64) / 16_000.0;
-    let expected_out = ((frame_count as f64) / ratio).ceil() as usize;
-    if expected_out > MAX_VOICE_DECODED_SAMPLES {
-        return Err("audio_too_long".to_string());
-    }
-
-    let mut mono = Vec::with_capacity(frame_count);
-    for f in 0..frame_count {
-        let mut acc = 0.0f32;
-        for c in 0..(channels as usize) {
-            let off = f * frame_bytes + c * 2;
-            let s = i16::from_le_bytes([raw[off], raw[off + 1]]);
-            acc += (s as f32) / 32768.0;
-        }
-        mono.push(acc / (channels as f32));
-    }
-
-    if sample_rate == 16_000 || mono.is_empty() {
-        return Ok(mono);
-    }
-
-    // Linear resample to 16 kHz for Whisper.
-    let out_len = ((mono.len() as f64) / ratio)
-        .round()
-        .clamp(1.0, MAX_VOICE_DECODED_SAMPLES as f64) as usize;
-    let mut resampled = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src = (i as f64) * ratio;
-        let idx = (src.floor() as usize).min(mono.len() - 1);
-        let next = (idx + 1).min(mono.len() - 1);
-        let frac = (src - src.floor()) as f32;
-        resampled.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
-    }
-    Ok(resampled)
-}
-
-async fn decode_audio_to_16k_f32(bytes: &[u8], mime_type: &str) -> Result<Vec<f32>, String> {
-    if mime_type.contains("wav") || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF") {
-        let owned = bytes.to_vec();
-        return tokio::task::spawn_blocking(move || decode_wav_to_16k_f32(&owned))
-            .await
-            .map_err(|e| format!("wav_decode_join: {e}"))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let ext = ext_for_mime(mime_type);
-        let id = uuid::Uuid::new_v4();
-        let in_path = std::env::temp_dir().join(format!("verun-voice-in-{id}.{ext}"));
-        let out_path = std::env::temp_dir().join(format!("verun-voice-out-{id}.wav"));
-        tokio::fs::write(&in_path, bytes)
-            .await
-            .map_err(|e| format!("audio_tmp_write: {e}"))?;
-        let mut cmd = tokio::process::Command::new("/usr/bin/afconvert");
-        cmd.arg("-f")
-            .arg("WAVE")
-            .arg("-d")
-            .arg("LEI16@16000")
-            .arg("-c")
-            .arg("1")
-            .arg(&in_path)
-            .arg(&out_path)
-            .kill_on_drop(true);
-        let status_res = tokio::time::timeout(AFCONVERT_TIMEOUT, cmd.output()).await;
-        let _ = tokio::fs::remove_file(&in_path).await;
-        let status = match status_res {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                let _ = tokio::fs::remove_file(&out_path).await;
-                return Err(format!("afconvert_spawn: {e}"));
-            }
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&out_path).await;
-                return Err("afconvert_timeout".to_string());
-            }
-        };
-        if !status.status.success() {
-            let _ = tokio::fs::remove_file(&out_path).await;
-            return Err(format!(
-                "afconvert_failed: {}",
-                String::from_utf8_lossy(&status.stderr).trim()
-            ));
-        }
-        let max_wav_bytes = (MAX_VOICE_DECODED_SAMPLES * 2 + 4096) as u64;
-        let out_len = tokio::fs::metadata(&out_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(u64::MAX);
-        if out_len > max_wav_bytes {
-            let _ = tokio::fs::remove_file(&out_path).await;
-            return Err("audio_too_long".to_string());
-        }
-        let wav_bytes = tokio::fs::read(&out_path)
-            .await
-            .map_err(|e| format!("afconvert_read: {e}"))?;
-        let _ = tokio::fs::remove_file(&out_path).await;
-        tokio::task::spawn_blocking(move || decode_wav_to_16k_f32(&wav_bytes))
-            .await
-            .map_err(|e| format!("wav_decode_join: {e}"))?
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(format!("unsupported_audio_mime: {mime_type}"))
-    }
-}
+#[cfg(test)]
+use crate::voice::audio_decode::decode_wav_to_16k_f32;
 
 async fn transcribe_audio(
     app: &AppHandle,
@@ -1261,7 +1090,7 @@ async fn transcribe_audio(
     let voice = app
         .try_state::<VoiceService>()
         .ok_or_else(|| "voice_unsupported".to_string())?;
-    let samples = decode_audio_to_16k_f32(&full, &mime_type).await?;
+    let samples = crate::voice::audio_decode::decode_audio_bytes_to_16k_f32(&full, &mime_type).await?;
     let lang = a.language.as_deref().and_then(Language::from_code);
     let text = voice.transcribe_samples(samples, lang).await?;
     Ok(serde_json::json!({

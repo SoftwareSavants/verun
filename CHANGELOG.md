@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent MCP audio transcription & cross-project task spawning: added `verun_transcribe_audio` (transcribes local audio/video files on-device via Verun's built-in Whisper engine, decoding WAV directly and M4A/MP3/AAC/FLAC/MP4/MOV via macOS `afconvert` with `ffmpeg` fallback for OGG/OPUS/WebM), added `verun_list_projects` to discover configured projects, and updated `verun_spawn_task` and `verun_list_tasks` to target any project by `project_id`, name (case-insensitive), or `repo_path` plus optional `workspace` (`worktree` / `project`) and `model` on `verun_spawn_task`
 - Native clipboard copy from context menus: added in-process Rust `write_clipboard` (`NSPasteboard` on macOS) and routed all context-menu copy actions (Copy Link, Copy, Copy Path, Copy Code, Copy Message, Cut, etc.) through `copyToClipboard` so WKWebView's DOM user-gesture restriction no longer rejects copies triggered from native `NSMenu` callbacks; restored `action()`-before-`onClose()` ordering in `ContextMenu` so file-tree and tab menu actions read live menu state before clearing it
 - Quote AI responses to reply: right-clicking selected text, code blocks, links, or messages inside chat now offers **Quote** / **Quote Message** alongside Copy (plus a **Quote in reply** button next to Copy on assistant replies), inserting a markdown blockquote (`> ...`) into the composer and focusing it ready to reply
 

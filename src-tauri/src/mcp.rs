@@ -97,8 +97,15 @@ pub enum McpAction {
         project_id: String,
         base_branch: Option<String>,
         agent_type: String,
+        model: Option<String>,
+        use_project_folder: bool,
         initial_message: Option<String>,
         reply: oneshot::Sender<Result<SpawnTaskOutcome, String>>,
+    },
+    TranscribeAudio {
+        path: PathBuf,
+        language: Option<crate::voice::catalog::Language>,
+        reply: oneshot::Sender<Result<TranscribeAudioOutcome, String>>,
     },
     AppStart {
         task_id: String,
@@ -146,10 +153,22 @@ pub enum McpAction {
 #[derive(Debug, Clone)]
 pub struct SpawnTaskOutcome {
     pub task_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub worktree_path: String,
     pub branch: String,
     pub session_id: String,
     pub agent_type: String,
+    pub model: Option<String>,
     pub initial_message_delivered: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscribeAudioOutcome {
+    pub text: String,
+    pub path: String,
+    pub duration_seconds: f64,
+    pub language: String,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +266,7 @@ fn initialize_result() -> Value {
 fn tools_list_result() -> Value {
     json!({
         "tools": [
+            tool_schema_list_projects(),
             tool_schema_list_tasks(),
             tool_schema_list_sessions(),
             tool_schema_read_task_output(),
@@ -254,6 +274,7 @@ fn tools_list_result() -> Value {
             tool_schema_create_session(),
             tool_schema_handoff_session(),
             tool_schema_spawn_task(),
+            tool_schema_transcribe_audio(),
             tool_schema_app_start(),
             tool_schema_app_stop(),
             tool_schema_app_restart(),
@@ -263,17 +284,36 @@ fn tools_list_result() -> Value {
     })
 }
 
+fn tool_schema_list_projects() -> Value {
+    json!({
+        "name": "verun_list_projects",
+        "description": "List all projects configured in Verun with their project_id, name, repo_path, base_branch, default_agent_type, and whether each is the caller's current project. Use a returned project_id or name with verun_spawn_task to start a task in a specific project, or with verun_list_tasks to filter tasks by project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    })
+}
+
 fn tool_schema_list_tasks() -> Value {
     json!({
         "name": "verun_list_tasks",
-        "description": "List active (non-archived) Verun tasks. By default returns only tasks in the caller's current project so you can discover sibling agents working alongside you. Set all_projects=true to see every task across every project. Returns up to `limit` items (default 50, max 200) ordered newest first. If `truncated` is true in the response, more results exist - call again with `cursor` set to `next_cursor` to fetch the next page. Use the returned task_id with verun_read_task_output, verun_send_message, or verun_spawn_task.",
+        "description": "List active (non-archived) Verun tasks. By default returns only tasks in the caller's current project so you can discover sibling agents working alongside you. Pass `project` (or `project_id`) to scope to a specific project by ID, name, or repo_path, or set all_projects=true to see every task across every project. Returns up to `limit` items (default 50, max 200) ordered newest first. If `truncated` is true in the response, more results exist - call again with `cursor` set to `next_cursor` to fetch the next page. Use the returned task_id with verun_read_task_output, verun_send_message, or verun_spawn_task.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Optional. Filter tasks to a specific project by project_id, project name (case-insensitive), or repo_path. Call verun_list_projects to discover available projects."
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional alias for `project` (accepts project_id, name, or repo_path)."
+                },
                 "all_projects": {
                     "type": "boolean",
                     "default": false,
-                    "description": "If true, list tasks across every project. If false (default), only tasks in the caller's project."
+                    "description": "If true, list tasks across every project. Ignored if `project` or `project_id` is provided."
                 },
                 "limit": {
                     "type": "integer",
@@ -286,6 +326,32 @@ fn tool_schema_list_tasks() -> Value {
                     "description": "Opaque pagination cursor from a previous response's next_cursor. Do not interpret or construct; pass through verbatim."
                 }
             }
+        }
+    })
+}
+
+fn tool_schema_transcribe_audio() -> Value {
+    let language_codes: Vec<&'static str> = crate::voice::catalog::Language::ALL
+        .iter()
+        .map(|l| l.code())
+        .collect();
+    json!({
+        "name": "verun_transcribe_audio",
+        "description": "Transcribe a local audio (or video-with-audio) file to text using Verun's built-in local Whisper speech-to-text engine (runs on-device, no external API calls). Supports WAV, M4A, MP3, AAC, FLAC, AIFF, CAF, MP4, MOV (and OGG/OPUS/WebM when ffmpeg is installed). Relative paths resolve against the caller task's worktree.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the audio or video file to transcribe (absolute, ~/-prefixed, or relative to the current task's worktree)."
+                },
+                "language": {
+                    "type": "string",
+                    "enum": language_codes,
+                    "description": "Optional ISO 639-1 language code. Defaults to Verun's configured dictation language."
+                }
+            },
+            "required": ["path"]
         }
     })
 }
@@ -304,6 +370,7 @@ async fn handle_tools_call(ctx: &McpContext, params: Value) -> Result<Value, Jso
         .unwrap_or_else(|| json!({}));
 
     let text = match name {
+        "verun_list_projects" => tool_list_projects(ctx).await?,
         "verun_list_tasks" => tool_list_tasks(ctx, arguments).await?,
         "verun_list_sessions" => tool_list_sessions(ctx, arguments).await?,
         "verun_read_task_output" => tool_read_task_output(ctx, arguments).await?,
@@ -311,6 +378,7 @@ async fn handle_tools_call(ctx: &McpContext, params: Value) -> Result<Value, Jso
         "verun_create_session" => tool_create_session(ctx, arguments).await?,
         "verun_handoff_session" => tool_handoff_session(ctx, arguments).await?,
         "verun_spawn_task" => tool_spawn_task(ctx, arguments).await?,
+        "verun_transcribe_audio" => tool_transcribe_audio(ctx, arguments).await?,
         "verun_app_start" => tool_app_start(ctx, arguments).await?,
         "verun_app_stop" => tool_app_stop(ctx, arguments).await?,
         "verun_app_restart" => tool_app_restart(ctx, arguments).await?,
@@ -327,11 +395,122 @@ async fn handle_tools_call(ctx: &McpContext, params: Value) -> Result<Value, Jso
     Ok(json!({ "content": [{ "type": "text", "text": text }] }))
 }
 
+fn extract_project_selector(args: &Value, tool_name: &str) -> Result<Option<String>, JsonRpcError> {
+    let by_project = args
+        .get("project")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let by_id = args
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (by_project, by_id) {
+        (Some(a), Some(b)) if a != b => Err(JsonRpcError {
+            code: E_INVALID_PARAMS,
+            message: format!(
+                "{tool_name}: received conflicting 'project' ('{a}') and 'project_id' ('{b}'). Pass only one."
+            ),
+        }),
+        (Some(a), _) => Ok(Some(a.to_string())),
+        (None, Some(b)) => Ok(Some(b.to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolve a project selector against configured projects by:
+/// 1. Exact `id`
+/// 2. Exact `repo_path` (ignoring trailing slashes)
+/// 3. Unique case-insensitive `name`
+async fn resolve_project(pool: &SqlitePool, selector: &str) -> Result<db::Project, JsonRpcError> {
+    let trimmed = selector.trim();
+    if let Some(exact) = db::get_project(pool, trimmed).await.map_err(internal)? {
+        return Ok(exact);
+    }
+
+    let projects = db::list_projects(pool).await.map_err(internal)?;
+    let norm = trimmed.trim_end_matches('/');
+    if let Some(by_path) = projects
+        .iter()
+        .find(|p| p.repo_path.trim_end_matches('/') == norm)
+    {
+        return Ok(by_path.clone());
+    }
+
+    let name_matches: Vec<&db::Project> = projects
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match name_matches.as_slice() {
+        [only] => Ok((*only).clone()),
+        many if many.len() > 1 => {
+            let candidates = many
+                .iter()
+                .map(|p| format!("'{}' (project_id={}, repo_path={})", p.name, p.id, p.repo_path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(JsonRpcError {
+                code: E_INVALID_PARAMS,
+                message: format!(
+                    "Project name '{trimmed}' is ambiguous; matches: {candidates}. Pass an explicit project_id or repo_path."
+                ),
+            })
+        }
+        _ => {
+            let hint = if projects.is_empty() {
+                "No projects are configured in Verun.".to_string()
+            } else {
+                let sample = projects
+                    .iter()
+                    .take(10)
+                    .map(|p| format!("{} ({})", p.name, p.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Available projects: {sample}. Call verun_list_projects for full details.")
+            };
+            Err(JsonRpcError {
+                code: E_INVALID_PARAMS,
+                message: format!("Project '{trimmed}' not found. {hint}"),
+            })
+        }
+    }
+}
+
+async fn tool_list_projects(ctx: &McpContext) -> Result<String, JsonRpcError> {
+    let current_project_id = match ctx.caller_task_id.as_deref() {
+        Some(task_id) => db::get_task(&ctx.pool, task_id)
+            .await
+            .map_err(internal)?
+            .map(|t| t.project_id),
+        None => None,
+    };
+
+    let projects = db::list_projects(&ctx.pool).await.map_err(internal)?;
+    let items: Vec<Value> = projects
+        .iter()
+        .map(|p| {
+            let is_current = current_project_id.as_deref() == Some(p.id.as_str());
+            json!({
+                "project_id": p.id,
+                "name": p.name,
+                "repo_path": p.repo_path,
+                "base_branch": p.base_branch,
+                "default_agent_type": p.default_agent_type,
+                "is_current": is_current,
+            })
+        })
+        .collect();
+
+    serde_json::to_string(&json!({ "projects": items })).map_err(internal)
+}
+
 async fn tool_list_tasks(ctx: &McpContext, args: Value) -> Result<String, JsonRpcError> {
     let all_projects = args
         .get("all_projects")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let explicit_project = extract_project_selector(&args, "verun_list_tasks")?;
     let limit = args
         .get("limit")
         .and_then(|v| v.as_i64())
@@ -342,19 +521,21 @@ async fn tool_list_tasks(ctx: &McpContext, args: Value) -> Result<String, JsonRp
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse().ok());
 
-    let project_filter: Option<String> = if all_projects {
+    let project_filter: Option<String> = if let Some(selector) = explicit_project {
+        Some(resolve_project(&ctx.pool, &selector).await?.id)
+    } else if all_projects {
         None
     } else {
         let task_id = ctx.caller_task_id.as_deref().ok_or_else(|| JsonRpcError {
             code: E_INVALID_PARAMS,
-            message: "Cannot resolve caller's project: VERUN_TASK_ID is not set in this MCP session. Pass all_projects=true to list tasks across every project.".into(),
+            message: "Cannot resolve caller's project: VERUN_TASK_ID is not set in this MCP session. Pass `project` or all_projects=true to list tasks.".into(),
         })?;
         let task = db::get_task(&ctx.pool, task_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| JsonRpcError {
                 code: E_INVALID_PARAMS,
-                message: format!("Caller task '{task_id}' no longer exists. Pass all_projects=true to list tasks across every project."),
+                message: format!("Caller task '{task_id}' no longer exists. Pass `project` or all_projects=true to list tasks."),
             })?;
         Some(task.project_id)
     };
@@ -742,23 +923,36 @@ async fn tool_send_message(ctx: &McpContext, args: Value) -> Result<String, Json
 fn tool_schema_spawn_task() -> Value {
     json!({
         "name": "verun_spawn_task",
-        "description": "Create a new sibling Verun task with its own git worktree, branch, and first agent session. Useful for delegating work to a fresh agent without losing your current context. By default the new task lives in the caller's project, runs Claude, and branches off the project's default base branch. Pass `initial_message` to bootstrap the agent with a starting prompt - the new agent boots and immediately receives the message as if a human typed it. Returns the new task_id, generated branch name, session_id, and agent type so you can read its output via verun_read_task_output or follow up with verun_send_message.",
+        "description": "Create a new Verun task with its own git worktree (or directly in the project folder when workspace='project') and first agent session. Can target the caller's current project (default) or any other Verun project by passing `project` (or `project_id`) with a project ID, project name, or repo_path — call verun_list_projects first to discover configured projects. Defaults to the target project's configured default agent and base branch. Pass `initial_message` to bootstrap the agent with a starting prompt. Returns task_id, project_id, project_name, worktree_path, branch, session_id, and agent.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Optional. Target project to create the task in — accepts project_id, project name (case-insensitive), or repo_path. Defaults to the caller's current project. Call verun_list_projects to discover valid projects."
+                },
                 "project_id": {
                     "type": "string",
-                    "description": "Optional. Project to create the task in. Defaults to the caller's current project."
+                    "description": "Optional alias for `project` (accepts project_id, project name, or repo_path)."
                 },
                 "base_branch": {
                     "type": "string",
-                    "description": "Optional. Branch to fork from. Defaults to the project's configured base branch."
+                    "description": "Optional. Branch to fork from when workspace='worktree'. Defaults to the target project's configured base branch."
+                },
+                "workspace": {
+                    "type": "string",
+                    "enum": ["worktree", "project"],
+                    "default": "worktree",
+                    "description": "Optional. 'worktree' (default) creates an isolated git worktree and branch; 'project' opens the task directly in the project's repo_path."
                 },
                 "agent_type": {
                     "type": "string",
                     "enum": crate::agent::AgentKind::names(),
-                    "default": "claude",
-                    "description": "Which agent CLI runs in the new session."
+                    "description": "Optional. Agent CLI for the first session. Defaults to the target project's default_agent_type (usually 'claude')."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional. Override the model for the first session (e.g. 'sonnet', 'opus', 'gpt-6.3-astra')."
                 },
                 "initial_message": {
                     "type": "string",
@@ -1041,37 +1235,49 @@ async fn tool_handoff_session(ctx: &McpContext, args: Value) -> Result<String, J
 }
 
 async fn tool_spawn_task(ctx: &McpContext, args: Value) -> Result<String, JsonRpcError> {
-    let project_id = match args.get("project_id").and_then(|v| v.as_str()) {
-        Some(p) => p.to_string(),
+    let project = match extract_project_selector(&args, "verun_spawn_task")? {
+        Some(selector) => resolve_project(&ctx.pool, &selector).await?,
         None => {
             let caller = ctx.caller_task_id.as_deref().ok_or_else(|| JsonRpcError {
                 code: E_INVALID_PARAMS,
-                message: "verun_spawn_task: 'project_id' is required when there is no caller task to infer one from.".into(),
+                message: "verun_spawn_task: 'project' (or 'project_id') is required when there is no caller task to infer one from. Call verun_list_projects to list available projects.".into(),
             })?;
-            db::get_task(&ctx.pool, caller)
+            let caller_project_id = db::get_task(&ctx.pool, caller)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| JsonRpcError {
                     code: E_INVALID_PARAMS,
                     message: format!("verun_spawn_task: caller task '{caller}' not found."),
                 })?
-                .project_id
+                .project_id;
+            db::get_project(&ctx.pool, &caller_project_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| JsonRpcError {
+                    code: E_INVALID_PARAMS,
+                    message: format!("Project '{caller_project_id}' not found. Call verun_list_projects to list available projects."),
+                })?
         }
     };
 
-    db::get_project(&ctx.pool, &project_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| JsonRpcError {
-            code: E_INVALID_PARAMS,
-            message: format!("Project '{project_id}' not found."),
-        })?;
+    let use_project_folder = match args.get("workspace").and_then(|v| v.as_str()) {
+        None | Some("worktree") => false,
+        Some("project") => true,
+        Some(other) => {
+            return Err(JsonRpcError {
+                code: E_INVALID_PARAMS,
+                message: format!(
+                    "verun_spawn_task: invalid workspace '{other}'. Valid values: worktree, project."
+                ),
+            });
+        }
+    };
 
-    let agent_type = args
-        .get("agent_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("claude")
-        .to_string();
+    let agent_type = match args.get("agent_type").and_then(|v| v.as_str()) {
+        Some(a) => a.to_string(),
+        None if !project.default_agent_type.trim().is_empty() => project.default_agent_type.clone(),
+        None => "claude".to_string(),
+    };
     if crate::agent::AgentKind::try_parse(&agent_type).is_none() {
         return Err(JsonRpcError {
             code: E_INVALID_PARAMS,
@@ -1081,6 +1287,13 @@ async fn tool_spawn_task(ctx: &McpContext, args: Value) -> Result<String, JsonRp
             ),
         });
     }
+
+    let model = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let base_branch = args
         .get("base_branch")
@@ -1108,9 +1321,11 @@ async fn tool_spawn_task(ctx: &McpContext, args: Value) -> Result<String, JsonRp
     let (reply_tx, reply_rx) = oneshot::channel();
     actions
         .send(McpAction::SpawnTask {
-            project_id,
+            project_id: project.id.clone(),
             base_branch,
             agent_type,
+            model,
+            use_project_folder,
             initial_message,
             reply: reply_tx,
         })
@@ -1133,10 +1348,106 @@ async fn tool_spawn_task(ctx: &McpContext, args: Value) -> Result<String, JsonRp
 
     let payload = json!({
         "task_id": outcome.task_id,
+        "project_id": outcome.project_id,
+        "project_name": outcome.project_name,
+        "worktree_path": outcome.worktree_path,
         "branch": outcome.branch,
         "session_id": outcome.session_id,
         "agent": outcome.agent_type,
+        "model": outcome.model,
         "initial_message_delivered": outcome.initial_message_delivered,
+    });
+    serde_json::to_string(&payload).map_err(internal)
+}
+
+async fn tool_transcribe_audio(ctx: &McpContext, args: Value) -> Result<String, JsonRpcError> {
+    let raw_path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| JsonRpcError {
+            code: E_INVALID_PARAMS,
+            message: "verun_transcribe_audio: 'path' is required and must not be empty.".into(),
+        })?;
+
+    let language = match args
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(code) => {
+            let normalized = code.to_ascii_lowercase();
+            let parsed =
+                crate::voice::catalog::Language::from_code(&normalized).ok_or_else(|| {
+                    let valid = crate::voice::catalog::Language::ALL
+                        .iter()
+                        .map(|l| l.code())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    JsonRpcError {
+                        code: E_INVALID_PARAMS,
+                        message: format!(
+                            "verun_transcribe_audio: unknown language '{code}'. Valid ISO 639-1 codes: {valid}."
+                        ),
+                    }
+                })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let base_dir = match ctx.caller_task_id.as_deref() {
+        Some(task_id) => db::get_task(&ctx.pool, task_id)
+            .await
+            .map_err(internal)?
+            .map(|t| PathBuf::from(t.worktree_path)),
+        None => None,
+    };
+
+    let resolved_path = crate::voice::audio_decode::resolve_audio_path(raw_path, base_dir.as_deref())
+        .map_err(|msg| JsonRpcError {
+            code: E_INVALID_PARAMS,
+            message: format!("verun_transcribe_audio: {msg}"),
+        })?;
+
+    let actions = ctx.actions.as_ref().ok_or_else(|| JsonRpcError {
+        code: E_INTERNAL,
+        message:
+            "verun_transcribe_audio: server is not configured to perform side-effect actions."
+                .into(),
+    })?;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actions
+        .send(McpAction::TranscribeAudio {
+            path: resolved_path,
+            language,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: format!("verun_transcribe_audio: action queue closed: {e}"),
+        })?;
+
+    let outcome = reply_rx
+        .await
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: format!("verun_transcribe_audio: worker dropped reply: {e}"),
+        })?
+        .map_err(|e| JsonRpcError {
+            code: E_INTERNAL,
+            message: e,
+        })?;
+
+    let payload = json!({
+        "text": outcome.text,
+        "path": outcome.path,
+        "duration_seconds": outcome.duration_seconds,
+        "language": outcome.language,
     });
     serde_json::to_string(&payload).map_err(internal)
 }
@@ -1552,12 +1863,29 @@ pub async fn run_action_worker(app: tauri::AppHandle, mut rx: mpsc::Receiver<Mcp
                 project_id,
                 base_branch,
                 agent_type,
+                model,
+                use_project_folder,
                 initial_message,
                 reply,
             } => {
-                let result =
-                    perform_spawn_task(&app, project_id, base_branch, agent_type, initial_message)
-                        .await;
+                let result = perform_spawn_task(
+                    &app,
+                    project_id,
+                    base_branch,
+                    agent_type,
+                    model,
+                    use_project_folder,
+                    initial_message,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            McpAction::TranscribeAudio {
+                path,
+                language,
+                reply,
+            } => {
+                let result = perform_transcribe_audio(&app, path, language).await;
                 let _ = reply.send(result);
             }
             McpAction::AppStart { task_id, reply } => {
@@ -1724,6 +2052,8 @@ async fn perform_spawn_task(
     project_id: String,
     base_branch: Option<String>,
     agent_type: String,
+    model: Option<String>,
+    use_project_folder: bool,
     initial_message: Option<String>,
 ) -> Result<SpawnTaskOutcome, String> {
     use tauri::Manager;
@@ -1749,19 +2079,25 @@ async fn perform_spawn_task(
     .map_err(|e| e.to_ipc())?;
     let port_offset = db::next_port_offset(pool.inner(), &project_id).await?;
     let branch = base_branch.unwrap_or(project.base_branch);
+    let project_name = project.name.clone();
     // Hold on to the project's repo_path for the optional initial_message
     // path below - looking it up via `db::get_repo_path_for_task` would
     // race the InsertTask write that's still draining through the queue.
     let repo_path = project.repo_path.clone();
+    let directory = if use_project_folder {
+        Some(project.repo_path.clone())
+    } else {
+        None
+    };
 
-    let (task, session) = crate::task::create_task(
+    let (task, mut session) = crate::task::create_task(
         app,
         db_tx.inner(),
         pty_map.inner(),
         hook_pty_map.inner(),
         setup_in_progress.inner(),
         crate::task::CreateTaskParams {
-            directory: None,
+            directory,
             project_id: project_id.clone(),
             repo_path: project.repo_path,
             base_branch: branch,
@@ -1774,6 +2110,16 @@ async fn perform_spawn_task(
         },
     )
     .await?;
+
+    if let Some(ref m) = model {
+        session.model = Some(m.clone());
+        let _ = db_tx
+            .send(db::DbWrite::UpdateSessionModel {
+                id: session.id.clone(),
+                model: Some(m.clone()),
+            })
+            .await;
+    }
 
     let mut delivered = false;
     if let Some(msg) = initial_message {
@@ -1805,10 +2151,57 @@ async fn perform_spawn_task(
 
     Ok(SpawnTaskOutcome {
         task_id: task.id,
+        project_id,
+        project_name,
+        worktree_path: task.worktree_path,
         branch: task.branch,
         session_id: session.id,
         agent_type,
+        model,
         initial_message_delivered: delivered,
+    })
+}
+
+async fn perform_transcribe_audio(
+    app: &tauri::AppHandle,
+    path: PathBuf,
+    language: Option<crate::voice::catalog::Language>,
+) -> Result<TranscribeAudioOutcome, String> {
+    use tauri::Manager;
+
+    let voice = app
+        .try_state::<crate::voice::runtime::VoiceService>()
+        .ok_or_else(|| {
+            "Local voice transcription is not supported on this device (requires Apple Silicon macOS)."
+                .to_string()
+        })?;
+    let effective_lang = language
+        .or_else(|| voice.language())
+        .unwrap_or(crate::voice::catalog::Language::En);
+
+    let samples = crate::voice::audio_decode::decode_audio_file_to_16k_f32(&path).await?;
+    let duration_seconds = ((samples.len() as f64 / 16_000.0) * 100.0).round() / 100.0;
+
+    let text = voice
+        .transcribe_samples(samples, language)
+        .await
+        .map_err(|e| match e.as_str() {
+            "voice_unsupported" => {
+                "Local voice transcription is not supported on this device (requires Apple Silicon macOS)."
+                    .to_string()
+            }
+            "voice_model_not_installed" => {
+                "Whisper model is not installed. Enable Dictation in Verun Settings to download the local Whisper model."
+                    .to_string()
+            }
+            _ => e,
+        })?;
+
+    Ok(TranscribeAudioOutcome {
+        text,
+        path: path.to_string_lossy().into_owned(),
+        duration_seconds,
+        language: effective_lang.code().to_string(),
     })
 }
 
@@ -2401,8 +2794,10 @@ pub fn pre_approve_verun_in_claude_settings(worktree_path: &Path) -> std::io::Re
 /// stay gated behind the per-call approval prompt.
 const SAFE_AUTO_APPROVED_TOOLS: &[&str] = &[
     "verun_app_logs",
+    "verun_list_projects",
     "verun_list_tasks",
     "verun_list_sessions",
+    "verun_transcribe_audio",
     "verun_app_start",
     "verun_app_stop",
     "verun_app_restart",
@@ -3586,6 +3981,8 @@ mod tests {
             "mcp__verun__verun_app_logs",
             "mcp__verun__verun_list_tasks",
             "mcp__verun__verun_list_sessions",
+            "mcp__verun__verun_list_projects",
+            "mcp__verun__verun_transcribe_audio",
             "mcp__verun__verun_app_start",
             "mcp__verun__verun_app_stop",
             "mcp__verun__verun_app_restart",
@@ -3595,6 +3992,7 @@ mod tests {
         // High-blast-radius tools must NOT be auto-approved.
         assert!(!allow.contains(&"mcp__verun__verun_send_message"));
         assert!(!allow.contains(&"mcp__verun__verun_create_task"));
+        assert!(!allow.contains(&"mcp__verun__verun_spawn_task"));
         assert!(!allow.contains(&"mcp__verun__verun_create_session"));
     }
 
@@ -4358,6 +4756,9 @@ mod tests {
                     McpAction::HandoffSession { reply, .. } => {
                         let _ = reply.send(Err("not supported by this test worker".into()));
                     }
+                    McpAction::TranscribeAudio { reply, .. } => {
+                        let _ = reply.send(Err("not supported by this test worker".into()));
+                    }
                 }
             }
         });
@@ -4722,6 +5123,8 @@ mod tests {
         project_id: String,
         base_branch: Option<String>,
         agent_type: String,
+        model: Option<String>,
+        use_project_folder: bool,
         initial_message: Option<String>,
     }
 
@@ -4744,6 +5147,8 @@ mod tests {
                         project_id,
                         base_branch,
                         agent_type,
+                        model,
+                        use_project_folder,
                         initial_message,
                         reply,
                     } => {
@@ -4751,6 +5156,8 @@ mod tests {
                             project_id,
                             base_branch,
                             agent_type,
+                            model,
+                            use_project_folder,
                             initial_message,
                         });
                         let _ = reply.send(Ok(outcome.clone()));
@@ -4779,6 +5186,9 @@ mod tests {
                     McpAction::HandoffSession { reply, .. } => {
                         let _ = reply.send(Err("not supported by this test worker".into()));
                     }
+                    McpAction::TranscribeAudio { reply, .. } => {
+                        let _ = reply.send(Err("not supported by this test worker".into()));
+                    }
                 }
             }
         });
@@ -4788,9 +5198,13 @@ mod tests {
     fn outcome(task_id: &str, session_id: &str) -> SpawnTaskOutcome {
         SpawnTaskOutcome {
             task_id: task_id.into(),
+            project_id: "p-1".into(),
+            project_name: "App One".into(),
+            worktree_path: format!("/tmp/p-1/.verun/worktrees/{task_id}"),
             branch: format!("auto/{task_id}"),
             session_id: session_id.into(),
             agent_type: "claude".into(),
+            model: None,
             initial_message_delivered: false,
         }
     }
@@ -5098,9 +5512,13 @@ mod tests {
 
         let (tx, _) = spawn_capture_spawn_worker(SpawnTaskOutcome {
             task_id: "t-new".into(),
+            project_id: "p-1".into(),
+            project_name: "App One".into(),
+            worktree_path: "/tmp/p-1/.verun/worktrees/fancy".into(),
             branch: "fancy/branch".into(),
             session_id: "s-new".into(),
             agent_type: "codex".into(),
+            model: None,
             initial_message_delivered: false,
         });
         let ctx = McpContext {
@@ -5243,6 +5661,9 @@ mod tests {
                         let _ = reply.send(Err("not supported".into()));
                     }
                     McpAction::HandoffSession { reply, .. } => {
+                        let _ = reply.send(Err("not supported".into()));
+                    }
+                    McpAction::TranscribeAudio { reply, .. } => {
                         let _ = reply.send(Err("not supported".into()));
                     }
                 }
@@ -6368,5 +6789,429 @@ mod tests {
         assert_eq!(atts[0].data, b"PACKET");
         let (msg, _) = handoff_first_turn(&attachment, "PACKET", None);
         assert_eq!(msg, "");
+    }
+
+    fn call_list_projects() -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: json!({ "name": "verun_list_projects", "arguments": {} }),
+        }
+    }
+
+    fn call_transcribe_audio(args: Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: json!({ "name": "verun_transcribe_audio", "arguments": args }),
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_list_includes_verun_list_projects_and_transcribe_audio() {
+        let pool = pool_with_schema().await;
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: None,
+        };
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/list".into(),
+            params: json!({}),
+        };
+        let resp = dispatch(&ctx, req).await;
+        let tools = resp.result.unwrap()["tools"].as_array().cloned().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "verun_list_projects"));
+        assert!(tools.iter().any(|t| t["name"] == "verun_transcribe_audio"));
+    }
+
+    #[tokio::test]
+    async fn list_projects_returns_all_projects_and_marks_current() {
+        let pool = pool_with_schema().await;
+        let mut p2 = project("p-2", "Backend");
+        p2.base_branch = "develop".into();
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "Frontend")))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertProject(p2))
+            .await
+            .unwrap();
+        process_write(
+            &pool,
+            DbWrite::UpdateProjectDefaultAgent {
+                id: "p-2".into(),
+                default_agent_type: "codex".into(),
+            },
+        )
+        .await
+        .unwrap();
+        process_write(
+            &pool,
+            DbWrite::InsertTask(task("t-a", "p-1", "alpha", 1000)),
+        )
+        .await
+        .unwrap();
+
+        let ctx = McpContext {
+            pool,
+            caller_task_id: Some("t-a".into()),
+            actions: None,
+        };
+        let resp = dispatch(&ctx, call_list_projects()).await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let payload = extract_payload(&resp);
+        let projects = payload["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 2);
+
+        let p1_row = projects.iter().find(|p| p["project_id"] == "p-1").unwrap();
+        assert_eq!(p1_row["name"], "Frontend");
+        assert_eq!(p1_row["repo_path"], "/tmp/p-1");
+        assert_eq!(p1_row["base_branch"], "main");
+        assert_eq!(p1_row["default_agent_type"], "claude");
+        assert_eq!(p1_row["is_current"], true);
+
+        let p2_row = projects.iter().find(|p| p["project_id"] == "p-2").unwrap();
+        assert_eq!(p2_row["name"], "Backend");
+        assert_eq!(p2_row["base_branch"], "develop");
+        assert_eq!(p2_row["default_agent_type"], "codex");
+        assert_eq!(p2_row["is_current"], false);
+    }
+
+    #[tokio::test]
+    async fn spawn_task_resolves_project_by_name_and_repo_path() {
+        let pool = pool_with_schema().await;
+        let p2 = project("p-2", "Pure Rose");
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "Verun")))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertProject(p2))
+            .await
+            .unwrap();
+        process_write(
+            &pool,
+            DbWrite::UpdateProjectDefaultAgent {
+                id: "p-2".into(),
+                default_agent_type: "codex".into(),
+            },
+        )
+        .await
+        .unwrap();
+        process_write(
+            &pool,
+            DbWrite::InsertTask(task("t-a", "p-1", "alpha", 1000)),
+        )
+        .await
+        .unwrap();
+
+        let (tx, captured) = spawn_capture_spawn_worker(outcome("t-new", "s-new"));
+        let ctx = McpContext {
+            pool: pool.clone(),
+            caller_task_id: Some("t-a".into()),
+            actions: Some(tx),
+        };
+
+        // By case-insensitive name via `project` alias; inherits target project's default agent
+        let resp = dispatch(&ctx, call_spawn_task(json!({ "project": "pure rose" }))).await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+
+        // By repo_path with trailing slash via `project_id`
+        let resp2 = dispatch(&ctx, call_spawn_task(json!({ "project_id": "/tmp/p-2/" }))).await;
+        assert!(resp2.error.is_none(), "{:?}", resp2.error);
+
+        let calls = captured.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].project_id, "p-2");
+        assert_eq!(calls[0].agent_type, "codex");
+        assert_eq!(calls[1].project_id, "p-2");
+    }
+
+    #[tokio::test]
+    async fn spawn_task_ambiguous_project_name_returns_invalid_params_with_ids() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "Web")))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertProject(project("p-2", "web")))
+            .await
+            .unwrap();
+
+        let (tx, _) = spawn_capture_spawn_worker(outcome("t-new", "s-new"));
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: Some(tx),
+        };
+        let err = dispatch(&ctx, call_spawn_task(json!({ "project": "Web" })))
+            .await
+            .error
+            .expect("expected ambiguity error");
+        assert_eq!(err.code, E_INVALID_PARAMS);
+        assert!(err.message.contains("p-1") && err.message.contains("p-2"), "got: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn spawn_task_rejects_conflicting_project_and_project_id() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "One")))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertProject(project("p-2", "Two")))
+            .await
+            .unwrap();
+
+        let (tx, _) = spawn_capture_spawn_worker(outcome("t-new", "s-new"));
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: Some(tx),
+        };
+        let err = dispatch(
+            &ctx,
+            call_spawn_task(json!({ "project": "One", "project_id": "p-2" })),
+        )
+        .await
+        .error
+        .expect("expected conflict error");
+        assert_eq!(err.code, E_INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn spawn_task_unknown_project_suggests_verun_list_projects() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "Alpha")))
+            .await
+            .unwrap();
+        let (tx, _) = spawn_capture_spawn_worker(outcome("t-new", "s-new"));
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: Some(tx),
+        };
+        let err = dispatch(&ctx, call_spawn_task(json!({ "project": "missing" })))
+            .await
+            .error
+            .expect("expected error");
+        assert_eq!(err.code, E_INVALID_PARAMS);
+        assert!(
+            err.message.contains("verun_list_projects"),
+            "got: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_task_rejects_invalid_workspace_mode() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "Alpha")))
+            .await
+            .unwrap();
+        let (tx, _) = spawn_capture_spawn_worker(outcome("t-new", "s-new"));
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: Some(tx),
+        };
+        let err = dispatch(
+            &ctx,
+            call_spawn_task(json!({ "project": "p-1", "workspace": "bogus" })),
+        )
+        .await
+        .error
+        .expect("expected invalid workspace error");
+        assert_eq!(err.code, E_INVALID_PARAMS);
+        assert!(err.message.contains("worktree") && err.message.contains("project"));
+    }
+
+    #[tokio::test]
+    async fn list_tasks_can_filter_by_project_name_or_id() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "App One")))
+            .await
+            .unwrap();
+        process_write(&pool, DbWrite::InsertProject(project("p-2", "App Two")))
+            .await
+            .unwrap();
+        process_write(
+            &pool,
+            DbWrite::InsertTask(task("t-a", "p-1", "alpha", 1000)),
+        )
+        .await
+        .unwrap();
+        process_write(
+            &pool,
+            DbWrite::InsertTask(task("t-b", "p-2", "beta", 2000)),
+        )
+        .await
+        .unwrap();
+
+        let ctx = McpContext {
+            pool,
+            caller_task_id: Some("t-a".into()),
+            actions: None,
+        };
+        let resp = dispatch(&ctx, call_list_tasks(json!({ "project": "app two" }))).await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let payload = extract_payload(&resp);
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["task_id"], "t-b");
+    }
+
+    #[tokio::test]
+    async fn transcribe_audio_validates_required_path_and_language() {
+        let pool = pool_with_schema().await;
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: None,
+        };
+
+        let missing_path = dispatch(&ctx, call_transcribe_audio(json!({})))
+            .await
+            .error
+            .expect("missing path must fail");
+        assert_eq!(missing_path.code, E_INVALID_PARAMS);
+
+        let blank_path = dispatch(&ctx, call_transcribe_audio(json!({ "path": "   " })))
+            .await
+            .error
+            .expect("blank path must fail");
+        assert_eq!(blank_path.code, E_INVALID_PARAMS);
+
+        let bad_lang = dispatch(
+            &ctx,
+            call_transcribe_audio(json!({ "path": "/tmp/a.wav", "language": "zz" })),
+        )
+        .await
+        .error
+        .expect("unknown language must fail");
+        assert_eq!(bad_lang.code, E_INVALID_PARAMS);
+        assert!(bad_lang.message.contains("en"), "got: {}", bad_lang.message);
+    }
+
+    #[tokio::test]
+    async fn spawn_task_passes_workspace_project_and_model_to_worker() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "Alpha")))
+            .await
+            .unwrap();
+        let (tx, captured) = spawn_capture_spawn_worker(outcome("t-new", "s-new"));
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: Some(tx),
+        };
+        let resp = dispatch(
+            &ctx,
+            call_spawn_task(json!({
+                "project": "Alpha",
+                "workspace": "project",
+                "model": "claude-opus-5-6",
+                "initial_message": "hello"
+            })),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let calls = captured.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].project_id, "p-1");
+        assert!(calls[0].use_project_folder);
+        assert_eq!(calls[0].model.as_deref(), Some("claude-opus-5-6"));
+    }
+
+    #[tokio::test]
+    async fn transcribe_audio_resolves_relative_path_and_returns_transcript() {
+        let pool = pool_with_schema().await;
+        process_write(&pool, DbWrite::InsertProject(project("p-1", "Alpha")))
+            .await
+            .unwrap();
+        process_write(
+            &pool,
+            DbWrite::InsertTask(task("t-a", "p-1", "alpha", 1000)),
+        )
+        .await
+        .unwrap();
+
+        let captured: std::sync::Arc<
+            tokio::sync::Mutex<Vec<(PathBuf, Option<crate::voice::catalog::Language>)>>,
+        > = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured_w = captured.clone();
+        let (tx, mut rx) = mpsc::channel::<McpAction>(4);
+        tokio::spawn(async move {
+            while let Some(action) = rx.recv().await {
+                if let McpAction::TranscribeAudio {
+                    path,
+                    language,
+                    reply,
+                } = action
+                {
+                    captured_w.lock().await.push((path.clone(), language));
+                    let _ = reply.send(Ok(TranscribeAudioOutcome {
+                        text: "hello from local whisper".into(),
+                        path: path.to_string_lossy().into_owned(),
+                        duration_seconds: 3.25,
+                        language: language
+                            .map(|l| l.code().to_string())
+                            .unwrap_or_else(|| "en".into()),
+                    }));
+                }
+            }
+        });
+
+        let ctx = McpContext {
+            pool,
+            caller_task_id: Some("t-a".into()),
+            actions: Some(tx),
+        };
+        let resp = dispatch(
+            &ctx,
+            call_transcribe_audio(json!({ "path": "clips/note.m4a", "language": "FR" })),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let payload = extract_payload(&resp);
+        assert_eq!(payload["text"], "hello from local whisper");
+        assert_eq!(
+            payload["path"],
+            "/tmp/p-1/.verun/worktrees/alpha/clips/note.m4a"
+        );
+        assert_eq!(payload["duration_seconds"], 3.25);
+        assert_eq!(payload["language"], "fr");
+
+        let seen = captured.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].0,
+            PathBuf::from("/tmp/p-1/.verun/worktrees/alpha/clips/note.m4a")
+        );
+        assert_eq!(seen[0].1, Some(crate::voice::catalog::Language::Fr));
+    }
+
+    #[tokio::test]
+    async fn transcribe_audio_propagates_worker_error() {
+        let pool = pool_with_schema().await;
+        let (tx, mut rx) = mpsc::channel::<McpAction>(4);
+        tokio::spawn(async move {
+            while let Some(action) = rx.recv().await {
+                if let McpAction::TranscribeAudio { reply, .. } = action {
+                    let _ = reply.send(Err("Whisper model is not installed.".into()));
+                }
+            }
+        });
+        let ctx = McpContext {
+            pool,
+            caller_task_id: None,
+            actions: Some(tx),
+        };
+        let err = dispatch(&ctx, call_transcribe_audio(json!({ "path": "/tmp/a.m4a" })))
+            .await
+            .error
+            .expect("expected worker error");
+        assert_eq!(err.code, E_INTERNAL);
+        assert!(err.message.contains("Whisper model is not installed"));
     }
 }

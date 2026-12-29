@@ -321,6 +321,10 @@ impl VoiceService {
         rt.changed()
     }
 
+    pub fn language(&self) -> Option<Language> {
+        self.0.as_ref().map(|rt| rt.core.language())
+    }
+
     /// Transcribe 16 kHz mono f32 PCM audio (e.g. recorded on the iOS companion)
     /// using the local Whisper engine.
     pub async fn transcribe_samples(

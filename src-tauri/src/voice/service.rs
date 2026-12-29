@@ -452,6 +452,10 @@ impl<C: Capture + 'static, E: VoiceEvents> VoiceCore<C, E> {
 
     /// Transcribe externally captured 16 kHz mono PCM f32 samples using the
     /// shared warm Whisper worker. Does not disturb desktop hold-key state.
+    pub fn language(&self) -> Language {
+        lock(&self.inner).settings.language
+    }
+
     pub fn transcribe_raw(
         &self,
         samples: Vec<f32>,
