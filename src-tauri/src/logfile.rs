@@ -13,6 +13,32 @@ pub const EXIT_TAIL_BYTES: usize = 2048;
 /// A terminal that ends this soon after starting most likely failed to start.
 const EARLY_EXIT_MS: u128 = 10_000;
 
+/// Whether to echo every raw agent stream line to stderr.
+///
+/// Off in release unless `VERUN_LOG_STREAM=1`: there stderr is the log file, and
+/// one unbuffered, globally locked write per stream-json line (token deltas and
+/// whole tool results included) costs CPU on the stream reader of every running
+/// session and fills the log's 5 MB within minutes. Dev builds keep it on
+/// (`VERUN_LOG_STREAM=0` turns it off) because the terminal is the log.
+pub fn raw_stream_logging_enabled(debug_build: bool, env: Option<&str>) -> bool {
+    match env {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        _ => debug_build,
+    }
+}
+
+/// [`raw_stream_logging_enabled`] for this process, read once.
+pub fn log_raw_stream() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        raw_stream_logging_enabled(
+            cfg!(debug_assertions),
+            std::env::var("VERUN_LOG_STREAM").ok().as_deref(),
+        )
+    })
+}
+
 /// Keep one previous log: rename `path` to `<stem>.1.log` once it outgrows `max`.
 pub fn rotate(path: &Path, max: u64) {
     if std::fs::metadata(path).map(|m| m.len() > max).unwrap_or(false) {
@@ -121,6 +147,24 @@ pub fn exit_report(terminal: &str, code: Option<u32>, lived_ms: u128, tail: &str
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn raw_stream_logging_defaults_to_debug_builds_only() {
+        assert!(raw_stream_logging_enabled(true, None));
+        assert!(!raw_stream_logging_enabled(false, None));
+    }
+
+    #[test]
+    fn raw_stream_logging_env_overrides_the_build_default() {
+        assert!(raw_stream_logging_enabled(false, Some("1")));
+        assert!(raw_stream_logging_enabled(false, Some("true")));
+        assert!(!raw_stream_logging_enabled(true, Some("0")));
+        assert!(!raw_stream_logging_enabled(true, Some("false")));
+        // Anything unrecognised keeps the build default.
+        assert!(!raw_stream_logging_enabled(false, Some("")));
+        assert!(raw_stream_logging_enabled(true, Some("maybe")));
+    }
+
     use super::*;
 
     #[test]

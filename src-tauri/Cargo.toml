@@ -125,6 +125,14 @@ dev-notifications = ["tauri-plugin-notifications/notify-rust"]
 [profile.dev]
 opt-level = 0
 incremental = true
+# File and line in backtraces, without the variable-level debug info nobody
+# reads outside a debugger. Dependencies carry none. Together this roughly
+# halves each worktree's `target/` (override with CARGO_PROFILE_DEV_DEBUG=2
+# when you need to step through code in lldb).
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3

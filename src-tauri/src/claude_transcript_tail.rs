@@ -31,6 +31,29 @@ use crate::stream::OutputItem;
 /// responsive, long enough to avoid pointless syscalls.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// A transcript that has not grown for this long polls at `POLL_INTERVAL_QUIET`.
+const QUIET_AFTER: Duration = Duration::from_secs(2);
+const POLL_INTERVAL_QUIET: Duration = Duration::from_millis(250);
+
+/// ... and for this long, at `POLL_INTERVAL_IDLE`.
+const IDLE_AFTER: Duration = Duration::from_secs(10);
+const POLL_INTERVAL_IDLE: Duration = Duration::from_millis(500);
+
+/// How long to wait before the next poll of a transcript that last grew
+/// `idle_for` ago. Every Claude terminal has a tail for its whole life and most
+/// of them sit at a prompt, so a fixed 100 ms cadence is ten `stat` calls a
+/// second per terminal for nothing. A growing file keeps the fast cadence; the
+/// first line after a long pause is at most `POLL_INTERVAL_IDLE` late.
+pub(crate) fn poll_delay(idle_for: Duration) -> Duration {
+    if idle_for >= IDLE_AFTER {
+        POLL_INTERVAL_IDLE
+    } else if idle_for >= QUIET_AFTER {
+        POLL_INTERVAL_QUIET
+    } else {
+        POLL_INTERVAL
+    }
+}
+
 /// Incremental parser state for the JSONL transcript.
 ///
 /// Claude writes one JSON object per line but fs flushes mid-line are
@@ -170,18 +193,24 @@ pub fn spawn_transcript_tail_tracked(
     let join = tokio::spawn(async move {
         let mut state = TailState::new(start_offset);
         state.claims = claims;
-        let mut ticker = tokio::time::interval(POLL_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_growth = tokio::time::Instant::now();
+        // First poll right away, as the interval this replaces did.
+        let mut delay = Duration::ZERO;
         loop {
             tokio::select! {
                 biased;
                 _ = &mut stop_rx => return,
-                _ = ticker.tick() => {
+                _ = tokio::time::sleep(delay) => {
+                    let before = state.offset;
                     if !poll_once(&path, &mut state, &sender).await {
                         // Channel closed - no one is listening. Stop.
                         return;
                     }
                     shared_offset.store(state.offset, Ordering::SeqCst);
+                    if state.offset != before {
+                        last_growth = tokio::time::Instant::now();
+                    }
+                    delay = poll_delay(last_growth.elapsed());
                 }
             }
         }
@@ -244,6 +273,21 @@ mod tests {
     use super::*;
     use crate::stream::OutputItem;
     use std::io::Write;
+
+    #[test]
+    fn poll_delay_is_fast_while_the_transcript_grows() {
+        assert_eq!(poll_delay(Duration::ZERO), POLL_INTERVAL);
+        assert_eq!(poll_delay(Duration::from_millis(1900)), POLL_INTERVAL);
+    }
+
+    #[test]
+    fn poll_delay_backs_off_once_the_transcript_goes_quiet() {
+        assert_eq!(poll_delay(Duration::from_secs(2)), POLL_INTERVAL_QUIET);
+        assert_eq!(poll_delay(Duration::from_secs(9)), POLL_INTERVAL_QUIET);
+        assert_eq!(poll_delay(Duration::from_secs(10)), POLL_INTERVAL_IDLE);
+        // Never slower than the idle cadence, however long the prompt sits.
+        assert_eq!(poll_delay(Duration::from_secs(86_400)), POLL_INTERVAL_IDLE);
+    }
 
     fn assert_user_text(item: &OutputItem, expected: &str) {
         match item {

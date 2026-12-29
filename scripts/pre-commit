@@ -1,13 +1,56 @@
 #!/bin/bash
 set -e
 
-echo "Running Rust formatter..."
-cargo fmt --manifest-path src-tauri/Cargo.toml
+# Decide which half of the suite the staged files can affect, so a docs-only or
+# frontend-only commit does not compile and test the whole Rust crate (and vice
+# versa). Anything unrecognised runs both halves. `make check` always runs all.
+#
+# Prints two words: "<rust> <frontend>", each 1 or 0, for a newline-separated
+# file list on stdin.
+check_scope() {
+  local rust=0 frontend=0 f
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    case "$f" in
+      # Docs and repo metadata: affect neither half.
+      *.md|docs/*|LICENSE|.github/*|.vscode/*|.zed/*) ;;
+      # Rust-only inputs.
+      src-tauri/src/*|src-tauri/Cargo.toml|src-tauri/Cargo.lock|src-tauri/build.rs|.cargo/*|rust-toolchain.toml)
+        rust=1 ;;
+      # Everything else under src-tauri (capabilities, tauri.conf, resources)
+      # feeds the Rust build and is also imported by frontend tests.
+      src-tauri/*) rust=1; frontend=1 ;;
+      # Frontend-only inputs.
+      src/*|index.html|uilab.html|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig.json|tsconfig.node.json|vite.config.ts|uno.config.ts)
+        frontend=1 ;;
+      # Unknown (scripts, Makefile, ...): be safe.
+      *) rust=1; frontend=1 ;;
+    esac
+  done
+  echo "$rust $frontend"
+}
 
-if ! git diff --quiet -- src-tauri; then
-  echo "Restaging Rust files changed by formatter..."
-  git add src-tauri
+# Allow sourcing for tests without running the hook.
+if [ "${VERUN_PRE_COMMIT_SOURCE_ONLY:-}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
 fi
 
-echo "Running pre-commit checks..."
-bash scripts/check.sh
+read -r RUN_RUST RUN_FRONTEND < <(git diff --cached --name-only --diff-filter=ACMRD | check_scope)
+
+if [ "$RUN_RUST" = "1" ]; then
+  echo "Running Rust formatter..."
+  cargo fmt --manifest-path src-tauri/Cargo.toml
+
+  if ! git diff --quiet -- src-tauri; then
+    echo "Restaging Rust files changed by formatter..."
+    git add src-tauri
+  fi
+fi
+
+if [ "$RUN_RUST" = "0" ] && [ "$RUN_FRONTEND" = "0" ]; then
+  echo "No code changes staged - skipping checks."
+  exit 0
+fi
+
+echo "Running pre-commit checks (rust=$RUN_RUST frontend=$RUN_FRONTEND)..."
+CHECK_RUST=$RUN_RUST CHECK_FRONTEND=$RUN_FRONTEND bash scripts/check.sh

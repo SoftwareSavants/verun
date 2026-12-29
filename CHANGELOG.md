@@ -1,11 +1,19 @@
 # Changelog
 
-## 0.25.2 - 2026-12-24
+## 0.25.2 - 2026-12-29
 
 - Mobile companion background responsiveness on macOS: disabled macOS App Nap (`NSAppSleepDisabled` in `Info.plist` plus an `NSProcessInfo` `UserInitiatedAllowingIdleSystemSleep` activity guard while the companion runtime is active) so WebSocket RPCs, transcript loads, and Whisper voice transcription stay instant even when Verun Desktop is unfocused, hidden, or minimized
 - Mobile companion instant newest-first loading & scroll-up pagination: `backfill_chunks_for_session` now sends only the latest 45 rows / 80 KB (newest-first) with `{ oldestLineId, hasMore }` cursors instead of blasting 500 lines oldest-to-newest, `get_output_lines({ parsed: true, beforeId })` serves bounded 48 KB history pages, and `normalize_output_item` caps oversized tool inputs/outputs so no item ever exceeds Noise_IK's 65 KB ceiling
 - Mobile companion router concurrency & self-healing: decoupled `Frame::Call`, `Frame::Subscribe` backfill, and offline push HTTP dispatch from the main WebSocket loop (preserving strict sequential Noise encryption/decryption order), auto-recovered from Noise decrypt desync via `WireTag::SessionReset`, returned explicit `response_too_large` errors instead of silently dropping oversized results, and fanned out `session-status` and `tool-approval-request` to Dashboard subscribers
 - Mobile companion push notifications: stop sending false "Rate limit" pushes on routine Claude `rate_limit_event` (`status: "allowed"`) quota telemetry — carry `status` in `RateLimitInfoEvent` and only dispatch a `rate_limit` push when `status == "rejected"` (deduplicated per account + reset window)
+- Dev builds keep line tables only for the app crate and no debug info for dependencies, roughly halving each worktree's `src-tauri/target` (set `CARGO_PROFILE_DEV_DEBUG=2` for full debugger info)
+- End-of-turn snapshot lookup skips JSON-parsing transcript lines that cannot be assistant messages, so finding the last assistant reply no longer parses every tool result in the session on every turn
+- Streaming chat replies longer than 8,000 characters re-render their markdown every 100 ms (250 ms past 32,000) instead of every frame, bounding the cost of re-parsing the whole reply on each delta; shorter replies and finished messages are unchanged
+- Claude terminal transcript tails back off from 100 ms to 250 ms after 2 s and 500 ms after 10 s without new output, so idle terminals stop issuing ten `stat` calls a second each (a growing transcript keeps the 100 ms cadence)
+- Release builds no longer write every raw agent stream-json line to `verun.log` (one locked stderr write per token delta per running session); set `VERUN_LOG_STREAM=1` to turn it back on for debugging, dev builds are unchanged
+- Pre-commit hook only runs the half of the suite the staged files can affect: docs-only commits skip checks, frontend-only commits skip the Rust build/tests/clippy, Rust-only commits skip `tsc` and vitest (`make check` still runs everything)
+- `make check` no longer runs `cargo check` before `cargo clippy` (clippy already type-checks the crate), and `make setup` no longer compiles the unused `cargo-watch` and duplicate `tauri-cli` from source
+- Release workflow caches Rust dependency builds (`Swatinem/rust-cache`) on all four platform jobs so releases stop recompiling every crate from scratch
 
 ## 0.25.1 - 2026-12-24
 
