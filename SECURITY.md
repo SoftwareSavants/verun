@@ -16,9 +16,10 @@ We will acknowledge your report within 48 hours and aim to release a fix within 
 
 ## Scope
 
-Verun runs entirely on your local machine. It does not operate a server, collect telemetry, or transmit data. Security concerns most likely involve:
+Verun runs entirely on your local machine and collects no telemetry. The optional mobile companion is off until you enable it: while on, it listens on your local network (TCP 47821) and keeps a connection to a relay, and both only carry end-to-end encrypted traffic with phones you paired. Security concerns most likely involve:
 
 - Local privilege escalation through the Tauri IPC bridge
+- The mobile companion: pairing, the local network listener, and what a paired phone may do
 - Unsafe handling of git operations or shell commands
 - Vulnerabilities in bundled dependencies
 

@@ -36,6 +36,15 @@ const MAX_BACKFILL_CHUNK_BYTES: usize = 32 * 1024;
 /// projects never exceed Noise_IK's 65,535-byte transport message limit.
 const MAX_LIST_TASKS_BYTES: usize = 56 * 1024;
 
+/// Same ceiling for everything `Bootstrap` answers with, and how much of it the
+/// two extras may take before they are left for the phone to ask for.
+const MAX_BOOTSTRAP_BYTES: usize = 56 * 1024;
+const MAX_BOOTSTRAP_APPROVALS_BYTES: usize = 16 * 1024;
+const MAX_BOOTSTRAP_SESSIONS_BYTES: usize = 16 * 1024;
+
+/// How many of the most recently active tasks `Bootstrap` sends sessions for.
+const BOOTSTRAP_RECENT_TASKS: usize = 10;
+
 /// Max raw bytes per media read/upload chunk (~48 KiB base64 JSON, safely under
 /// Noise_IK's 65,535-byte single-message ceiling).
 const MAX_MEDIA_CHUNK_BYTES: usize = 36 * 1024;
@@ -195,75 +204,64 @@ fn is_allowed_voice_mime(mime: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-fn select_companion_tasks(tasks: Vec<db::Task>, max_bytes: usize) -> Vec<db::Task> {
-    let mut out = Vec::new();
-    // Account for JSON array framing `[]` and `,` separators.
-    let mut total_bytes: usize = 2;
-    for task in tasks {
-        if task.archived {
-            continue;
-        }
-        let Ok(item_len) = serde_json::to_vec(&task).map(|b| b.len()) else {
-            continue;
-        };
-        let sep = if out.is_empty() { 0 } else { 1 };
-        if !out.is_empty() && total_bytes + sep + item_len > max_bytes {
-            break;
-        }
-        total_bytes += sep + item_len;
-        out.push(task);
-    }
-    out
+/// What is going on right now, for ranking and badging tasks.
+#[derive(Default)]
+struct Activity {
+    last_active: HashMap<String, i64>,
+    running_tasks: HashSet<String>,
+    terminal_tasks: HashSet<String>,
+    session_ids: HashSet<String>,
 }
 
-fn select_companion_tasks_with_activity(
-    tasks: Vec<db::Task>,
-    task_activity: &HashMap<String, i64>,
-    running_tasks: &HashSet<String>,
-    terminal_tasks: &HashSet<String>,
-    max_bytes: usize,
-) -> Vec<Value> {
-    let mut enriched: Vec<(i64, i64, Value)> = Vec::new();
-    for task in tasks {
-        if task.archived {
-            continue;
-        }
-        let last_active = task_activity
-            .get(&task.id)
-            .copied()
-            .unwrap_or(task.created_at)
-            .max(task.created_at);
-        let is_running = running_tasks.contains(&task.id);
-        let is_terminal = terminal_tasks.contains(&task.id);
-        let Ok(mut val) = serde_json::to_value(&task) else {
-            continue;
-        };
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("lastActiveAt".into(), Value::Number(last_active.into()));
-            obj.insert("isRunning".into(), Value::Bool(is_running));
-            obj.insert("isTerminal".into(), Value::Bool(is_terminal));
-        }
-        enriched.push((last_active, task.created_at, val));
-    }
-    // Sort most recently active first so mobile matches Desktop's Recent view
-    // and never drops active older tasks when applying the 56 KiB Noise cap.
-    enriched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+struct RankedTask {
+    id: String,
+    project_id: String,
+    last_active: i64,
+    created_at: i64,
+    json: Value,
+}
 
-    let mut out = Vec::new();
-    let mut total_bytes: usize = 2;
-    for (_, _, val) in enriched {
-        let Ok(item_len) = serde_json::to_vec(&val).map(|b| b.len()) else {
-            continue;
-        };
-        let sep = if out.is_empty() { 0 } else { 1 };
-        if !out.is_empty() && total_bytes + sep + item_len > max_bytes {
-            break;
-        }
-        total_bytes += sep + item_len;
-        out.push(val);
-    }
-    out
+/// Tasks as the phone lists them: no archived ones, badged with what they are
+/// doing, most recently active first to match the desktop's Recent view.
+fn rank_tasks(tasks: Vec<db::Task>, activity: &Activity) -> Vec<RankedTask> {
+    let mut ranked: Vec<RankedTask> = tasks
+        .into_iter()
+        .filter(|task| !task.archived)
+        .filter_map(|task| {
+            let last_active = activity
+                .last_active
+                .get(&task.id)
+                .copied()
+                .unwrap_or(task.created_at)
+                .max(task.created_at);
+            let mut json = serde_json::to_value(&task).ok()?;
+            json["lastActiveAt"] = last_active.into();
+            json["isRunning"] = activity.running_tasks.contains(&task.id).into();
+            json["isTerminal"] = activity.terminal_tasks.contains(&task.id).into();
+            Some(RankedTask {
+                id: task.id,
+                project_id: task.project_id,
+                last_active,
+                created_at: task.created_at,
+                json,
+            })
+        })
+        .collect();
+    ranked.sort_by_key(|task| std::cmp::Reverse((task.last_active, task.created_at)));
+    ranked
+}
+
+/// How many of `ranked` fit in `max_bytes`, taken from the top so that running
+/// out of room only ever costs the tasks that have been quiet the longest.
+fn tasks_that_fit(ranked: &[RankedTask], max_bytes: usize) -> usize {
+    let mut total_bytes = 2;
+    ranked
+        .iter()
+        .take_while(|task| {
+            total_bytes += json_len(&task.json) + 1;
+            total_bytes <= max_bytes
+        })
+        .count()
 }
 
 #[derive(Clone)]
@@ -417,6 +415,7 @@ pub async fn dispatch_call(
     args: Value,
 ) -> Result<Value, String> {
     match command {
+        PhoneCommand::Bootstrap => bootstrap(app, deps).await,
         PhoneCommand::ListProjects => {
             let projects = db::list_projects(&deps.pool).await?;
             encode(&projects)
@@ -424,100 +423,14 @@ pub async fn dispatch_call(
         PhoneCommand::ListTasks => {
             let a: ListTasksArgs = decode(args)?;
             let tasks = db::list_tasks_for_project(&deps.pool, &a.project_id).await?;
-            let activity_rows: Vec<(String, Option<i64>)> = sqlx::query_as(
-                "SELECT task_id, MAX(COALESCE(last_active_at, started_at)) \
-                 FROM sessions WHERE closed_at IS NULL GROUP BY task_id",
-            )
-            .fetch_all(&deps.pool)
-            .await
-            .unwrap_or_default();
-            let mut task_activity: HashMap<String, i64> = HashMap::new();
-            for (tid, ts) in activity_rows {
-                if let Some(ts) = ts {
-                    task_activity.insert(tid, ts);
-                }
-            }
-
-            let mut running_tasks: HashSet<String> = HashSet::new();
-            let mut terminal_tasks: HashSet<String> = HashSet::new();
-            let mut active_session_ids: HashSet<String> = deps
-                .active
-                .iter()
-                .filter(|e| e.value().busy.load(std::sync::atomic::Ordering::SeqCst))
-                .map(|e| e.key().clone())
-                .collect();
-
-            if let Some(app) = app {
-                if let Some(ct_map) = app.try_state::<crate::claude_terminal::ClaudeTerminalMap>() {
-                    for entry in ct_map.iter() {
-                        if deps.pty_map.contains_key(&entry.value().terminal_id) {
-                            terminal_tasks.insert(entry.value().task_id.clone());
-                        }
-                    }
-                }
-                if let Some(store) = app.try_state::<crate::activity::ActivityStore>() {
-                    for act in store.snapshot() {
-                        if matches!(
-                            act.phase,
-                            crate::activity::Phase::Working | crate::activity::Phase::Waiting
-                        ) {
-                            active_session_ids.insert(act.session_id);
-                        }
-                    }
-                }
-            }
-            for sid in active_session_ids {
-                if let Ok(Some(s)) = db::get_session(&deps.pool, &sid).await {
-                    running_tasks.insert(s.task_id);
-                }
-            }
-
-            let active = select_companion_tasks_with_activity(
-                tasks,
-                &task_activity,
-                &running_tasks,
-                &terminal_tasks,
-                MAX_LIST_TASKS_BYTES,
-            );
-            Ok(Value::Array(active))
+            let mut ranked = rank_tasks(tasks, &current_activity(app, deps).await);
+            ranked.truncate(tasks_that_fit(&ranked, MAX_LIST_TASKS_BYTES));
+            Ok(ranked.into_iter().map(|task| task.json).collect())
         }
         PhoneCommand::ListSessions => {
             let a: ListSessionsArgs = decode(args)?;
-            let mut sessions = db::list_sessions_for_task(&deps.pool, &a.task_id).await?;
-            let terminal_running = active_terminal_session_ids(app);
-            // Reconcile non-terminal sessions against `deps.active`, preserving
-            // live Claude Terminal sessions tracked by `ActivityStore`.
-            let mut non_terminal: Vec<db::Session> = Vec::with_capacity(sessions.len());
-            let mut order: Vec<(usize, bool)> = Vec::with_capacity(sessions.len());
-            let mut terminal_only: Vec<db::Session> = Vec::new();
-            for s in sessions.drain(..) {
-                if terminal_running.contains(&s.id) {
-                    order.push((terminal_only.len(), true));
-                    terminal_only.push(s);
-                } else {
-                    order.push((non_terminal.len(), false));
-                    non_terminal.push(s);
-                }
-            }
-            task::reconcile_listed_sessions(&deps.active, &deps.db_tx, &mut non_terminal);
-            for s in &mut terminal_only {
-                s.status = "running".to_string();
-            }
-            let mut non_term_opt: Vec<Option<db::Session>> =
-                non_terminal.into_iter().map(Some).collect();
-            let mut term_opt: Vec<Option<db::Session>> =
-                terminal_only.into_iter().map(Some).collect();
-            let merged: Vec<db::Session> = order
-                .into_iter()
-                .filter_map(|(idx, is_term)| {
-                    if is_term {
-                        term_opt[idx].take()
-                    } else {
-                        non_term_opt[idx].take()
-                    }
-                })
-                .collect();
-            encode(&merged)
+            let in_terminal = active_terminal_session_ids(app);
+            encode(&list_live_sessions(deps, &a.task_id, &in_terminal).await?)
         }
         PhoneCommand::GetSession => {
             let a: GetSessionArgs = decode(args)?;
@@ -606,38 +519,8 @@ pub async fn dispatch_call(
             task::abort_message(app, &deps.db_tx, &deps.active, &a.session_id).await?;
             Ok(serde_json::json!({ "ok": true }))
         }
-        PhoneCommand::GetPendingApprovals => {
-            let entries: Vec<_> = deps
-                .pending_approval_meta
-                .iter()
-                .map(|e| e.value().clone())
-                .collect();
-            encode(&entries)
-        }
-        PhoneCommand::GetActiveSessions => {
-            // Report both busy chat sessions and live Claude terminal sessions
-            // currently in Working/Waiting phase.
-            let mut ids: HashSet<String> = deps
-                .active
-                .iter()
-                .filter(|e| e.value().busy.load(std::sync::atomic::Ordering::SeqCst))
-                .map(|e| e.key().clone())
-                .collect();
-            if let Some(app) = app {
-                if let Some(store) = app.try_state::<crate::activity::ActivityStore>() {
-                    for act in store.snapshot() {
-                        if matches!(
-                            act.phase,
-                            crate::activity::Phase::Working | crate::activity::Phase::Waiting
-                        ) {
-                            ids.insert(act.session_id);
-                        }
-                    }
-                }
-            }
-            let out: Vec<String> = ids.into_iter().collect();
-            encode(&out)
-        }
+        PhoneCommand::GetPendingApprovals => pending_approvals(deps),
+        PhoneCommand::GetActiveSessions => encode(&active_session_ids(app, deps)),
         PhoneCommand::UploadBlobChunk => {
             let a: UploadBlobChunkArgs = decode(args)?;
             upload_blob_chunk(deps, a).await
@@ -652,6 +535,174 @@ pub async fn dispatch_call(
             transcribe_audio(app, deps, a).await
         }
     }
+}
+
+/// Sessions doing something right now: busy chat sessions, and Claude terminal
+/// sessions that are working or waiting on an answer.
+fn active_session_ids(app: Option<&AppHandle>, deps: &BridgeDeps) -> HashSet<String> {
+    let mut ids = active_terminal_session_ids(app);
+    ids.extend(
+        deps.active
+            .iter()
+            .filter(|e| e.value().busy.load(std::sync::atomic::Ordering::SeqCst))
+            .map(|e| e.key().clone()),
+    );
+    ids
+}
+
+async fn current_activity(app: Option<&AppHandle>, deps: &BridgeDeps) -> Activity {
+    let last_active: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT task_id, MAX(COALESCE(last_active_at, started_at)) \
+         FROM sessions WHERE closed_at IS NULL GROUP BY task_id",
+    )
+    .fetch_all(&deps.pool)
+    .await
+    .unwrap_or_default();
+    let mut activity = Activity {
+        last_active: last_active
+            .into_iter()
+            .filter_map(|(task_id, at)| Some((task_id, at?)))
+            .collect(),
+        session_ids: active_session_ids(app, deps),
+        ..Default::default()
+    };
+    if let Some(terminals) =
+        app.and_then(|app| app.try_state::<crate::claude_terminal::ClaudeTerminalMap>())
+    {
+        for entry in terminals.iter() {
+            if deps.pty_map.contains_key(&entry.value().terminal_id) {
+                activity.terminal_tasks.insert(entry.value().task_id.clone());
+            }
+        }
+    }
+    for session_id in &activity.session_ids {
+        if let Ok(Some(session)) = db::get_session(&deps.pool, session_id).await {
+            activity.running_tasks.insert(session.task_id);
+        }
+    }
+    activity
+}
+
+/// A task's sessions with the status they really have: a live Claude terminal
+/// is running whatever its row says, and the rest are reconciled against the
+/// processes that exist.
+async fn list_live_sessions(
+    deps: &BridgeDeps,
+    task_id: &str,
+    in_terminal: &HashSet<String>,
+) -> Result<Vec<db::Session>, String> {
+    let mut sessions = db::list_sessions_for_task(&deps.pool, task_id).await?;
+    for session in &mut sessions {
+        if in_terminal.contains(&session.id) {
+            session.status = "running".to_string();
+        } else {
+            let session = std::slice::from_mut(session);
+            task::reconcile_listed_sessions(&deps.active, &deps.db_tx, session);
+        }
+    }
+    Ok(sessions)
+}
+
+/// Every approval waiting for an answer, sharing one frame between them.
+fn pending_approvals(deps: &BridgeDeps) -> Result<Value, String> {
+    let entries: Vec<_> = deps
+        .pending_approval_meta
+        .iter()
+        .map(|e| e.value().clone())
+        .collect();
+    let max_each = MAX_PAGE_RESULT_BYTES / entries.len().max(1);
+    let mut approvals = encode(&entries)?;
+    for approval in approvals.as_array_mut().into_iter().flatten() {
+        clip_approval(approval, max_each);
+    }
+    Ok(approvals)
+}
+
+/// Cut a tool's input down to what a phone can receive, which is still enough
+/// to judge the request by. Allowing it runs the original, untouched input.
+/// The exception is a question: the phone answers one by sending its input back
+/// with the answers filled in, so that has to stay exactly as it was asked.
+pub(super) fn clip_approval(approval: &mut Value, max_bytes: usize) {
+    if approval["toolName"] == "AskUserQuestion" {
+        return;
+    }
+    let Some(input) = approval.get_mut("toolInput") else {
+        return;
+    };
+    let mut max_text = max_bytes / 2;
+    while json_len(input) > max_bytes {
+        if max_text < 32 {
+            *input = serde_json::json!({ "input": clip_text(&input.to_string(), max_bytes / 2) });
+            return;
+        }
+        clip_strings(input, max_text);
+        max_text /= 2;
+    }
+}
+
+fn clip_strings(value: &mut Value, max_bytes: usize) {
+    match value {
+        Value::String(text) => *text = clip_text(text, max_bytes),
+        Value::Array(items) => items.iter_mut().for_each(|v| clip_strings(v, max_bytes)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| clip_strings(v, max_bytes)),
+        _ => {}
+    }
+}
+
+/// Everything the phone's dashboard opens with, in one round trip instead of
+/// one per project and then some. It has to fit one frame, so whatever does not
+/// is left out rather than cut in half, for the phone to ask for by itself:
+/// projects whose task list is incomplete are named in `truncatedProjects`, and
+/// `pendingApprovals` is missing when they are too large to come along.
+async fn bootstrap(app: Option<&AppHandle>, deps: &BridgeDeps) -> Result<Value, String> {
+    let projects = db::list_projects(&deps.pool).await?;
+    let activity = current_activity(app, deps).await;
+    let in_terminal = active_terminal_session_ids(app);
+
+    let mut tasks = Vec::new();
+    for project in &projects {
+        tasks.extend(db::list_tasks_for_project(&deps.pool, &project.id).await?);
+    }
+    let ranked = rank_tasks(tasks, &activity);
+
+    let mut task_sessions = serde_json::Map::new();
+    for task in ranked.iter().take(BOOTSTRAP_RECENT_TASKS) {
+        let sessions = encode(&list_live_sessions(deps, &task.id, &in_terminal).await?)?;
+        task_sessions.insert(task.id.clone(), sessions);
+        if json_len(&task_sessions) > MAX_BOOTSTRAP_SESSIONS_BYTES {
+            task_sessions.remove(&task.id);
+        }
+    }
+
+    // Start from the worst case, every project cut short, and fill what is left.
+    let project_ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+    let mut boot = serde_json::json!({
+        "projects": projects,
+        "tasksByProject": project_ids
+            .iter()
+            .map(|id| (id.to_string(), Value::Array(Vec::new())))
+            .collect::<serde_json::Map<_, _>>(),
+        "taskSessions": task_sessions,
+        "activeSessionIds": activity.session_ids,
+        "truncatedProjects": project_ids,
+    });
+    let approvals = pending_approvals(deps)?;
+    if json_len(&approvals) <= MAX_BOOTSTRAP_APPROVALS_BYTES {
+        boot["pendingApprovals"] = approvals;
+    }
+    let room = MAX_BOOTSTRAP_BYTES
+        .checked_sub(json_len(&boot))
+        .ok_or_else(|| "response_too_large".to_string())?;
+
+    let (sent, left_out) = ranked.split_at(tasks_that_fit(&ranked, room));
+    for task in sent {
+        if let Some(list) = boot["tasksByProject"][&task.project_id].as_array_mut() {
+            list.push(task.json.clone());
+        }
+    }
+    let cut_short: HashSet<&str> = left_out.iter().map(|t| t.project_id.as_str()).collect();
+    boot["truncatedProjects"] = encode(&cut_short)?;
+    Ok(boot)
 }
 
 fn active_terminal_session_ids(app: Option<&AppHandle>) -> HashSet<String> {
@@ -1236,25 +1287,31 @@ async fn close_session(
     Ok(())
 }
 
-/// Normalize a single stored `OutputItem` JSON object into the mobile
-/// `@verun-cloud/protocol` `OutputItem` union so `Frame.parse` never fails on
 const INITIAL_BACKFILL_LINES: i64 = 45;
 const MAX_BACKFILL_TOTAL_BYTES: usize = 80_000;
-const MAX_PAGE_RESULT_BYTES: usize = 48_000;
+pub(super) const MAX_PAGE_RESULT_BYTES: usize = 48_000;
 const MAX_TOOL_INPUT_BYTES: usize = 2_048;
 const MAX_TOOL_RESULT_BYTES: usize = 6_144;
 const MAX_THINKING_BYTES: usize = 8_192;
-const MAX_TEXT_BYTES: usize = 32_768;
+const MAX_TEXT_BYTES: usize = 40 * 1024;
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
+/// Cut `text` to at most `max_bytes` as it will be written in JSON. Counting raw
+/// bytes is not enough: a newline doubles, and terminal output is full of
+/// control characters that each take six.
+pub(super) fn clip_text(text: &str, max_bytes: usize) -> String {
+    let mut room = max_bytes;
+    for (end, ch) in text.char_indices() {
+        let bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        if bytes > room {
+            return format!("{}… [truncated]", &text[..end]);
+        }
+        room -= bytes;
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}… [truncated]", &s[..end])
+    text.to_string()
 }
 
 /// Normalize one raw output item into the mobile `@verun-cloud/protocol` shape so
@@ -1264,20 +1321,20 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
     let Some(obj) = item.as_object() else {
         return Some(serde_json::json!({
             "kind": "raw",
-            "text": truncate_utf8(&item.to_string(), MAX_TEXT_BYTES),
+            "text": clip_text(&item.to_string(), MAX_TEXT_BYTES),
         }));
     };
     match obj.get("kind").and_then(|v| v.as_str()) {
         Some("text") => Some(serde_json::json!({
             "kind": "text",
-            "text": truncate_utf8(
+            "text": clip_text(
                 obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                 MAX_TEXT_BYTES,
             ),
         })),
         Some("thinking") => Some(serde_json::json!({
             "kind": "thinking",
-            "text": truncate_utf8(
+            "text": clip_text(
                 obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                 MAX_THINKING_BYTES,
             ),
@@ -1291,12 +1348,12 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
             Some(serde_json::json!({
                 "kind": "toolStart",
                 "tool": obj.get("tool").and_then(|v| v.as_str()).unwrap_or("tool"),
-                "input": truncate_utf8(&raw_input, MAX_TOOL_INPUT_BYTES),
+                "input": clip_text(&raw_input, MAX_TOOL_INPUT_BYTES),
             }))
         }
         Some("toolResult") => Some(serde_json::json!({
             "kind": "toolResult",
-            "text": truncate_utf8(
+            "text": clip_text(
                 obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                 MAX_TOOL_RESULT_BYTES,
             ),
@@ -1304,7 +1361,7 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
         })),
         Some("system") => Some(serde_json::json!({
             "kind": "system",
-            "text": truncate_utf8(
+            "text": clip_text(
                 obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                 MAX_TOOL_RESULT_BYTES,
             ),
@@ -1321,7 +1378,7 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
                 })?;
             Some(serde_json::json!({
                 "kind": "system",
-                "text": label,
+                "text": clip_text(label, MAX_TOOL_RESULT_BYTES),
             }))
         }
         Some("compactBoundary") => Some(serde_json::json!({
@@ -1331,10 +1388,13 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
         Some("errorMessage") => {
             let mut out = serde_json::json!({
                 "kind": "errorMessage",
-                "message": obj.get("message").and_then(|v| v.as_str()).unwrap_or("Error"),
+                "message": clip_text(
+                    obj.get("message").and_then(|v| v.as_str()).unwrap_or("Error"),
+                    MAX_TOOL_RESULT_BYTES,
+                ),
             });
             if let Some(raw) = obj.get("raw").and_then(|v| v.as_str()) {
-                out["raw"] = Value::String(raw.to_string());
+                out["raw"] = Value::String(clip_text(raw, MAX_TOOL_RESULT_BYTES));
             }
             Some(out)
         }
@@ -1347,6 +1407,7 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
                 if let Some(v) = obj.get(k) {
                     if !v.is_null() {
                         out[k] = v.clone();
+                        clip_strings(&mut out[k], MAX_TOOL_RESULT_BYTES);
                     }
                 }
             }
@@ -1359,7 +1420,10 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
         Some("userMessage") => {
             let mut out = serde_json::json!({
                 "kind": "userMessage",
-                "text": obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                "text": clip_text(
+                    obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                    MAX_TEXT_BYTES,
+                ),
             });
             if let Some(ts) = obj.get("timestamp").and_then(|v| v.as_i64()) {
                 out["timestamp"] = Value::Number(ts.into());
@@ -1373,7 +1437,7 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
         }
         Some("raw") => Some(serde_json::json!({
             "kind": "raw",
-            "text": truncate_utf8(
+            "text": clip_text(
                 obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                 MAX_TEXT_BYTES,
             ),
@@ -1382,7 +1446,7 @@ pub(crate) fn normalize_output_item(item: Value) -> Option<Value> {
         Some(_) => None,
         None => Some(serde_json::json!({
             "kind": "raw",
-            "text": truncate_utf8(&item.to_string(), MAX_TEXT_BYTES),
+            "text": clip_text(&item.to_string(), MAX_TEXT_BYTES),
         })),
     }
 }
@@ -1404,26 +1468,15 @@ pub fn parse_output_lines_to_items(lines: &[db::OutputLine]) -> Vec<Value> {
                     }
                 }
                 Some("verun_user_message") => {
-                    let text = parsed
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let atts = parsed
-                        .get("attachments")
-                        .and_then(|v| v.as_array())
-                        .filter(|a| !a.is_empty())
-                        .cloned();
-                    if !text.is_empty() || atts.is_some() {
-                        let mut item = serde_json::json!({
-                            "kind": "userMessage",
-                            "text": text,
-                            "timestamp": row.emitted_at,
-                        });
-                        if let Some(atts) = atts {
-                            item["attachments"] = Value::Array(atts);
-                        }
-                        items.push(item);
-                    }
+                    let message = normalize_output_item(serde_json::json!({
+                        "kind": "userMessage",
+                        "text": parsed.get("text"),
+                        "attachments": parsed.get("attachments"),
+                        "timestamp": row.emitted_at,
+                    }));
+                    items.extend(
+                        message.filter(|m| m["text"] != "" || m.get("attachments").is_some()),
+                    );
                     continue;
                 }
                 Some("verun_turn_snapshot") => {
@@ -1448,10 +1501,50 @@ pub fn parse_output_lines_to_items(lines: &[db::OutputLine]) -> Vec<Value> {
             }
         }
         if !row.line.is_empty() {
-            items.push(serde_json::json!({ "kind": "raw", "text": row.line }));
+            let raw = serde_json::json!({ "kind": "raw", "text": row.line });
+            items.extend(normalize_output_item(raw));
         }
     }
     items
+}
+
+/// Bytes `value` takes on the wire once serialized.
+pub(super) fn json_len<T: serde::Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// Split `items` into runs that serialize to at most `max_bytes`, except that
+/// an item too large for that on its own still gets a run to itself.
+pub(super) fn chunk_items(items: Vec<Value>, max_bytes: usize) -> Vec<Vec<Value>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0;
+    for item in items {
+        // Two bytes for the array's brackets or the separator.
+        let item_bytes = json_len(&item) + 2;
+        if !current.is_empty() && current_bytes + item_bytes > max_bytes {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes += item_bytes;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 pub struct OutputPage {
@@ -1463,6 +1556,8 @@ pub struct OutputPage {
 /// Walk chronologically ordered `rows` (ASC by `id`) from NEWEST to OLDEST so
 /// the latest messages are always preserved within `max_bytes`, returning the
 /// chronological items plus the pagination cursor for loading earlier rows.
+/// Rows are kept whole, except that the newest one gives up its oldest items if
+/// it would not fit even by itself.
 pub fn build_newest_output_page(
     rows: &[db::OutputLine],
     db_has_more: bool,
@@ -1474,7 +1569,7 @@ pub fn build_newest_output_page(
     let mut trimmed_older = false;
 
     for row in rows.iter().rev() {
-        let row_items = parse_output_lines_to_items(std::slice::from_ref(row));
+        let mut row_items = parse_output_lines_to_items(std::slice::from_ref(row));
         if row_items.is_empty() {
             // Track cursor even past skipped desktop-only rows so pagination never stalls.
             if !trimmed_older {
@@ -1482,13 +1577,15 @@ pub fn build_newest_output_page(
             }
             continue;
         }
-        let row_bytes: usize = row_items
-            .iter()
-            .map(|it| serde_json::to_vec(it).map(|b| b.len() + 2).unwrap_or(64))
-            .sum();
-        if !rev_groups.is_empty() && total_bytes + row_bytes > max_bytes {
-            trimmed_older = true;
-            break;
+        let mut row_bytes: usize = row_items.iter().map(|item| json_len(item) + 2).sum();
+        if total_bytes + row_bytes > max_bytes {
+            if !rev_groups.is_empty() {
+                trimmed_older = true;
+                break;
+            }
+            while row_bytes > max_bytes && row_items.len() > 1 {
+                row_bytes -= json_len(&row_items.remove(0)) + 2;
+            }
         }
         total_bytes += row_bytes;
         oldest_included_id = Some(row.id);
@@ -1550,23 +1647,7 @@ pub fn chunk_backfill_items_with_cursor(
         }];
     }
 
-    let mut chunks: Vec<Vec<Value>> = Vec::new();
-    let mut cur: Vec<Value> = Vec::new();
-    let mut cur_bytes: usize = 0;
-
-    for item in items {
-        let item_bytes = serde_json::to_vec(&item).map(|b| b.len()).unwrap_or(64);
-        if !cur.is_empty() && cur_bytes + item_bytes + 2 > max_bytes {
-            chunks.push(std::mem::take(&mut cur));
-            cur_bytes = 0;
-        }
-        cur_bytes += item_bytes + 2;
-        cur.push(item);
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
-
+    let chunks = chunk_items(items, max_bytes);
     let total = chunks.len();
     chunks
         .into_iter()
@@ -1588,15 +1669,7 @@ pub fn chunk_backfill_items_with_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::migrations;
-
-    async fn pool() -> SqlitePool {
-        let p = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        for m in migrations() {
-            sqlx::query(m.sql).execute(&p).await.unwrap();
-        }
-        p
-    }
+    use crate::companion::testing::{self, pool};
 
     #[test]
     fn camel_case_args_decode_for_list_and_output_commands() {
@@ -1723,38 +1796,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn select_companion_tasks_filters_archived_and_respects_noise_budget() {
-        let make = |id: &str, archived: bool, pad: usize| db::Task {
+    fn make_task(id: &str, created_at: i64) -> db::Task {
+        db::Task {
             id: id.into(),
             project_id: "p1".into(),
-            name: Some("x".repeat(pad)),
+            name: Some(format!("Task {id}")),
             worktree_path: "/tmp/wt".into(),
             existing_directory: false,
             is_git: true,
-            branch: format!("branch-{id}"),
-            created_at: 100,
+            branch: format!("b-{id}"),
+            created_at,
             merge_base_sha: None,
             port_offset: 0,
-            archived,
-            archived_at: if archived { Some(200) } else { None },
+            archived: false,
+            archived_at: None,
             last_commit_message: None,
             parent_task_id: None,
             agent_type: "claude".into(),
             last_pushed_sha: None,
+        }
+    }
+
+    #[test]
+    fn tasks_are_ranked_by_last_activity_and_cut_from_the_quiet_end() {
+        let archived = db::Task { archived: true, ..make_task("archived", 99_000) };
+        let tasks = vec![make_task("old", 100), archived, make_task("new", 2_000), make_task("mid", 1_000)];
+        let activity = Activity {
+            last_active: [("old".to_string(), 9_000), ("mid".to_string(), 5_000)].into(),
+            running_tasks: ["mid".to_string()].into(),
+            ..Default::default()
         };
-        let input = vec![
-            make("a1", false, 100),
-            make("arch1", true, 100),
-            make("a2", false, 100),
-            make("a3", false, 100),
-        ];
-        // Excludes archived tasks, preserves order, and caps serialized bytes.
-        let filtered = select_companion_tasks(input, 900);
-        assert!(filtered.iter().all(|t| !t.archived));
-        assert!(filtered.len() >= 1 && filtered.len() < 3);
-        let bytes = serde_json::to_vec(&filtered).unwrap().len();
-        assert!(bytes <= 900);
+        let ranked = rank_tasks(tasks, &activity);
+        let ids: Vec<&str> = ranked.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(ids, ["old", "mid", "new"]);
+        assert_eq!(ranked[0].json["lastActiveAt"], 9_000);
+        assert_eq!(ranked[1].json["isRunning"], true);
+
+        let all: Vec<&Value> = ranked.iter().map(|task| &task.json).collect();
+        assert_eq!(tasks_that_fit(&ranked, json_len(&all) + 1), 3);
+        assert_eq!(tasks_that_fit(&ranked, json_len(&all) - 1), 2);
+        assert_eq!(tasks_that_fit(&ranked, 10), 0);
     }
 
     #[test]
@@ -1900,18 +1981,8 @@ mod tests {
         std::fs::write(&tmp_img, b"png").unwrap();
 
         let deps = BridgeDeps {
-            pool: p,
-            db_tx: tokio::sync::mpsc::channel(4).0,
-            active: Default::default(),
-            pending_approvals: Default::default(),
-            pending_approval_meta: Default::default(),
-            pending_control: Default::default(),
-            pty_map: Default::default(),
-            hook_pty_map: Default::default(),
-            setup_in_progress: Default::default(),
             app_data_dir: Some(tmp.path().to_path_buf()),
-            pending_uploads: PendingUploads::default(),
-            peer_label: Arc::from("test"),
+            ..testing::deps(p)
         };
 
         // Missing taskId must be rejected for path reads.
@@ -2036,44 +2107,6 @@ mod tests {
     }
 
     #[test]
-    fn select_companion_tasks_sorts_by_last_active_desc_before_budgeting() {
-        let make = |id: &str, created_at: i64| db::Task {
-            id: id.into(),
-            project_id: "p1".into(),
-            name: Some(format!("Task {id}")),
-            worktree_path: "/tmp/wt".into(),
-            existing_directory: false,
-            is_git: true,
-            branch: format!("b-{id}"),
-            created_at,
-            merge_base_sha: None,
-            port_offset: 0,
-            archived: false,
-            archived_at: None,
-            last_commit_message: None,
-            parent_task_id: None,
-            agent_type: "claude".into(),
-            last_pushed_sha: None,
-        };
-        let mut activity = HashMap::new();
-        activity.insert("old".to_string(), 9_000i64);
-        activity.insert("mid".to_string(), 5_000i64);
-        let ranked = select_companion_tasks_with_activity(
-            vec![make("old", 100), make("new", 2_000), make("mid", 1_000)],
-            &activity,
-            &std::collections::HashSet::new(),
-            &std::collections::HashSet::new(),
-            MAX_LIST_TASKS_BYTES,
-        );
-        let ids: Vec<&str> = ranked
-            .iter()
-            .filter_map(|v| v.get("id").and_then(|s| s.as_str()))
-            .collect();
-        assert_eq!(ids, vec!["old", "mid", "new"]);
-        assert_eq!(ranked[0]["lastActiveAt"], 9_000);
-    }
-
-    #[test]
     fn normalize_output_item_truncates_oversized_tool_payloads_under_noise_limit() {
         let huge = "x".repeat(90_000);
         let res = normalize_output_item(serde_json::json!({
@@ -2139,5 +2172,202 @@ mod tests {
         let serialized = serde_json::to_value(last_frame).unwrap();
         assert_eq!(serialized["hasMore"], true);
         assert!(serialized["oldestLineId"].as_i64().unwrap_or(0) > 1);
+    }
+
+    /// What one frame can carry: Noise's 65,535-byte message, less its tag and
+    /// a little room for the frame around the payload.
+    const FRAME_ROOM: usize = 65_535 - 16 - 512;
+
+    #[test]
+    fn no_output_item_can_outgrow_a_frame_however_it_escapes() {
+        // Terminal output is full of ESC bytes, which JSON writes as six.
+        for noisy in ["\u{1b}", "\"", "\n", "ب", "x"] {
+            let huge = noisy.repeat(90_000);
+            let items = [
+                serde_json::json!({ "kind": "text", "text": huge }),
+                serde_json::json!({ "kind": "thinking", "text": huge }),
+                serde_json::json!({ "kind": "toolStart", "tool": "Bash", "input": huge }),
+                serde_json::json!({ "kind": "toolResult", "text": huge }),
+                serde_json::json!({ "kind": "system", "text": huge }),
+                serde_json::json!({ "kind": "raw", "text": huge }),
+                serde_json::json!({ "kind": "userMessage", "text": huge }),
+                serde_json::json!({ "kind": "errorMessage", "message": huge, "raw": huge }),
+                serde_json::json!({ "kind": "turnEnd", "status": "error", "error": huge }),
+                serde_json::json!({ "kind": "agentProgress", "summary": huge }),
+                Value::String(huge.clone()),
+            ];
+            for item in items {
+                let kind = item["kind"].clone();
+                let bytes = json_len(&normalize_output_item(item));
+                assert!(bytes <= MAX_PAGE_RESULT_BYTES, "{kind} of {noisy:?} took {bytes} bytes");
+            }
+            let rows = [huge.clone(), serde_json::json!({ "type": "verun_user_message", "text": huge }).to_string()];
+            for line in rows {
+                let row = db::OutputLine { id: 1, session_id: "s1".into(), line, emitted_at: 1 };
+                let bytes = json_len(&parse_output_lines_to_items(&[row]));
+                assert!(bytes <= MAX_PAGE_RESULT_BYTES, "row of {noisy:?} took {bytes} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_fits_a_frame_even_when_a_single_row_does_not() {
+        // One second of parallel tool calls persists as a single row.
+        let results: Vec<Value> = (0..20)
+            .map(|n| serde_json::json!({ "kind": "toolResult", "text": format!("{n}:{}", "x".repeat(6_000)) }))
+            .collect();
+        let row = db::OutputLine {
+            id: 7,
+            session_id: "s1".into(),
+            line: serde_json::json!({ "type": "verun_items", "items": results }).to_string(),
+            emitted_at: 1,
+        };
+        let page = build_newest_output_page(&[row], false, MAX_PAGE_RESULT_BYTES);
+        assert!(json_len(&page.items) <= FRAME_ROOM, "{} bytes", json_len(&page.items));
+        assert!(page.items.last().unwrap()["text"].as_str().unwrap().starts_with("19:"));
+        assert_eq!(page.oldest_line_id, Some(7));
+    }
+
+    fn approval(id: &str, tool: &str, input: Value) -> task::PendingApprovalEntry {
+        task::PendingApprovalEntry {
+            request_id: id.into(),
+            session_id: "s1".into(),
+            tool_name: tool.into(),
+            tool_input: input,
+            prompt: None,
+            tool_use_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_huge_approval_still_reaches_the_phone() {
+        let deps = testing::deps(pool().await);
+        let file = serde_json::json!({ "file_path": "/tmp/a.rs", "content": "x".repeat(200_000) });
+        // The phone sends a question's input back with the answers in it, so
+        // that one has to arrive exactly as it was asked.
+        let question = serde_json::json!({ "questions": [{ "question": "q".repeat(9_000) }] });
+        for entry in [
+            approval("r1", "Write", file),
+            approval("r2", "AskUserQuestion", question.clone()),
+        ] {
+            deps.pending_approval_meta.insert(entry.request_id.clone(), entry);
+        }
+
+        let args = serde_json::json!({});
+        let list = dispatch_call(None, &deps, PhoneCommand::GetPendingApprovals, args).await.unwrap();
+        assert!(json_len(&list) <= FRAME_ROOM, "{} bytes", json_len(&list));
+        let find = |id: &str| {
+            let list = list.as_array().unwrap();
+            list.iter().find(|a| a["requestId"] == id).cloned().unwrap()
+        };
+        assert_eq!(find("r1")["toolInput"]["file_path"], "/tmp/a.rs");
+        assert!(find("r1")["toolInput"]["content"].as_str().unwrap().ends_with("[truncated]"));
+        assert_eq!(find("r2")["toolInput"], question);
+    }
+
+    async fn seed_project(pool: &SqlitePool, id: &str) {
+        sqlx::query("INSERT INTO projects (id, name, repo_path, created_at) VALUES (?, ?, ?, 1)")
+            .bind(id)
+            .bind(id)
+            .bind(format!("/tmp/{id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// A task last active at `at`, with `sessions` sessions.
+    async fn seed_task(pool: &SqlitePool, project: &str, id: &str, at: i64, sessions: usize) {
+        sqlx::query("INSERT INTO tasks (id, project_id, name, worktree_path, branch, created_at) VALUES (?, ?, ?, '/tmp/v', 'main', ?)")
+            .bind(id)
+            .bind(project)
+            .bind(format!("Task {id}"))
+            .bind(at)
+            .execute(pool)
+            .await
+            .unwrap();
+        for n in 0..sessions {
+            sqlx::query("INSERT INTO sessions (id, task_id, status, started_at) VALUES (?, ?, 'idle', ?)")
+                .bind(format!("{id}-s{n}"))
+                .bind(id)
+                .bind(at + n as i64)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn bootstrapped(deps: &BridgeDeps) -> Value {
+        dispatch_call(None, deps, PhoneCommand::Bootstrap, serde_json::json!({}))
+            .await
+            .expect("bootstrap must succeed")
+    }
+
+    #[tokio::test]
+    async fn bootstrap_answers_everything_the_dashboard_opens_with() {
+        let deps = testing::deps(pool().await);
+        seed_project(&deps.pool, "p1").await;
+        seed_task(&deps.pool, "p1", "t1", 100, 1).await;
+        let entry = approval("r1", "Bash", serde_json::json!({ "command": "ls" }));
+        deps.pending_approval_meta.insert("r1".into(), entry);
+
+        let boot = bootstrapped(&deps).await;
+        assert_eq!(boot["projects"][0]["id"], "p1");
+        assert_eq!(boot["tasksByProject"]["p1"][0]["id"], "t1");
+        assert_eq!(boot["taskSessions"]["t1"][0]["id"], "t1-s0");
+        assert_eq!(boot["pendingApprovals"][0]["requestId"], "r1");
+        assert_eq!(boot["activeSessionIds"], serde_json::json!([]));
+        assert_eq!(boot["truncatedProjects"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_fits_a_frame_and_says_which_projects_it_cut_short() {
+        let deps = testing::deps(pool().await);
+        for p in 0..12 {
+            let project = format!("p{p}");
+            seed_project(&deps.pool, &project).await;
+            for t in 0..25 {
+                let at = 1_000 + (t * 100 + p) as i64;
+                seed_task(&deps.pool, &project, &format!("{project}-t{t}"), at, 3).await;
+            }
+        }
+        // Quiet for a long time, but small enough to always come along.
+        seed_project(&deps.pool, "empty").await;
+
+        let boot = bootstrapped(&deps).await;
+        assert!(json_len(&boot) <= FRAME_ROOM, "{} bytes", json_len(&boot));
+
+        // The most recently active tasks made it, with their sessions.
+        assert_eq!(boot["tasksByProject"]["p11"][0]["id"], "p11-t24");
+        assert_eq!(boot["taskSessions"]["p11-t24"].as_array().unwrap().len(), 3);
+        // Every project is accounted for: complete, or flagged for follow-up.
+        let cut: Vec<&str> = boot["truncatedProjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!cut.is_empty());
+        for (project, tasks) in boot["tasksByProject"].as_object().unwrap() {
+            let complete = tasks.as_array().unwrap().len() == if project == "empty" { 0 } else { 25 };
+            assert_eq!(cut.contains(&project.as_str()), !complete, "{project}");
+        }
+        assert_eq!(boot["tasksByProject"].as_object().unwrap().len(), 13);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_reports_sessions_the_way_list_sessions_does() {
+        let deps = testing::deps(pool().await);
+        seed_project(&deps.pool, "p1").await;
+        seed_task(&deps.pool, "p1", "t1", 100, 1).await;
+        // Left behind by a crash: the row says running, nothing is.
+        sqlx::query("UPDATE sessions SET status = 'running'")
+            .execute(&deps.pool)
+            .await
+            .unwrap();
+
+        let args = serde_json::json!({ "taskId": "t1" });
+        let listed = dispatch_call(None, &deps, PhoneCommand::ListSessions, args).await.unwrap();
+        assert_eq!(listed[0]["status"], "idle");
+        assert_eq!(bootstrapped(&deps).await["taskSessions"]["t1"], listed);
     }
 }

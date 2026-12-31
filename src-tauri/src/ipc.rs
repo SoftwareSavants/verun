@@ -7,6 +7,7 @@ use crate::accounts::service::resolve_new_session_account;
 use crate::accounts::AccountSelection;
 use crate::claude_home::{self, ClaudeHome};
 use crate::claude_terminal::{self, ClaudeTerminalMap, OpenClaudeTerminalResult};
+use crate::companion::relay::RelayClient;
 use crate::db::{self, DbWriteTx, OutputLine, Project, Session, Step, Task};
 use crate::file_search::{SearchMap, SearchOpts};
 use crate::git_ops;
@@ -4688,17 +4689,6 @@ pub struct CompanionIdentityStatus {
     pub signing_pk_b64: String,
 }
 
-fn relay_client_from_keys(
-    relay_url: String,
-    keys: &crate::companion::keys::CompanionKeys,
-) -> crate::companion::relay::RelayClient {
-    let creds = crate::companion::relay::RelayCreds {
-        device_id: keys.device_id.clone(),
-        signing_sk: keys.ed_secret,
-    };
-    crate::companion::relay::RelayClient::new(relay_url, creds)
-}
-
 #[tauri::command]
 pub async fn companion_start_pairing(
     state: State<'_, crate::companion::CompanionState>,
@@ -4706,7 +4696,7 @@ pub async fn companion_start_pairing(
     let (raw_code, display_code, commit_b64) = crate::companion::pair::generate_pairing_code();
     let relay_url = state.relay_url.read().await.clone();
     let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url.clone(), &keys);
+    let client = RelayClient::for_keys(relay_url.clone(), &keys);
 
     // Ensure our Ed25519 identity is registered on the relay before calling
     // X-Verun-Auth signed `/pair/init` (idempotent).
@@ -4775,7 +4765,7 @@ pub async fn companion_poll_pairing(
 ) -> Result<Option<crate::companion::paired::PairedDevice>, String> {
     let relay_url = state.relay_url.read().await.clone();
     let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &keys);
+    let client = RelayClient::for_keys(relay_url, &keys);
 
     let fetch = client
         .pair_fetch(&pair_session_id)
@@ -4850,22 +4840,7 @@ pub async fn companion_revoke_device(
     pool: State<'_, SqlitePool>,
     id: String,
 ) -> Result<(), String> {
-    // Evict live Noise session + subscription immediately.
-    {
-        let slot = state.runtime.lock().await;
-        if let Some(rt) = slot.as_ref() {
-            rt.evict_peer(&id);
-        }
-    }
-    // Best-effort relay-side revocation so pair_edges is removed in D1.
-    let relay_url = state.relay_url.read().await.clone();
-    let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &keys);
-    let _ = client.revoke_pair(&id).await;
-
-    crate::companion::paired::revoke(&pool, &id, task::epoch_ms())
-        .await
-        .map_err(|e| e.to_string())?;
+    state.revoke_device(&pool, &id).await?;
     crate::companion::events::emit(&app).await;
     Ok(())
 }
@@ -4910,7 +4885,7 @@ pub async fn companion_set_enabled(
             *slot = crate::companion::runtime::start(&app, state.inner()).await;
         }
     } else if let Some(rt) = slot.take() {
-        rt.shutdown();
+        rt.shutdown().await;
         state.status.write().await.connected = false;
     }
     drop(slot);
@@ -4940,7 +4915,7 @@ pub async fn companion_register_identity(
     use base64::Engine;
     let relay_url = state.relay_url.read().await.clone();
     let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &keys);
+    let client = RelayClient::for_keys(relay_url, &keys);
     let res = crate::companion::identity::register(&client, &keys, None)
         .await
         .map_err(|e| e.to_string())?;
@@ -4960,7 +4935,7 @@ pub async fn companion_rotate_identity(
     use base64::Engine;
     let relay_url = state.relay_url.read().await.clone();
     let current = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &current);
+    let client = RelayClient::for_keys(relay_url, &current);
     let new_keys = crate::companion::identity::rotate(&client, &pool, &current).await?;
     let signing_pk_b64 = B64.encode(new_keys.ed_public);
     *state.keys.write().await = new_keys;

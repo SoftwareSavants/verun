@@ -6,6 +6,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use super::auth::build_auth_header;
+use super::keys::CompanionKeys;
 
 #[derive(Debug, Clone)]
 pub enum RelayError {
@@ -184,6 +185,14 @@ impl RelayClient {
             base: base.trim_end_matches('/').to_string(),
             creds,
         }
+    }
+
+    pub fn for_keys(base: String, keys: &CompanionKeys) -> Self {
+        let creds = RelayCreds {
+            device_id: keys.device_id.clone(),
+            signing_sk: keys.ed_secret,
+        };
+        Self::new(base, creds)
     }
 
     async fn send_signed(

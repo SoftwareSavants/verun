@@ -6,6 +6,12 @@
 - Agent output and MCP answers that arrive in parts are no longer cut or dropped mid-line
 - A helper that ends late no longer removes the socket or saved state of the session's newer one, which made that session impossible to reattach after an update
 - Escape typed into a running account login or logout command reaches the command again instead of closing the dialog and killing it
+- Mobile companion connects straight to the Mac over the local network or Tailscale when it can, and through the relay when it can't: the same pinned-key Noise encryption either way, one phone per connection, and nothing answered before a phone proves its pairing key (listens on TCP 47821 while the companion is enabled)
+- Mobile companion dashboard opens in one `bootstrap` round trip (projects, tasks, recent sessions, approvals) instead of one request per project, and the encrypted handshake now tells the phone what this desktop supports and where to reach it
+- Mobile companion signs in to the relay with a nonce of its own, saving a round trip on every reconnect, and asks for a challenge only when the relay is older or the clocks disagree
+- Mobile companion streams output in batches every 60 ms, and no longer drops bursts of output, large approvals, pages heavy with escaped characters, or output that arrives while a session is opening: everything is now sized to fit an encrypted frame
+- Revoking a phone refuses it before cutting it off, so it can't reconnect in between
+- Approval notifications for the mobile companion no longer fail when the request contains non-English text
 
 ## 0.25.3 - 2026-12-29
 

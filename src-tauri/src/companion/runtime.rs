@@ -1,6 +1,6 @@
-//! Companion runtime supervisor: spawns the binary WS client + router loop,
-//! persists settings via `app_meta`, and allows immediate in-memory peer eviction
-//! when a paired phone is revoked.
+//! Companion runtime supervisor: spawns the relay WS client, its router loop and
+//! the LAN server, persists settings via `app_meta`, and allows immediate
+//! in-memory peer eviction when a paired phone is revoked.
 
 use std::sync::Arc;
 
@@ -10,36 +10,53 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::{mpsc, watch, Mutex};
 
 use super::dispatch::BridgeDeps;
-use super::relay::{RelayClient, RelayCreds};
+use super::lan::{LanListener, LanServer, DEFAULT_LAN_PORT};
+use super::link::LinkContext;
+use super::relay::RelayClient;
 use super::router::run_router_loop;
 use super::sessions::PhoneSessions;
 use super::state::CompanionState;
-use super::subscriptions::SubscriptionMap;
+use super::subscriptions::{LinkId, SubscriptionMap};
 use super::ws::WsClient;
 
 const OUTBOUND_CAPACITY: usize = 256;
 const INBOUND_CAPACITY: usize = 64;
 
+/// Resolves once the runtime this belongs to is shutting down (or is gone).
+pub(super) async fn stopping(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stop| *stop).await;
+}
+
 pub struct CompanionRuntime {
     shutdown: watch::Sender<bool>,
-    sessions: PhoneSessions,
+    relay_sessions: PhoneSessions,
     subs: Arc<SubscriptionMap>,
+    lan: Option<LanServer>,
     ws_handle: JoinHandle<()>,
     router_handle: JoinHandle<()>,
     _app_nap: super::app_nap::AppNapGuard,
 }
 
 impl CompanionRuntime {
-    /// Immediately drop a revoked phone's Noise session and subscription scope.
+    /// Immediately cut off a revoked phone on every link. Mark it revoked in
+    /// the database first, or it can shake hands again right behind this.
     pub fn evict_peer(&self, phone_device_id: &str) {
-        self.sessions.remove(phone_device_id);
+        self.relay_sessions.remove(phone_device_id);
         self.subs.clear(phone_device_id);
+        if let Some(lan) = &self.lan {
+            lan.evict(phone_device_id);
+        }
     }
 
-    pub fn shutdown(self) {
+    /// Stop every link. Returns once the LAN port is free, so a runtime
+    /// started right after gets the port phones have cached.
+    pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         drop(self.ws_handle);
         drop(self.router_handle);
+        if let Some(lan) = self.lan {
+            lan.stopped().await;
+        }
     }
 }
 
@@ -85,21 +102,10 @@ pub async fn start(app: &AppHandle, state: &CompanionState) -> Option<CompanionR
     let relay_url = state.relay_url.clone();
     let status = state.status.clone();
 
-    let (creds, url_now) = {
-        let k = keys.read().await;
-        let u = relay_url.read().await;
-        (
-            RelayCreds {
-                device_id: k.device_id.clone(),
-                signing_sk: k.ed_secret,
-            },
-            u.clone(),
-        )
+    let relay = {
+        let url = relay_url.read().await.clone();
+        Arc::new(RelayClient::for_keys(url, &*keys.read().await))
     };
-    let relay = Arc::new(RelayClient::new(url_now, creds));
-
-    let sessions = PhoneSessions::new();
-    let subs = SubscriptionMap::new();
 
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
     let (in_tx, in_rx) = mpsc::channel(INBOUND_CAPACITY);
@@ -111,33 +117,30 @@ pub async fn start(app: &AppHandle, state: &CompanionState) -> Option<CompanionR
         ws_client.run(out_rx, in_tx, sd_for_ws).await;
     });
 
-    let bridge_rx = bridge.subscribe();
-    let app_for_router = app.clone();
-    let sessions_for_router = sessions.clone();
-    let subs = Arc::new(subs);
-    let subs_clone = subs.clone();
-    let router_handle = tauri::async_runtime::spawn(async move {
-        run_router_loop(
-            app_for_router,
-            deps,
-            keys,
-            relay,
-            sessions_for_router,
-            subs_clone,
-            out_tx,
-            in_rx,
-            bridge_rx,
-            sd_rx,
-        )
-        .await;
-    });
+    let subs = Arc::new(SubscriptionMap::new());
+    let listener = LanListener::bind(DEFAULT_LAN_PORT).await;
+    let links = LinkContext {
+        app: Some(app.clone()),
+        deps,
+        keys,
+        bridge,
+        subs: subs.clone(),
+        lan_port: listener.as_ref().map(LanListener::port),
+    };
+    let lan = listener.map(|listener| listener.serve(links.clone(), sd_rx.clone()));
+    let relay_link = links.open(LinkId::RELAY);
+    let relay_sessions = relay_link.sessions();
+    let router_handle = tauri::async_runtime::spawn(run_router_loop(
+        relay_link, relay, out_tx, in_rx, sd_rx,
+    ));
 
     let _app_nap = super::app_nap::AppNapGuard::acquire("Verun Mobile Companion active");
 
     Some(CompanionRuntime {
         shutdown: sd_tx,
-        sessions,
+        relay_sessions,
         subs,
+        lan,
         ws_handle,
         router_handle,
         _app_nap,
@@ -153,7 +156,7 @@ pub fn new_runtime_slot() -> CompanionRuntimeSlot {
 pub async fn restart_if_running(app: &AppHandle, state: &CompanionState) {
     let mut slot = state.runtime.lock().await;
     if let Some(rt) = slot.take() {
-        rt.shutdown();
+        rt.shutdown().await;
         *slot = start(app, state).await;
     }
 }

@@ -47,13 +47,15 @@ impl PhoneSessions {
 
     /// Run a Noise_IK responder handshake for a reconnecting paired phone.
     /// Verifies that the initiator's static X25519 key equals `expected_phone_static_pk`
-    /// before installing the new `TransportState` and returning `msg2`.
+    /// before installing the new `TransportState` and returning `msg2`, which
+    /// carries `payload` encrypted to the phone.
     pub fn accept_handshake(
         &self,
         phone_device_id: &str,
         desktop_x_secret: &[u8; 32],
         expected_phone_static_pk: &[u8; 32],
         msg1: &[u8],
+        payload: &[u8],
     ) -> Result<Vec<u8>, String> {
         let params: NoiseParams = NOISE_PARAMS
             .parse()
@@ -76,9 +78,10 @@ impl PhoneSessions {
             return Err("remote_static_mismatch".to_string());
         }
 
-        let mut msg2 = vec![0u8; 256];
+        // An ephemeral key and an authentication tag travel with the payload.
+        let mut msg2 = vec![0u8; payload.len() + 64];
         let n2 = responder
-            .write_message(&[], &mut msg2)
+            .write_message(payload, &mut msg2)
             .map_err(|e| format!("noise_msg2: {e}"))?;
         msg2.truncate(n2);
 
@@ -172,7 +175,7 @@ mod tests {
         resp_sk.copy_from_slice(&s_resp);
         let sessions = PhoneSessions::new();
         let msg2 = sessions
-            .accept_handshake("phone-js", &resp_sk, &init_pk, &js_msg1)
+            .accept_handshake("phone-js", &resp_sk, &init_pk, &js_msg1, &[])
             .expect("accept_handshake succeeds on JS msg1");
         assert_eq!(msg2.len(), 48); // e(32) + empty_payload_mac(16)
         assert!(sessions.contains("phone-js"));
@@ -199,7 +202,7 @@ mod tests {
         let sessions = PhoneSessions::new();
         let wrong_pinned = [9u8; 32];
         let err = sessions
-            .accept_handshake("phone-1", &desktop_sk, &wrong_pinned, &msg1)
+            .accept_handshake("phone-1", &desktop_sk, &wrong_pinned, &msg1, &[])
             .unwrap_err();
         assert_eq!(err, "remote_static_mismatch");
         assert!(!sessions.contains("phone-1"));
