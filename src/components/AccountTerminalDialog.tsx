@@ -101,28 +101,20 @@ export const AccountTerminalDialog: Component<Props> = (props) => {
 
   onMount(() => { void start() })
 
-  // Escape closes this, not the page behind it (Settings closes on it too). That
-  // is why it is heard ahead of everything else, and so also ahead of the
-  // terminal: typed into a running command it is the command's, which may be
-  // showing a prompt that takes it. Once the command has ended it is nobody's.
-  const closeOnEscape = (e: KeyboardEvent) => {
-    if (e.key !== 'Escape') return
-    if (!exited() && e.target instanceof Node && terminalBox.contains(e.target)) return
-    e.preventDefault()
-    e.stopPropagation()
-    close()
-  }
-  window.addEventListener('keydown', closeOnEscape, true)
+  // Escape typed into a running command is the command's, which may be showing a
+  // prompt that takes it. Once the command has ended it closes the dialog, like
+  // anywhere else.
+  const isForCommand = (e: KeyboardEvent) =>
+    !exited() && e.target instanceof Node && terminalBox.contains(e.target)
 
   onCleanup(() => {
-    window.removeEventListener('keydown', closeOnEscape, true)
     closed = true
     unlisten?.()
     releaseTerminal()
   })
 
   return (
-    <Dialog open onClose={close} width="44rem">
+    <Dialog open onClose={close} keepsEscape={isForCommand} width="44rem">
       <h2 class="text-base font-semibold text-text-primary mb-2">
         {props.action === 'login' ? `Log in to ${props.account.label}` : `Log out of ${props.account.label}`}
       </h2>

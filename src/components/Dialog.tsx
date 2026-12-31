@@ -5,6 +5,8 @@ interface Props {
   open: boolean
   onClose: () => void
   onConfirm?: () => void
+  /** True for an Escape meant for something inside the dialog, which then stays open. */
+  keepsEscape?: (e: KeyboardEvent) => boolean
   width?: string
   /** Appended to the content container. When omitted, default `p-5` is applied; include your own `p-*` when passing a class. */
   class?: string
@@ -30,7 +32,10 @@ export const Dialog: Component<Props> = (props) => {
 
   createEffect(() => {
     if (!props.open) return
-    const unregister = registerDismissable(() => props.onClose())
+    const unregister = registerDismissable(
+      () => props.onClose(),
+      (e) => props.keepsEscape?.(e) ?? false,
+    )
     const handler = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if (e.key === 'Enter' && props.onConfirm) {

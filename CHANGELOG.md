@@ -5,6 +5,7 @@
 - Sessions no longer go silent and then run two agents at once ([#336](https://github.com/SoftwareSavants/verun/issues/336)): a message that reached a session's helper process in parts while the agent was printing ended the connection, the chat froze, and the next message started a second agent on the same transcript. Verun now reconnects to the running agent without losing output or input, including helpers started by older versions; starting a session first ends any helper it still has; strays from earlier versions are ended at startup; and a prewarm, a send and a terminal can no longer each start an agent for the same session
 - Agent output and MCP answers that arrive in parts are no longer cut or dropped mid-line
 - A helper that ends late no longer removes the socket or saved state of the session's newer one, which made that session impossible to reattach after an update
+- Escape typed into a running account login or logout command reaches the command again instead of closing the dialog and killing it
 
 ## 0.25.3 - 2026-12-29
 
