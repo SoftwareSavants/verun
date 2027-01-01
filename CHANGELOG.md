@@ -16,6 +16,7 @@
 - Comment on any selection or section of a markdown file and send the comments to the agent
 - Plan review lets you edit the plan and comment on its sections, and shows side by side what changed since the version you sent back
 - A slow-loading preview no longer shows the previous file's content, and switching sessions no longer shows another session's plan
+- Agent replies no longer fold into the work log when a background subagent finishes and sets off more work: that work gets its own row below the reply, saying what it followed, and longer messages written mid-turn always stay in view
 
 ## 0.25.3 - 2026-12-29
 

@@ -225,7 +225,9 @@ interface DiffBlock {
   type: 'diff'
   diff: string
 }
-type DisplayBlock = UserBlock | AssistantBlock | ThinkingBlock | ToolBlock | AgentBlock | SystemBlock | CompactBoundaryBlock | WakeupBlock | ErrorBlock | PlanBlock | DiffBlock
+/** Where the agent's turns end and begin, see workLog.ts. */
+type TurnMarks = Pick<FoldBlock, 'turnEnded' | 'resumed'>
+type DisplayBlock = (UserBlock | AssistantBlock | ThinkingBlock | ToolBlock | AgentBlock | SystemBlock | CompactBoundaryBlock | WakeupBlock | ErrorBlock | PlanBlock | DiffBlock) & TurnMarks
 
 export interface BlockBuilder {
   /** Blocks built so far. Owned by the builder - copy before handing to a store. */
@@ -245,6 +247,9 @@ export interface BlockBuilder {
  */
 export function createBlockBuilder(): BlockBuilder {
   const blocks: DisplayBlock[] = []
+  // Set between the end of a turn and what comes next. Output without a new
+  // prompt means the tasks the agent had left running set it off.
+  let betweenTurns: { left: Set<string>; resumed: NonNullable<FoldBlock['resumed']> } | null = null
   let seen = 0
   let firstItem: OutputItem | undefined
   let lastItem: OutputItem | undefined
@@ -282,8 +287,18 @@ export function createBlockBuilder(): BlockBuilder {
   }
   const flushText = () => { openText = null }
   const flushThinking = () => { openThinking = null }
+  /** Output of the main agent; the first after a turn ended starts another turn. */
+  const pushOutput = (b: DisplayBlock) => {
+    if (betweenTurns) {
+      b.resumed = betweenTurns.resumed
+      turnStartTs = betweenTurns.resumed.at
+      betweenTurns = null
+    }
+    push(b)
+  }
   const startTurn = (text: string) => {
     flushText(); flushThinking()
+    betweenTurns = null
     turnIndex += 1
     turnHasError = false
     turnUserText = text
@@ -341,12 +356,12 @@ export function createBlockBuilder(): BlockBuilder {
     const i = agentIndex.get(a)
     if (i !== undefined) dirty.add(i)
   }
-  const pushAgent = (tool: string, input: string, toolUseId?: string): AgentBlock => {
+  const pushAgent = (tool: string, input: string, toolUseId?: string, add = pushOutput): AgentBlock => {
     flushText(); flushThinking()
     const a: AgentBlock = { type: 'agent', id: `tool-${toolCounter++}`, tool, input: '', children: [] }
     if (toolUseId) a.toolUseId = toolUseId
     setAgentInput(a, input)
-    push(a)
+    add(a)
     agentIndex.set(a, blocks.length - 1)
     if (toolUseId) {
       agents.set(toolUseId, a)
@@ -367,7 +382,8 @@ export function createBlockBuilder(): BlockBuilder {
     if (!t || t.agent) return undefined
     const i = blocks.lastIndexOf(t.block)
     if (i < 0) return undefined
-    const a: AgentBlock = { type: 'agent', id: t.block.id, toolUseId, tool: t.block.tool, input: '', children: [] }
+    const { turnEnded, resumed } = blocks[i]
+    const a: AgentBlock & TurnMarks = { type: 'agent', id: t.block.id, toolUseId, tool: t.block.tool, input: '', children: [], ...(turnEnded && { turnEnded }), ...(resumed && { resumed }) }
     if (t.block.result) a.result = t.block.result
     blocks[i] = a
     dirty.add(i)
@@ -384,7 +400,8 @@ export function createBlockBuilder(): BlockBuilder {
       agents.set(parent, lastStarted)
       return lastStarted
     }
-    return pushAgent('Agent', '', parent)
+    // Seen only through what it does, which is no output of the main agent.
+    return pushAgent('Agent', '', parent, push)
   }
 
   const foldSubagent = (parent: string, item: OutputItem) => {
@@ -455,7 +472,7 @@ export function createBlockBuilder(): BlockBuilder {
           dirty.add(blocks.length - 1)
         } else if (item.text) {
           openText = { type: 'assistant', text: item.text }
-          push(openText)
+          pushOutput(openText)
         }
         break
       case 'thinking':
@@ -466,7 +483,7 @@ export function createBlockBuilder(): BlockBuilder {
           dirty.add(blocks.length - 1)
         } else if (item.text) {
           openThinking = { type: 'thinking', id: `thinking-${thinkingCounter++}`, text: item.text }
-          push(openThinking)
+          pushOutput(openThinking)
         }
         break
       case 'userMessage':
@@ -539,7 +556,7 @@ export function createBlockBuilder(): BlockBuilder {
             t.toolUseId = item.id
             toolsById.set(item.id, { block: t })
           }
-          push(t)
+          pushOutput(t)
         }
         break
       }
@@ -615,6 +632,14 @@ export function createBlockBuilder(): BlockBuilder {
           push({ type: 'system', text: `Turn ended: ${item.status}` })
         }
         turnStartTs = undefined
+        const last = blocks[blocks.length - 1]
+        if (last) {
+          last.turnEnded = { at: item.timestamp }
+          dirty.add(blocks.length - 1)
+        }
+        // Not what its subagents run for themselves.
+        const left = [...tasks.values()].filter(t => !isTaskFinished(t.status) && !(t.toolUseId && toolsById.get(t.toolUseId)?.agent))
+        betweenTurns = { left: new Set(left.map(t => t.taskId)), resumed: { after: [] } }
         break
       }
       case 'turnSnapshot': {
@@ -671,6 +696,10 @@ export function createBlockBuilder(): BlockBuilder {
       case 'agentProgress': {
         const { kind: _kind, ...p } = item
         const merged = mergeAgentProgress(tasks.get(p.taskId), p)
+        if (isTaskFinished(merged.status) && betweenTurns?.left.delete(p.taskId)) {
+          betweenTurns.resumed.at = merged.endedAt
+          betweenTurns.resumed.after.push(merged.description || 'a background task')
+        }
         tasks.set(p.taskId, merged)
         if (p.toolUseId) taskByToolUse.set(p.toolUseId, p.taskId)
         const starts = p.startedAt !== undefined
@@ -1601,15 +1630,14 @@ export const ChatView: Component<Props> = (props) => {
   const foldAt = (i: number) => folds()[i] ?? SHOWN_BLOCK
   // A turn that finishes while you're reading further up stays open.
   const runningTurnKey = createMemo(() => {
-    if (props.sessionStatus !== 'running') return null
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const b = blocks[i]
-      if (b.type === 'user' || b.type === 'wakeup') return b.endedAt === undefined ? `turn:${b.at ?? i}` : null
+    for (let i = folds().length - 1; i >= 0; i--) {
+      const row = folds()[i].row
+      if (row?.kind === 'turn') return row.live ? row.key : null
     }
     return null
   })
   createEffect(on(runningTurnKey, (key, prev) => {
-    if (prev && prev !== key && !isAtBottom()) setFold(prev, true)
+    if (prev && prev !== key && !searching() && !isAtBottom()) setFold(prev, true)
   }, { defer: true }))
   const turnCostTitle = (reply?: number) => {
     const b = reply === undefined ? undefined : blocks[reply]
