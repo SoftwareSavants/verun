@@ -2453,7 +2453,7 @@ mod tests {
 
         let asked = Arc::new(std::sync::Mutex::new(None));
         let seen = asked.clone();
-        remove_account(
+        let _ = remove_account(
             &lab.pool,
             &lab.db_tx,
             lab.store.clone(),
