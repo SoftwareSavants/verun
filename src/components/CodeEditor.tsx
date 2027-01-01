@@ -32,7 +32,7 @@ import { sass } from '@codemirror/lang-sass'
 import * as ipc from '../lib/ipc'
 import { getCachedContent, setCachedContent, getCachedOriginal, setCachedOriginal } from '../store/files'
 import { setTabDirty, pendingGoToLine, consumeGoToLine, setPendingGoToLine, openFilePinned, onBeforeActiveEditorChange, onTabClose, onTaskCleanup } from '../store/editorView'
-import { reloadNonce, checkBeforeSave } from '../store/fileSync'
+import { reloadNonce, saveEditorFile } from '../store/fileSync'
 import { minimalChange } from '../lib/minimalChange'
 import { getLspClient, isLspSupported, onLspClientReady, registerEditorView, unregisterEditorView } from '../lib/lsp'
 
@@ -1275,21 +1275,9 @@ export const CodeEditor: Component<Props> = (props) => {
     const targetTaskId = props.taskId
     const targetPath = props.relativePath
     const contentToSave = editorView ? editorView.state.doc.toString() : currentContent
-    if (isExternalFile(targetPath)) return
-    try {
-      const task = await ipc.getTask(targetTaskId)
-      if (task) {
-        const ok = await checkBeforeSave(targetTaskId, targetPath, task.worktreePath, contentToSave)
-        if (!ok) return // conflict dialog is now showing; resolution writes the file
-      }
-      await ipc.writeTextFile(targetTaskId, targetPath, contentToSave)
-      if (props.taskId === targetTaskId && props.relativePath === targetPath) {
-        setOriginalContent(contentToSave)
-      }
-      setCachedOriginal(targetTaskId, targetPath, contentToSave)
-      setTabDirty(targetTaskId, targetPath, false)
-    } catch (e) {
-      console.error('Save failed:', e)
+    if (!await saveEditorFile(targetTaskId, targetPath, contentToSave)) return
+    if (props.taskId === targetTaskId && props.relativePath === targetPath) {
+      setOriginalContent(contentToSave)
     }
   }
 

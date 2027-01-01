@@ -311,8 +311,9 @@ async function sendApprovalResponse(
   removeApproval(requestId, sessionId)
 }
 
-export async function approveToolUse(requestId: string, sessionId: string) {
-  await sendApprovalResponse(requestId, sessionId, 'allow')
+/** `updatedInput` runs the tool with something other than what it asked for. */
+export async function approveToolUse(requestId: string, sessionId: string, updatedInput?: Record<string, unknown>) {
+  await sendApprovalResponse(requestId, sessionId, 'allow', updatedInput)
 }
 
 export async function denyToolUse(requestId: string, sessionId: string, message?: string) {

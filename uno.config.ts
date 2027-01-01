@@ -358,6 +358,51 @@ export default defineConfig({
         .prose-verun img { max-width: 100%; height: auto; border-radius: 8px; margin: 0.5em 0; }
         .prose-verun hr { border: none; border-top: 1px solid var(--border-default); margin: 0.8em 0; }
 
+        /* WYSIWYG TipTap markdown editor refinements */
+        .tiptap-verun { min-height: 120px; }
+        .tiptap-verun p.is-editor-empty:first-child::before {
+          content: attr(data-placeholder);
+          float: left;
+          color: var(--text-dim);
+          pointer-events: none;
+          height: 0;
+        }
+        .tiptap-verun ul[data-type="taskList"] {
+          list-style: none;
+          padding-left: 0;
+        }
+        .tiptap-verun ul[data-type="taskList"] li {
+          display: flex;
+          align-items: flex-start;
+          gap: 0.5em;
+        }
+        .tiptap-verun ul[data-type="taskList"] li > label {
+          display: flex;
+          align-items: center;
+          margin-top: 0.28em;
+          user-select: none;
+        }
+        .tiptap-verun ul[data-type="taskList"] li > label input[type="checkbox"] {
+          accent-color: var(--accent);
+          cursor: pointer;
+        }
+        .tiptap-verun ul[data-type="taskList"] li > div {
+          flex: 1;
+          min-width: 0;
+        }
+        .tiptap-verun ul[data-type="taskList"] li[data-checked="true"] > div {
+          color: var(--text-muted);
+          text-decoration: line-through;
+        }
+        @keyframes mdCommentFlash {
+          0% { background-color: rgb(var(--accent-rgb) / 0.22); }
+          100% { background-color: transparent; }
+        }
+        .md-comment-flash {
+          animation: mdCommentFlash 1.2s ease-out;
+          border-radius: 6px;
+        }
+
         /* Thinking dots */
         @keyframes pulseDot {
           0%, 80%, 100% { opacity: 0.2; transform: scale(0.8); }

@@ -3850,6 +3850,59 @@ pub async fn write_text_file(
         .map_err(|e| format!("Failed to write {relative_path}: {e}"))
 }
 
+/// Save a session's plan after the user edited it in the plan review. Agents
+/// keep plans in Claude's home or in the worktree, and nothing else may be
+/// written through here.
+#[tauri::command]
+pub async fn write_plan_file(
+    pool: State<'_, SqlitePool>,
+    session_id: String,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    let session = db::get_session(pool.inner(), &session_id)
+        .await?
+        .ok_or_else(|| format!("Session {session_id} not found"))?;
+    let task = db::get_task(pool.inner(), &session.task_id)
+        .await?
+        .ok_or_else(|| format!("Task {} not found", session.task_id))?;
+    let mut dirs = vec![std::path::PathBuf::from(task.worktree_path)];
+    if let Ok(home) =
+        crate::claude_home::for_account(pool.inner(), session.account_id.as_deref()).await
+    {
+        dirs.push(home.root().join("plans"));
+    }
+    flatten_join(
+        tokio::task::spawn_blocking(move || {
+            let file = validate_plan_write_path(std::path::Path::new(&path), &dirs)?;
+            std::fs::write(&file, content).map_err(|e| format!("Failed to write {path}: {e}"))
+        })
+        .await,
+    )
+}
+
+/// The real path of an existing markdown file inside one of `dirs`.
+fn validate_plan_write_path(
+    path: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let file = std::fs::canonicalize(path)
+        .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))?;
+    let is_markdown = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown"));
+    let is_inside = dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .any(|dir| file.starts_with(dir));
+    if is_markdown && is_inside {
+        Ok(file)
+    } else {
+        Err(format!("{} is not a plan file", path.display()))
+    }
+}
+
 #[tauri::command]
 pub async fn watch_worktree(
     pool: State<'_, SqlitePool>,
@@ -5495,5 +5548,48 @@ mod finder_tests {
                 ("explorer", vec!["/tmp/repo/src".into()])
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_file_tests {
+    use super::validate_plan_write_path;
+
+    #[test]
+    fn allows_markdown_files_inside_claude_plans_or_account_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let app_data = dir.path().join("appdata");
+        let claude_plans = home.join(".claude").join("plans");
+        let account_plans = app_data.join("accounts").join("acc-1").join("plans");
+        std::fs::create_dir_all(&claude_plans).unwrap();
+        std::fs::create_dir_all(&account_plans).unwrap();
+
+        let p1 = claude_plans.join("my-plan.md");
+        std::fs::write(&p1, "# plan").unwrap();
+        assert_eq!(
+            validate_plan_write_path(&p1, &[claude_plans.clone(), account_plans.clone()]).unwrap(),
+            std::fs::canonicalize(&p1).unwrap()
+        );
+
+        let p2 = account_plans.join("other-plan.markdown");
+        std::fs::write(&p2, "# plan").unwrap();
+        assert!(
+            validate_plan_write_path(&p2, &[claude_plans.clone(), account_plans.clone()]).is_ok()
+        );
+
+        // Rejects non-markdown file inside plans dir
+        let bad_ext = claude_plans.join("evil.sh");
+        std::fs::write(&bad_ext, "echo hi").unwrap();
+        assert!(validate_plan_write_path(&bad_ext, &[claude_plans.clone()]).is_err());
+
+        // Rejects path traversal escaping plans dir
+        let outside = home.join("secret.md");
+        std::fs::write(&outside, "secret").unwrap();
+        let traversal = claude_plans.join("..").join("..").join("secret.md");
+        assert!(validate_plan_write_path(&traversal, &[claude_plans.clone()]).is_err());
+
+        // Rejects unrelated directory
+        assert!(validate_plan_write_path(&outside, &[claude_plans]).is_err());
     }
 }

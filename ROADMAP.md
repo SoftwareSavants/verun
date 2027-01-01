@@ -14,7 +14,7 @@ Track progress and discuss priorities in [Issues](https://github.com/SoftwareSav
 ## Planned
 
 - [X] **Start command terminal + MCP integration** - surface errors from the project start command terminal and expose them via MCP so Claude can read logs, diagnose failures, and interact with the running process
-- **Better plan mode** - richer plan review and editing experience
+- [X] **Better plan mode** - edit the plan, comment on its sections, and see what changed between versions
 - **Customizable keybindings** - rebind any shortcut
 - **Error recovery** - guided messages instead of raw technical errors
 - **Editor picker** - "Open in..." submenu for VS Code, Cursor, Zed, and others

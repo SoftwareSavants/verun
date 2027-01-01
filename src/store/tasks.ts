@@ -6,6 +6,7 @@ import { closeTerminalsForTask } from './terminals'
 import { clearTaskGitState } from './git'
 import { clearProblemsForTask } from './problems'
 import { clearReviewComments } from './diffReview'
+import { clearMarkdownComments } from './markdownComments'
 import { fireTaskCleanup } from './editorView'
 import { sessionsForTask, cleanupSessionStorage, clearSessionContextsForTask } from './sessions'
 import { clearTaskContext } from './taskContext'
@@ -265,6 +266,7 @@ export async function deleteTask(id: string, deleteBranch = true, skipDestroyHoo
   clearTaskGitState(id)
   clearProblemsForTask(id)
   clearReviewComments(id)
+  clearMarkdownComments(id)
   clearSessionContextsForTask(id)
   fireTaskCleanup(id)
   clearTaskContext(id)
@@ -290,6 +292,7 @@ export async function archiveTask(id: string, skipDestroyHook = false) {
     clearTaskGitState(id)
     clearProblemsForTask(id)
     clearReviewComments(id)
+    clearMarkdownComments(id)
     clearSessionContextsForTask(id)
     fireTaskCleanup(id)
     clearTaskContext(id)

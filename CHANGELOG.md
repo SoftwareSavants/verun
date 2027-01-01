@@ -12,6 +12,10 @@
 - Mobile companion streams output in batches every 60 ms, and no longer drops bursts of output, large approvals, pages heavy with escaped characters, or output that arrives while a session is opening: everything is now sized to fit an encrypted frame
 - Revoking a phone refuses it before cutting it off, so it can't reconnect in between
 - Approval notifications for the mobile companion no longer fail when the request contains non-English text
+- Markdown files open in a rich text editor, next to Preview and Source; saving changes only the blocks you edited and keeps front matter, HTML and images as they are
+- Comment on any selection or section of a markdown file and send the comments to the agent
+- Plan review lets you edit the plan and comment on its sections, and shows side by side what changed since the version you sent back
+- A slow-loading preview no longer shows the previous file's content, and switching sessions no longer shows another session's plan
 
 ## 0.25.3 - 2026-12-29
 

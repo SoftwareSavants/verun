@@ -12,9 +12,15 @@ export function createPreviewContent(taskId: Accessor<string>, relativePath: Acc
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal<string | null>(null)
 
+  let latest = 0
+
   const load = async (rp: string) => {
+    // What is shown can be edited and saved, so a slow read of the file before
+    // this one must not land here.
+    const id = taskId()
+    const seq = ++latest
     setError(null)
-    const cached = getCachedContent(taskId(), rp)
+    const cached = getCachedContent(id, rp)
     if (cached !== undefined) {
       // Cached: no loading state, so a live refresh does not flicker.
       setContent(cached)
@@ -23,14 +29,14 @@ export function createPreviewContent(taskId: Accessor<string>, relativePath: Acc
     }
     setLoading(true)
     try {
-      const text = await ipc.readWorktreeFile(taskId(), rp)
-      setContent(text)
-      setCachedContent(taskId(), rp, text)
-      setCachedOriginal(taskId(), rp, text)
+      const text = await ipc.readWorktreeFile(id, rp)
+      setCachedContent(id, rp, text)
+      setCachedOriginal(id, rp, text)
+      if (seq === latest) setContent(text)
     } catch (e) {
-      setError(String(e))
+      if (seq === latest) setError(String(e))
     } finally {
-      setLoading(false)
+      if (seq === latest) setLoading(false)
     }
   }
 

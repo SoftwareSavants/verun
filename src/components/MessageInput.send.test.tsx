@@ -21,6 +21,10 @@ const mocks = vi.hoisted(() => ({
   /** What the store has for the composer's session `s1`; `undefined` when it has none. */
   session: undefined as { id: string; taskId: string; agentType: string; accountId: string | null; model: string | null } | undefined,
   planText: '# Plan\n\nDo the thing',
+  writePlanFile: vi.fn((..._args: unknown[]) => Promise.resolve()),
+  approveToolUse: vi.fn((..._args: unknown[]) => Promise.resolve()),
+  denyToolUse: vi.fn((..._args: unknown[]) => Promise.resolve()),
+  pendingApprovals: {} as Record<string, unknown[]>,
   setup: { running: false, failed: false, queued: {} as Record<string, unknown> },
 }))
 
@@ -39,6 +43,7 @@ vi.mock('../lib/ipc', () => ({
   deleteStep: vi.fn(),
   getSessionContextUsage: mocks.getSessionContextUsage,
   getMcpStatus: mocks.getMcpStatus,
+  writePlanFile: mocks.writePlanFile,
 }))
 vi.mock('../lib/markdown', () => ({ renderMarkdown: () => '', handleMarkdownLinkClick: vi.fn(), getWorktreePath: () => '' }))
 vi.mock('../store/fork', () => ({
@@ -53,9 +58,9 @@ vi.mock('../store/sessions', () => ({
   clearOutputItems: vi.fn(),
   appendLocalSystemMessage: mocks.appendLocalSystemMessage,
   renameSessionTitle: mocks.renameSessionTitle,
-  pendingApprovals: {},
-  approveToolUse: vi.fn(),
-  denyToolUse: vi.fn(),
+  pendingApprovals: mocks.pendingApprovals,
+  approveToolUse: mocks.approveToolUse,
+  denyToolUse: mocks.denyToolUse,
   answerQuestion: vi.fn(),
   sessionCosts: { s1: 3.5 },
   sessionTokens: { s1: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 0 } },
@@ -100,6 +105,8 @@ vi.mock('./BlobImage', () => ({ BlobImage: () => null }))
 import { EditorView } from '@codemirror/view'
 import { MessageInput } from './MessageInput'
 import { setPlanFilePathForSession, planFilePathForSession, setPlanModeForSession, planModeForSession } from '../store/sessionContext'
+import { editPlan, planApproved, planDocKey, planReview } from '../store/planReview'
+import { addMarkdownComment, clearMarkdownComments, markdownCommentsForDoc } from '../store/markdownComments'
 import { addStep, clearSteps, getSteps } from '../store/steps'
 import { selectedSessionForTask } from '../store/taskContext'
 import { setSelectedTaskId, setToasts, toasts } from '../store/ui'
@@ -162,6 +169,12 @@ beforeEach(() => {
   setPlanFilePathForSession('s1', null)
   setPlanModeForSession('s1', false)
   clearSteps('s1')
+  planApproved('s1')
+  clearMarkdownComments('t1')
+  delete mocks.pendingApprovals.s1
+  mocks.writePlanFile.mockReset().mockResolvedValue(undefined)
+  mocks.approveToolUse.mockClear()
+  mocks.denyToolUse.mockClear()
 })
 
 afterEach(() => cleanup())
@@ -351,6 +364,89 @@ describe('MessageInput plan viewer', () => {
     await flush()
 
     expect(planFilePathForSession('s1')).toBeNull()
+    expect(screen.queryByPlaceholderText('Request changes...')).toBeNull()
+  })
+
+  const comment = () => addMarkdownComment({
+    taskId: 't1', docKey: planDocKey('s1'), displayPath: 'the plan', section: 'Plan', quote: 'Do the thing', body: 'Which thing?',
+  })
+  const comments = () => markdownCommentsForDoc('t1', planDocKey('s1'))
+  const liveApproval = () => {
+    mocks.pendingApprovals.s1 = [{
+      requestId: 'r1', sessionId: 's1', toolName: 'ExitPlanMode',
+      toolInput: { plan: mocks.planText, planFilePath: PLAN_PATH },
+    }]
+  }
+
+  test('comments send the plan back together with the note', async () => {
+    liveApproval()
+    comment()
+    render(() => <MessageInput sessionId="s1" isRunning={true} />)
+    await flush()
+    expect(viewerButton().textContent).toContain('Send 1 comment')
+
+    submitField('Request changes...', 'use sqlite')
+    await flush()
+
+    const [requestId, sessionId, message] = mocks.denyToolUse.mock.calls[0]
+    expect([requestId, sessionId]).toEqual(['r1', 's1'])
+    for (const part of ['> Do the thing', 'Which thing?', 'use sqlite']) expect(message).toContain(part)
+    expect(mocks.approveToolUse).not.toHaveBeenCalled()
+    expect(comments()).toEqual([])
+  })
+
+  test('comments stay when the account stopped the send', async () => {
+    mocks.sendMessage.mockResolvedValue(false)
+    setPlanFilePathForSession('s1', PLAN_PATH)
+    comment()
+    render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    await flush()
+    fireEvent.click(viewerButton())
+    await flush()
+    expect(comments()).toHaveLength(1)
+    expect(viewerButton().textContent).toContain('Send 1 comment')
+  })
+
+  test('approving an edited plan saves it and runs the edited one', async () => {
+    liveApproval()
+    render(() => <MessageInput sessionId="s1" isRunning={true} />)
+    await flush()
+    editPlan('s1', '# Plan\n\nDo it better')
+    fireEvent.click(viewerButton())
+    await flush()
+    expect(mocks.writePlanFile).toHaveBeenCalledWith('s1', PLAN_PATH, '# Plan\n\nDo it better')
+    expect(mocks.approveToolUse).toHaveBeenCalledWith('r1', 's1', { plan: '# Plan\n\nDo it better', planFilePath: PLAN_PATH })
+  })
+
+  test('approving a plan as it is changes nothing about it', async () => {
+    liveApproval()
+    render(() => <MessageInput sessionId="s1" isRunning={true} />)
+    await flush()
+    fireEvent.click(viewerButton())
+    await flush()
+    expect(mocks.writePlanFile).not.toHaveBeenCalled()
+    expect(mocks.approveToolUse).toHaveBeenCalledWith('r1', 's1', undefined)
+  })
+
+  test('the agent gets the edited text itself when the file cannot be written', async () => {
+    mocks.sendMessage.mockResolvedValue(true)
+    mocks.writePlanFile.mockRejectedValue(new Error('denied'))
+    setPlanFilePathForSession('s1', PLAN_PATH)
+    render(() => <MessageInput sessionId="s1" isRunning={false} />)
+    await flush()
+    editPlan('s1', 'Do it better')
+    fireEvent.click(viewerButton())
+    await flush()
+    expect(mocks.sendMessage.mock.calls[0][1]).toContain('Do it better')
+  })
+
+  test('another session\'s plan never becomes this one\'s', async () => {
+    setPlanFilePathForSession('s1', PLAN_PATH)
+    const [sid, setSid] = createSignal('s1')
+    render(() => <MessageInput sessionId={sid()} isRunning={false} />)
+    setSid('s2')
+    await flush()
+    expect(planReview('s2')).toBeUndefined()
     expect(screen.queryByPlaceholderText('Request changes...')).toBeNull()
   })
 })

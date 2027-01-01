@@ -797,6 +797,7 @@ pub fn run() {
             ipc::read_worktree_file,
             ipc::resolve_worktree_file_path,
             ipc::write_text_file,
+            ipc::write_plan_file,
             ipc::watch_worktree,
             ipc::unwatch_worktree,
             // LSP
