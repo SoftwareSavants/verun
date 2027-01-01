@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use tokio::process::ChildStdin;
 use tokio::sync::Mutex as TokioMutex;
@@ -1980,8 +1980,7 @@ pub async fn stream_and_capture(
     let mut auto_mode_watch = crate::claude_control::AutoModeWatch::default();
     #[cfg(unix)]
     let shim_ack = stdout.ack_handle();
-    let mut reader = BufReader::new(stdout);
-    let mut raw_line: Vec<u8> = Vec::new();
+    let mut reader = crate::line_reader::LineReader::new(stdout);
     let mut bytes_consumed: u64 = 0;
     // Byte offset of the earliest unresolved `control_request` for this session.
     // Holding `safe_ack` behind this ensures a live update while an approval
@@ -2037,14 +2036,13 @@ pub async fn stream_and_capture(
         let persist_deadline = tokio::time::sleep_until((last_persist + PERSIST_INTERVAL).into());
         tokio::pin!(persist_deadline);
 
-        raw_line.clear();
         tokio::select! {
-            read_res = reader.read_until(b'\n', &mut raw_line) => {
+            read_res = reader.next_line() => {
                 if detached.load(Ordering::SeqCst) {
                     break;
                 }
                 match read_res {
-                    Ok(n) if n > 0 => {
+                    Ok(Some(raw_line)) => {
                         #[cfg(unix)]
                         let line_start_abs = shim_ack
                             .as_ref()
@@ -2052,7 +2050,7 @@ pub async fn stream_and_capture(
                             .unwrap_or(bytes_consumed);
                         #[cfg(not(unix))]
                         let line_start_abs = bytes_consumed;
-                        bytes_consumed = bytes_consumed.saturating_add(n as u64);
+                        bytes_consumed = bytes_consumed.saturating_add(raw_line.len() as u64);
                         let line = String::from_utf8_lossy(&raw_line)
                             .trim_end_matches(['\r', '\n'])
                             .to_string();
@@ -2401,8 +2399,7 @@ pub async fn stream_and_capture(
                             });
                         }
                     }
-                    Ok(_) => break,
-                    Err(_) => break,
+                    Ok(None) | Err(_) => break,
                 }
             }
             _ = &mut deadline, if !buffer.is_empty() => {
@@ -5145,7 +5142,9 @@ mod tests {
             .spawn()
             .unwrap();
         let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
-        let lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+            child.stdout.take().unwrap(),
+        ));
         (child, stdin, lines)
     }
 

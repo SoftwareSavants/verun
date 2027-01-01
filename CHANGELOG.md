@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Sessions no longer go silent and then run two agents at once ([#336](https://github.com/SoftwareSavants/verun/issues/336)): a message that reached a session's helper process in parts while the agent was printing ended the connection, the chat froze, and the next message started a second agent on the same transcript. Verun now reconnects to the running agent without losing output or input, including helpers started by older versions; starting a session first ends any helper it still has; strays from earlier versions are ended at startup; and a prewarm, a send and a terminal can no longer each start an agent for the same session
+- Agent output and MCP answers that arrive in parts are no longer cut or dropped mid-line
+- A helper that ends late no longer removes the socket or saved state of the session's newer one, which made that session impossible to reattach after an update
+
 ## 0.25.3 - 2026-12-29
 
 - Agent MCP audio transcription & cross-project task spawning: added `verun_transcribe_audio` (transcribes local audio/video files on-device via Verun's built-in Whisper engine, decoding WAV directly and M4A/MP3/AAC/FLAC/MP4/MOV via macOS `afconvert` with `ffmpeg` fallback for OGG/OPUS/WebM), added `verun_list_projects` to discover configured projects, and updated `verun_spawn_task` and `verun_list_tasks` to target any project by `project_id`, name (case-insensitive), or `repo_path` plus optional `workspace` (`worktree` / `project`) and `model` on `verun_spawn_task`

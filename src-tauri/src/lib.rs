@@ -24,6 +24,7 @@ mod handoff;
 mod ipc;
 mod keep_awake;
 mod logfile;
+mod line_reader;
 mod lsp;
 mod markdown_skills;
 #[cfg(unix)]
@@ -409,6 +410,13 @@ pub fn run() {
                                     reattached_session_ids.push(sid);
                                 }
                             }
+                            // A slow one still reattaches: dropping the set would abort
+                            // it, and lose a session whose process is running.
+                            join_set.detach_all();
+                            let (active_c, sdir_c) = (active.clone(), sdir.clone());
+                            tauri::async_runtime::spawn(async move {
+                                task::retire_stray_helpers(&active_c, &sdir_c).await;
+                            });
                         }
                     }
                     let db_tx = recovery_app.state::<db::DbWriteTx>().inner().clone();

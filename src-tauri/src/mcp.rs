@@ -23,6 +23,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::db;
+use crate::line_reader::LineReader;
 use crate::logfile::strip_ansi;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -2896,23 +2897,20 @@ where
 
     let stream = connect_and_identify(&socket_path, &identity_frame).await?;
     let (sock_rx, mut sock_tx) = stream.into_split();
-    let mut sock_reader = BufReader::new(sock_rx);
-    let mut stdin_reader = BufReader::new(stdin);
+    let mut sock_reader = LineReader::new(sock_rx);
+    let mut stdin_reader = LineReader::new(stdin);
 
     let mut stdin_eof = false;
-    let mut stdin_line = String::new();
-    let mut sock_line = String::new();
     // Requests sent to host that have not yet received a matching response id.
     let mut in_flight: Vec<(Option<serde_json::Value>, String)> = Vec::new();
 
     loop {
         if stdin_eof {
             // Stdin closed: drain any remaining responses from the host.
-            sock_line.clear();
-            match sock_reader.read_line(&mut sock_line).await {
-                Ok(0) | Err(_) => return Ok(()),
-                Ok(_) => {
-                    stdout.write_all(sock_line.as_bytes()).await?;
+            match sock_reader.next_line().await {
+                Ok(None) | Err(_) => return Ok(()),
+                Ok(Some(line)) => {
+                    stdout.write_all(&line).await?;
                     stdout.flush().await?;
                 }
             }
@@ -2920,14 +2918,14 @@ where
         }
 
         tokio::select! {
-            res = stdin_reader.read_line(&mut stdin_line) => {
+            res = stdin_reader.next_line() => {
                 match res? {
-                    0 => {
+                    None => {
                         stdin_eof = true;
                         let _ = sock_tx.shutdown().await;
                     }
-                    _ => {
-                        let line = std::mem::take(&mut stdin_line);
+                    Some(line) => {
+                        let line = String::from_utf8_lossy(&line).into_owned();
                         let id = jsonrpc_id(&line);
                         if id.is_some() && in_flight.len() < 64 {
                             in_flight.push((id.clone(), line.clone()));
@@ -2943,7 +2941,7 @@ where
                             )
                             .await?;
                             let (new_rx, new_tx) = new_stream.into_split();
-                            sock_reader = BufReader::new(new_rx);
+                            sock_reader = LineReader::new(new_rx);
                             sock_tx = new_tx;
                             if id.is_none() {
                                 // Notification/untracked line: write it once on new stream.
@@ -2957,9 +2955,9 @@ where
                     }
                 }
             }
-            res = sock_reader.read_line(&mut sock_line) => {
+            res = sock_reader.next_line() => {
                 match res {
-                    Ok(0) | Err(_) => {
+                    Ok(None) | Err(_) => {
                         // Host exited (e.g. Verun restarting for an update). Reconnect
                         // cleanly while keeping Claude's stdio open.
                         let new_stream = reconnect_and_identify(
@@ -2969,15 +2967,15 @@ where
                         )
                         .await?;
                         let (new_rx, new_tx) = new_stream.into_split();
-                        sock_reader = BufReader::new(new_rx);
+                        sock_reader = LineReader::new(new_rx);
                         sock_tx = new_tx;
                         for (_, req_line) in &in_flight {
                             sock_tx.write_all(req_line.as_bytes()).await?;
                         }
                         sock_tx.flush().await?;
                     }
-                    Ok(_) => {
-                        let line = std::mem::take(&mut sock_line);
+                    Ok(Some(line)) => {
+                        let line = String::from_utf8_lossy(&line).into_owned();
                         if let Some(resp_id) = jsonrpc_id(&line) {
                             if let Some(pos) = in_flight
                                 .iter()
@@ -4331,6 +4329,33 @@ mod tests {
             "unexpected error kind: {:?}",
             err.kind()
         );
+    }
+
+    /// An answer that arrives in parts while Claude sends another request.
+    #[tokio::test]
+    async fn relay_keeps_an_answer_whole_while_requests_come_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mcp-split.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(run_relay(sock, None, stdin_rx, stdout_tx));
+        let (mut host, _) = listener.accept().await.unwrap();
+
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        host.write_all(b"{\"id\":1,").await.unwrap();
+        pause().await;
+        stdin_tx.write_all(b"{\"id\":2}\n").await.unwrap();
+        pause().await;
+        host.write_all(b"\"result\":{}}\n").await.unwrap();
+
+        let mut out = BufReader::new(stdout_rx).lines();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), out.next_line()).await;
+        assert_eq!(
+            line.unwrap().unwrap().as_deref(),
+            Some("{\"id\":1,\"result\":{}}")
+        );
+        relay.abort();
     }
 
     #[tokio::test]

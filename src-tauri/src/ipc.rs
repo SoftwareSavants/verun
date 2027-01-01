@@ -1061,6 +1061,7 @@ pub async fn prewarm_session(
     pending_ctrl: State<'_, PendingControlResponses>,
     session_id: String,
 ) -> Result<(), String> {
+    let _session = task::lock_session(&session_id).await;
     let session = match db::get_session(pool.inner(), &session_id).await? {
         Some(s) => s,
         None => return Ok(()), // session closed or gone

@@ -110,6 +110,7 @@ pub async fn open_claude_terminal(
     cols: u16,
     initial_prompt: Option<String>,
 ) -> Result<OpenClaudeTerminalResult, String> {
+    let _session = crate::task::lock_session(&session_id).await;
     // Drop a previously-open handle whose PTY has died (Ctrl+D, /exit, crash)
     // so we spawn a fresh one instead of returning an id that no longer works.
     drop_if_stale(&pty_map, &ct_map, &session_id);
@@ -130,6 +131,12 @@ pub async fn open_claude_terminal(
         if let Some(active) = app.try_state::<crate::task::ActiveMap>() {
             crate::session_handover::hand_over_to_terminal(active.inner(), &session_id).await?;
         }
+        #[cfg(unix)]
+        crate::shim::retire_helpers(
+            &crate::shim::shim_dir(&app_data_dir),
+            vec![(session_id.clone(), None)],
+        )
+        .await;
     }
 
     let validated = validate_session_for_terminal(pool, &session_id).await?;
