@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
 
@@ -355,10 +356,24 @@ pub fn next_request_id(counter: &AtomicI64) -> i64 {
     counter.fetch_add(1, Ordering::SeqCst)
 }
 
+/// How long an agent may take to answer a [`call`]. Sessions are locked while
+/// their agent starts, so one that never answers must not hold them forever.
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Register a pending slot for `request_id`, write `bytes` to `stdin`, then
 /// await the matching response. Returns the response payload or the
 /// server's JSON-RPC error.
 pub async fn call<W: AsyncWrite + Unpin>(
+    stdin: &Arc<TokioMutex<Option<W>>>,
+    pending: &PendingRpcResponses,
+    request_id: i64,
+    bytes: &[u8],
+) -> Result<Value, JsonRpcError> {
+    call_within(CALL_TIMEOUT, stdin, pending, request_id, bytes).await
+}
+
+async fn call_within<W: AsyncWrite + Unpin>(
+    limit: Duration,
     stdin: &Arc<TokioMutex<Option<W>>>,
     pending: &PendingRpcResponses,
     request_id: i64,
@@ -369,11 +384,15 @@ pub async fn call<W: AsyncWrite + Unpin>(
         pending.remove(&request_id);
         return Err(JsonRpcError::transport(e));
     }
-    match rx.await {
-        Ok(res) => res,
-        Err(_) => Err(JsonRpcError::transport(
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(JsonRpcError::transport(
             "pending response dropped before reply",
         )),
+        Err(_) => {
+            pending.remove(&request_id);
+            Err(JsonRpcError::transport("the agent did not answer"))
+        }
     }
 }
 
@@ -530,6 +549,17 @@ mod tests {
             }
             other => panic!("expected server request, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_never_answered_ends() {
+        let (writer, _agent) = duplex(1024);
+        let stdin = Arc::new(TokioMutex::new(Some(writer)));
+        let pending = new_pending_rpc_responses();
+        let limit = Duration::from_millis(20);
+        let answer = call_within(limit, &stdin, &pending, 1, b"{}\n").await;
+        assert!(answer.unwrap_err().detail().contains("did not answer"));
+        assert!(pending.is_empty());
     }
 
     #[tokio::test]
