@@ -25,6 +25,7 @@ mod ipc;
 mod keep_awake;
 mod logfile;
 mod line_reader;
+mod live_output;
 mod lsp;
 mod markdown_skills;
 #[cfg(unix)]
@@ -97,6 +98,7 @@ pub fn run() {
         .manage(keep_awake::KeepAwake::default())
         .manage(transcript_source::SourceRegistry::default())
         .manage(ipc::new_agent_cache())
+        .manage(live_output::LiveOutput::default())
         .manage(task::new_active_map())
         .manage(task::new_pending_approvals())
         .manage(task::new_pending_approval_meta())

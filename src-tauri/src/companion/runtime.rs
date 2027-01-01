@@ -64,6 +64,7 @@ fn build_deps(app: &AppHandle, peer_label: &str) -> Option<BridgeDeps> {
     Some(BridgeDeps {
         pool: app.try_state::<SqlitePool>()?.inner().clone(),
         db_tx: app.try_state::<crate::db::DbWriteTx>()?.inner().clone(),
+        live: app.try_state::<crate::live_output::LiveOutput>()?.inner().clone(),
         active: app.try_state::<crate::task::ActiveMap>()?.inner().clone(),
         pending_approvals: app
             .try_state::<crate::task::PendingApprovals>()?

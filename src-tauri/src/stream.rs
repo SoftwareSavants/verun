@@ -1,5 +1,6 @@
 use crate::claude_home::ClaudeHome;
 use crate::db::{DbWrite, DbWriteTx};
+use crate::live_output::{LiveOutput, LiveWriter};
 use crate::policy::{self, PolicyDecision, TrustLevel};
 use crate::snapshots;
 use crate::task::{
@@ -11,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use tokio::process::ChildStdin;
@@ -1987,7 +1988,7 @@ pub async fn stream_and_capture(
     // prompt is open replays the prompt in the new Verun window.
     let mut approval_hold_offset: Option<u64> = None;
     let mut buffer: Vec<OutputItem> = Vec::new();
-    let mut persist_buffer: Vec<OutputItem> = Vec::new();
+    let mut live = app.state::<LiveOutput>().writer(&session_id);
     let mut last_flush = Instant::now();
     let mut last_persist = Instant::now();
     let mut last_error: Option<String> = None;
@@ -2136,7 +2137,7 @@ pub async fn stream_and_capture(
                                     }
                                 }
                             }
-                            if buffer.is_empty() && persist_buffer.is_empty() {
+                            if buffer.is_empty() && live.is_empty() {
                                 report_ack(bytes_consumed, &mut approval_hold_offset);
                             }
                             continue;
@@ -2147,9 +2148,9 @@ pub async fn stream_and_capture(
                         // and ack everything strictly before the control_request so an
                         // update while waiting for the user replays only the prompt.
                         if msg_type == "control_request" {
-                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                            emit_buffer(&app, &session_id, &mut buffer, &mut live);
                             last_flush = Instant::now();
-                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            save_output(&session_id, &mut live, &db_tx);
                             last_persist = Instant::now();
                             report_ack(bytes_consumed, &mut approval_hold_offset);
                         }
@@ -2162,9 +2163,9 @@ pub async fn stream_and_capture(
                             if cr.handled {
                                 if let Some(tool_start) = cr.tool_start {
                                     buffer.push(tool_start);
-                                    emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                                    emit_buffer(&app, &session_id, &mut buffer, &mut live);
                                     last_flush = Instant::now();
-                                    flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                                    save_output(&session_id, &mut live, &db_tx);
                                     last_persist = Instant::now();
                                 }
                                 // Approval resolved: clear hold & ack past this control_request immediately.
@@ -2242,7 +2243,7 @@ pub async fn stream_and_capture(
                                     RateLimitInfoEvent::from_info(&session_id, &account_key, info),
                                 );
                             }
-                            if buffer.is_empty() && persist_buffer.is_empty() {
+                            if buffer.is_empty() && live.is_empty() {
                                 report_ack(bytes_consumed, &mut approval_hold_offset);
                             }
                             continue;
@@ -2305,7 +2306,7 @@ pub async fn stream_and_capture(
                         }
 
                         // Deltas are batched per FLUSH_INTERVAL (30 ms) for live UI
-                        // responsiveness and coalesced into `persist_buffer` per
+                        // responsiveness and coalesced for the database per
                         // PERSIST_INTERVAL (1 s) for compact SQLite storage. On turn end
                         // we ALWAYS flush both so TurnEnd reaches the frontend and DB
                         // before the session goes idle and before any turn-snapshot marker.
@@ -2313,11 +2314,11 @@ pub async fn stream_and_capture(
                         // never advances past unpersisted items still sitting in `buffer`.
                         let should_persist = is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL;
                         if should_persist || last_flush.elapsed() >= FLUSH_INTERVAL {
-                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                            emit_buffer(&app, &session_id, &mut buffer, &mut live);
                             last_flush = Instant::now();
                         }
                         if should_persist {
-                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            save_output(&session_id, &mut live, &db_tx);
                             last_persist = Instant::now();
                             report_ack(bytes_consumed, &mut approval_hold_offset);
                         }
@@ -2406,16 +2407,16 @@ pub async fn stream_and_capture(
                 if detached.load(Ordering::SeqCst) {
                     break;
                 }
-                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                emit_buffer(&app, &session_id, &mut buffer, &mut live);
                 last_flush = Instant::now();
             }
-            _ = &mut persist_deadline, if !persist_buffer.is_empty() => {
+            _ = &mut persist_deadline, if !live.is_empty() => {
                 if detached.load(Ordering::SeqCst) {
                     break;
                 }
-                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                emit_buffer(&app, &session_id, &mut buffer, &mut live);
                 last_flush = Instant::now();
-                flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                save_output(&session_id, &mut live, &db_tx);
                 last_persist = Instant::now();
                 report_ack(bytes_consumed, &mut approval_hold_offset);
             }
@@ -2423,11 +2424,11 @@ pub async fn stream_and_capture(
     }
 
     // When detached for a live update, leave any unflushed tail in `buffer` /
-    // `persist_buffer` unpersisted because its bytes (>= ack_offset) will be
+    // the rest unpersisted because its bytes (>= ack_offset) will be
     // replayed by the newly launched Verun process from the shim.
     if !detached.load(Ordering::SeqCst) {
-        emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
-        flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+        emit_buffer(&app, &session_id, &mut buffer, &mut live);
+        save_output(&session_id, &mut live, &db_tx);
         report_ack(bytes_consumed, &mut approval_hold_offset);
     }
     StreamResult { error: last_error }
@@ -2462,7 +2463,7 @@ pub async fn stream_and_capture_rpc(
     worktree_path: std::path::PathBuf,
 ) -> StreamResult {
     let mut buffer: Vec<OutputItem> = Vec::new();
-    let mut persist_buffer: Vec<OutputItem> = Vec::new();
+    let mut live = app.state::<LiveOutput>().writer(&session_id);
     let mut last_flush = Instant::now();
     let mut last_persist = Instant::now();
     let mut last_error: Option<String> = None;
@@ -2542,11 +2543,11 @@ pub async fn stream_and_capture_rpc(
                         }
                         let should_persist = is_turn_end || last_persist.elapsed() >= PERSIST_INTERVAL;
                         if should_persist || last_flush.elapsed() >= FLUSH_INTERVAL {
-                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                            emit_buffer(&app, &session_id, &mut buffer, &mut live);
                             last_flush = Instant::now();
                         }
                         if should_persist {
-                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            save_output(&session_id, &mut live, &db_tx);
                             last_persist = Instant::now();
                         }
 
@@ -2642,9 +2643,9 @@ pub async fn stream_and_capture_rpc(
                         // per-request data (e.g. permission option ids) here
                         // that the response encoder needs.
                         let responder_entry_input = entry.tool_input.clone();
-                        emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                        emit_buffer(&app, &session_id, &mut buffer, &mut live);
                         last_flush = Instant::now();
-                        flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                        save_output(&session_id, &mut live, &db_tx);
                         last_persist = Instant::now();
                         let _ = app.emit("tool-approval-request", ToolApprovalEvent {
                             request_id: request_id.clone(),
@@ -2714,9 +2715,9 @@ pub async fn stream_and_capture_rpc(
                                 }
                             }
                             push_coalesced(&mut buffer, item);
-                            emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                            emit_buffer(&app, &session_id, &mut buffer, &mut live);
                             last_flush = Instant::now();
-                            flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                            save_output(&session_id, &mut live, &db_tx);
                             last_persist = Instant::now();
                             let (status, error) = turn_end_session_status(&last_error);
                             let _ = db_tx
@@ -2760,20 +2761,20 @@ pub async fn stream_and_capture_rpc(
                 }
             }
             _ = &mut deadline, if !buffer.is_empty() => {
-                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+                emit_buffer(&app, &session_id, &mut buffer, &mut live);
                 last_flush = Instant::now();
             }
-            _ = &mut persist_deadline, if !persist_buffer.is_empty() => {
-                emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
+            _ = &mut persist_deadline, if !live.is_empty() => {
+                emit_buffer(&app, &session_id, &mut buffer, &mut live);
                 last_flush = Instant::now();
-                flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+                save_output(&session_id, &mut live, &db_tx);
                 last_persist = Instant::now();
             }
         }
     }
 
-    emit_buffer(&app, &session_id, &mut buffer, &mut persist_buffer);
-    flush_persist_buffer(&session_id, &mut persist_buffer, &db_tx);
+    emit_buffer(&app, &session_id, &mut buffer, &mut live);
+    save_output(&session_id, &mut live, &db_tx);
     StreamResult { error: last_error }
 }
 
@@ -3101,7 +3102,7 @@ fn watch_plan_exit_switch(
 /// transcript builder, the Codex live-plan buffer), so one merged item is
 /// equivalent to the tokens it replaces - but costs one event, one store
 /// push and one DB row per flush instead of one per token.
-fn push_coalesced(buffer: &mut Vec<OutputItem>, item: OutputItem) {
+pub(crate) fn push_coalesced(buffer: &mut Vec<OutputItem>, item: OutputItem) {
     match (buffer.last_mut(), item) {
         (Some(OutputItem::Text { text: acc }), OutputItem::Text { text })
         | (Some(OutputItem::Thinking { text: acc }), OutputItem::Thinking { text }) => {
@@ -3136,42 +3137,28 @@ fn push_coalesced(buffer: &mut Vec<OutputItem>, item: OutputItem) {
     }
 }
 
-/// Emit the queued items as one `session-output` event and fold them into the
-/// coalesced persistence buffer (flushed to SQLite on `PERSIST_INTERVAL`, turn
+/// Emit the queued items as one `session-output` event. They stay with `live`
+/// until they are saved (on `PERSIST_INTERVAL`, turn
 /// end, approval prompts, or stream exit).
 fn emit_buffer(
     app: &AppHandle,
     session_id: &str,
     buffer: &mut Vec<OutputItem>,
-    persist_buffer: &mut Vec<OutputItem>,
+    live: &mut LiveWriter,
 ) {
-    if buffer.is_empty() {
-        return;
-    }
-
-    let items = std::mem::take(buffer);
-    for item in &items {
-        push_coalesced(persist_buffer, item.clone());
-    }
-    let _ = app.emit(
-        "session-output",
-        SessionOutputEvent {
-            session_id: session_id.to_string(),
-            items,
-        },
-    );
+    live.emit(std::mem::take(buffer), |items| {
+        let _ = app.emit(
+            "session-output",
+            SessionOutputEvent {
+                session_id: session_id.to_string(),
+                items,
+            },
+        );
+    });
 }
 
-fn flush_persist_buffer(
-    session_id: &str,
-    persist_buffer: &mut Vec<OutputItem>,
-    db_tx: &DbWriteTx,
-) {
-    if persist_buffer.is_empty() {
-        return;
-    }
-    let items = std::mem::take(persist_buffer);
-    persist_items(db_tx, session_id, &items);
+fn save_output(session_id: &str, live: &mut LiveWriter, db_tx: &DbWriteTx) {
+    live.save(|items| persist_items(db_tx, session_id, &items));
 }
 
 fn persist_items(db_tx: &DbWriteTx, session_id: &str, items: &[OutputItem]) {

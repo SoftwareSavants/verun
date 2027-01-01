@@ -8,13 +8,15 @@
 //! for a link happens on the task that owns it, in the order frames are sent,
 //! because Noise nonces are strictly sequential.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::AppHandle;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tokio::time::{Interval, MissedTickBehavior};
+
+use crate::db::DbWrite;
 
 use super::bridge::{event_session_id, fanout_event, Bridge, BridgeEvent, OutputBatcher};
 use super::dispatch::{backfill_chunks_for_session, dispatch_call, BridgeDeps};
@@ -64,6 +66,7 @@ impl LinkContext {
         PhoneLink {
             id,
             events: self.bridge.subscribe(),
+            backlog: VecDeque::new(),
             ctx: self.clone(),
             sessions: PhoneSessions::new(),
             batcher: OutputBatcher::default(),
@@ -92,6 +95,11 @@ impl LinkContext {
 #[derive(Debug)]
 pub enum LinkWork {
     FlushOutput,
+    /// Point a phone's live updates at something else, or stop them.
+    Watch {
+        phone_id: String,
+        scope: Option<Scope>,
+    },
     Event(BridgeEvent),
     Result {
         phone_id: String,
@@ -123,6 +131,8 @@ pub struct PhoneLink {
     ctx: LinkContext,
     sessions: PhoneSessions,
     events: broadcast::Receiver<BridgeEvent>,
+    /// Comes before anything still in `events`.
+    backlog: VecDeque<LinkWork>,
     batcher: OutputBatcher,
     flush_tick: Interval,
     finished_tx: mpsc::Sender<LinkWork>,
@@ -149,6 +159,9 @@ impl PhoneLink {
     /// is shutting down. Cancel-safe: nothing is lost if it is dropped before
     /// it returns, so it can sit in a `select!` next to a socket read.
     pub async fn next_work(&mut self) -> Option<LinkWork> {
+        if let Some(work) = self.backlog.pop_front() {
+            return Some(work);
+        }
         loop {
             tokio::select! {
                 biased;
@@ -174,6 +187,7 @@ impl PhoneLink {
                 }
                 out
             }
+            LinkWork::Watch { phone_id, scope } => self.watch(phone_id, scope.as_ref()).await,
             LinkWork::Result { phone_id, frame } => {
                 self.send_frames(phone_id, std::slice::from_ref(frame)).await
             }
@@ -188,6 +202,61 @@ impl PhoneLink {
             }
             LinkWork::Event(event) => self.send_event(event).await,
         }
+    }
+
+    async fn watch(&mut self, phone_id: &str, scope: Option<&Scope>) -> Outgoing {
+        let Some(scope) = scope else {
+            self.ctx.subs.clear_on(self.id, phone_id);
+            return Outgoing::default();
+        };
+        let mut out = Outgoing::default();
+        if let Scope::Session(session_id) = scope {
+            // What is queued predates this subscription, so it belongs to
+            // whoever was already watching. What comes next has to wait for
+            // the backfill.
+            out = self.flush_output(session_id).await;
+            self.batcher.hold(session_id);
+        }
+        self.ctx.subs.set(self.id, phone_id, scope.clone());
+        out
+    }
+
+    /// Load what a session has shown so far. It ends exactly where the events
+    /// that follow the backlog begin, so the phone sees everything once.
+    fn load_backfill(&mut self, phone_id: String, session_id: String) {
+        let deps = &self.ctx.deps;
+        let (unsaved, last_line) = deps.live.snapshot(&session_id, || {
+            loop {
+                match self.events.try_recv() {
+                    Ok(event) => self.backlog.push_back(LinkWork::Event(event)),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+            let (reply, last_line) = oneshot::channel();
+            let mark = DbWrite::LastOutputLine {
+                session_id: session_id.clone(),
+                reply,
+            };
+            deps.db_tx.try_send(mark).ok().map(|()| last_line)
+        });
+        let pool = deps.pool.clone();
+        let finished = self.finished_tx.clone();
+        tokio::spawn(async move {
+            let last_line = match last_line {
+                Some(answer) => answer.await.ok(),
+                None => None,
+            };
+            let frames = backfill_chunks_for_session(&pool, &session_id, last_line, unsaved)
+                .await
+                .unwrap_or_default();
+            let backfill = LinkWork::Backfill {
+                phone_id,
+                session_id,
+                frames,
+            };
+            let _ = finished.send(backfill).await;
+        });
     }
 
     async fn send_event(&mut self, event: &BridgeEvent) -> Outgoing {
@@ -327,7 +396,6 @@ impl PhoneLink {
         phone_id: String,
         frame: Frame,
     ) -> Result<Vec<Vec<u8>>, LinkError> {
-        let mut answer = Vec::new();
         match frame {
             Frame::Subscribe {
                 kind,
@@ -336,31 +404,18 @@ impl PhoneLink {
             } => {
                 let scope = SubscriptionMap::from_subscribe(kind, task_id, session_id)
                     .map_err(|e| LinkError::FrameParse(e.to_string()))?;
-                let Scope::Session(session_id) = scope.clone() else {
-                    self.ctx.subs.set(self.id, phone_id, scope);
-                    return Ok(answer);
-                };
-                // What is queued predates this subscription, so it belongs to
-                // whoever was already watching. What comes next has to wait
-                // for the backfill.
-                answer = self.flush_output(&session_id).await.packets;
-                self.ctx.subs.set(self.id, phone_id.clone(), scope);
-                self.batcher.hold(&session_id);
-                let pool = self.ctx.deps.pool.clone();
-                let finished = self.finished_tx.clone();
-                tokio::spawn(async move {
-                    let frames = backfill_chunks_for_session(&pool, &session_id)
-                        .await
-                        .unwrap_or_default();
-                    let backfill = LinkWork::Backfill {
-                        phone_id,
-                        session_id,
-                        frames,
-                    };
-                    let _ = finished.send(backfill).await;
+                if let Scope::Session(session_id) = &scope {
+                    self.load_backfill(phone_id.clone(), session_id.clone());
+                }
+                self.backlog.push_back(LinkWork::Watch {
+                    phone_id,
+                    scope: Some(scope),
                 });
             }
-            Frame::Unsubscribe => self.ctx.subs.clear_on(self.id, &phone_id),
+            Frame::Unsubscribe => self.backlog.push_back(LinkWork::Watch {
+                phone_id,
+                scope: None,
+            }),
             Frame::Call {
                 call_id,
                 command,
@@ -384,7 +439,7 @@ impl PhoneLink {
             Frame::Result { .. } => return Err(LinkError::UnsupportedInbound("result")),
             Frame::Backfill { .. } => return Err(LinkError::UnsupportedInbound("backfill")),
         }
-        Ok(answer)
+        Ok(Vec::new())
     }
 
     async fn seal(&self, phone_id: &str, frame: &Frame) -> Option<Vec<u8>> {
@@ -677,6 +732,69 @@ mod tests {
         let frames = receive(&mut link, &mut phone, |f| !is_backfill(f)).await;
         assert!(is_backfill(&frames[0]));
         assert_eq!(texts(&frames), ["live"]);
+    }
+
+    /// Everything a phone that opens `session_id` has on screen in the end.
+    fn on_screen(frames: &[Frame]) -> String {
+        let mut screen = String::new();
+        for frame in frames {
+            let items = match frame {
+                Frame::Backfill { items, chunk_index, .. } => {
+                    if chunk_index.unwrap_or(0) == 0 {
+                        screen.clear();
+                    }
+                    items
+                }
+                Frame::Event { payload, .. } => &payload["items"],
+                _ => continue,
+            };
+            for item in items.as_array().into_iter().flatten() {
+                screen.push_str(item["text"].as_str().unwrap_or_default());
+            }
+        }
+        screen
+    }
+
+    #[tokio::test]
+    async fn a_session_opened_mid_reply_shows_every_word_once() {
+        let desktop = testing::desktop().await;
+        testing::seed_session(&desktop.deps.pool, "s1").await;
+        let mut writer = desktop.deps.live.writer("s1");
+        let bridge = desktop.bridge.tx.clone();
+        let mut say = |text: &str, save: bool| {
+            let item = crate::stream::OutputItem::Text { text: text.into() };
+            writer.emit(vec![item], |items| {
+                let items = items.iter().map(|i| serde_json::to_value(i).unwrap()).collect();
+                let _ = bridge.send(output("s1", items));
+            });
+            if save {
+                writer.save(|items| {
+                    let line = json!({ "type": "verun_items", "items": items }).to_string();
+                    let write = crate::db::DbWrite::InsertOutputLines {
+                        session_id: "s1".into(),
+                        lines: vec![(line, 1)],
+                    };
+                    assert!(desktop.deps.db_tx.try_send(write).is_ok());
+                });
+            }
+        };
+        let (mut link, mut phone) = connected(&desktop, LinkId::RELAY).await;
+        say("a", true);
+        say("b", false);
+
+        // The link has not got round to any of this when the phone opens it,
+        // and the rest is saved before the backfill is read.
+        let watch = phone.seal(&testing::watch_session("s1"));
+        assert!(link.on_inbound(&watch).await.unwrap().is_empty());
+        say("c", false);
+        say("d", true);
+        say("e", false);
+        desktop.bridge.tx.send(status("s1", "idle")).unwrap();
+        let frames = receive(&mut link, &mut phone, |f| {
+            matches!(f, Frame::Event { payload, .. } if payload["items"][0]["text"] == "c")
+        })
+        .await;
+        assert_eq!(on_screen(&frames), "abcde");
     }
 
     #[tokio::test]

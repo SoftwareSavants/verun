@@ -874,6 +874,12 @@ pub enum DbWrite {
     /// Barrier that resolves once all previously enqueued writes have been
     /// committed to SQLite (used before live-update restart).
     Flush(tokio::sync::oneshot::Sender<()>),
+    /// Answers with the session's newest output line (0 when it has none) once
+    /// everything queued before this is saved and before anything queued after.
+    LastOutputLine {
+        session_id: String,
+        reply: tokio::sync::oneshot::Sender<i64>,
+    },
 }
 
 pub type DbWriteTx = mpsc::Sender<DbWrite>;
@@ -1752,6 +1758,14 @@ pub(crate) async fn process_write(pool: &SqlitePool, write: DbWrite) -> Result<(
         }
         DbWrite::Flush(done) => {
             let _ = done.send(());
+        }
+        DbWrite::LastOutputLine { session_id, reply } => {
+            let last: Option<i64> =
+                sqlx::query_scalar("SELECT MAX(id) FROM output_lines WHERE session_id = ?")
+                    .bind(&session_id)
+                    .fetch_one(pool)
+                    .await?;
+            let _ = reply.send(last.unwrap_or(0));
         }
     }
     Ok(())

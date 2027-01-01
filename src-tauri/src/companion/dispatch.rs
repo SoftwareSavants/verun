@@ -18,7 +18,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::accounts::service::resolve_new_session_account;
 use crate::blob;
 use crate::db::{self, DbWriteTx};
+use crate::live_output::LiveOutput;
 use crate::pty::ActivePtyMap;
+use crate::stream::OutputItem;
 use crate::task::{
     self, ActiveMap, ApprovalResponse, HookPtyMap, PendingApprovalMeta, PendingApprovals,
     PendingControlResponses, SetupInProgress,
@@ -268,6 +270,7 @@ fn tasks_that_fit(ranked: &[RankedTask], max_bytes: usize) -> usize {
 pub struct BridgeDeps {
     pub pool: SqlitePool,
     pub db_tx: DbWriteTx,
+    pub live: LiveOutput,
     pub active: ActiveMap,
     pub pending_approvals: PendingApprovals,
     pub pending_approval_meta: PendingApprovalMeta,
@@ -1604,17 +1607,25 @@ pub fn build_newest_output_page(
 /// Build a fast, newest-first `Frame::Backfill` window (at most 45 rows / 80 KB)
 /// for `session_id` so sessions open immediately at the latest messages while
 /// supporting scroll-up pagination via `get_output_lines({ parsed: true, beforeId })`.
+///
+/// With `last_line`, what was saved after that line is left out. `unsaved` is
+/// what came after it and is not in the database at all.
 pub async fn backfill_chunks_for_session(
     pool: &SqlitePool,
     session_id: &str,
+    last_line: Option<i64>,
+    unsaved: Vec<OutputItem>,
 ) -> Result<Vec<Frame>, String> {
+    let before = last_line.map(|id| id + 1);
     let mut rows =
-        db::get_output_lines(pool, session_id, Some(INITIAL_BACKFILL_LINES + 1), None).await?;
+        db::get_output_lines(pool, session_id, Some(INITIAL_BACKFILL_LINES + 1), before).await?;
     let db_has_more = rows.len() as i64 > INITIAL_BACKFILL_LINES;
     if db_has_more {
         rows.remove(0);
     }
-    let page = build_newest_output_page(&rows, db_has_more, MAX_BACKFILL_TOTAL_BYTES);
+    let mut page = build_newest_output_page(&rows, db_has_more, MAX_BACKFILL_TOTAL_BYTES);
+    let unsaved = unsaved.iter().filter_map(|item| serde_json::to_value(item).ok());
+    page.items.extend(unsaved.filter_map(normalize_output_item));
     Ok(chunk_backfill_items_with_cursor(
         session_id,
         page.items,
@@ -1777,7 +1788,7 @@ mod tests {
     #[tokio::test]
     async fn backfill_empty_session_emits_single_done_chunk() {
         let p = pool().await;
-        let frames = backfill_chunks_for_session(&p, "missing").await.unwrap();
+        let frames = backfill_chunks_for_session(&p, "missing", None, Vec::new()).await.unwrap();
         assert_eq!(frames.len(), 1);
         match &frames[0] {
             Frame::Backfill {
@@ -2153,7 +2164,7 @@ mod tests {
                 .unwrap();
         }
 
-        let frames = backfill_chunks_for_session(&p, "s1").await.unwrap();
+        let frames = backfill_chunks_for_session(&p, "s1", None, Vec::new()).await.unwrap();
         let all_items: Vec<Value> = frames
             .iter()
             .flat_map(|f| match f {

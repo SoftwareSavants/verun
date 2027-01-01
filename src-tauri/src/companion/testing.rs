@@ -40,8 +40,9 @@ pub async fn pool() -> SqlitePool {
 
 pub fn deps(pool: SqlitePool) -> BridgeDeps {
     BridgeDeps {
+        db_tx: crate::db::spawn_write_queue(pool.clone()),
         pool,
-        db_tx: tokio::sync::mpsc::channel(16).0,
+        live: Default::default(),
         active: Default::default(),
         pending_approvals: Default::default(),
         pending_approval_meta: Default::default(),

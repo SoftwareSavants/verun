@@ -26,13 +26,14 @@ use dashmap::DashMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::accounts::env::pty_command_and_env;
 use crate::claude_home::{self, ClaudeHome};
 use crate::claude_transcript_tail::{spawn_transcript_tail_tracked, TranscriptTail};
 use crate::db::{self, DbWrite, DbWriteTx};
+use crate::live_output::LiveOutput;
 use crate::pty::{self, ActivePtyMap};
 use crate::stream::{self, OutputItem, SessionOutputEvent};
 
@@ -1143,6 +1144,7 @@ async fn run_tail_driver(
     mut rx: mpsc::UnboundedReceiver<OutputItem>,
 ) {
     let mut naming_started = false;
+    let mut live = app.state::<LiveOutput>().writer(&session_id);
     // Batch items that arrive in the same poll tick into a single emit+write
     // to cut down on event overhead and DB round-trips.
     loop {
@@ -1165,20 +1167,20 @@ async fn run_tail_driver(
         // The live event drops `UserAttachment` items so the raw base64
         // payload doesn't traverse IPC. The chat UI lazy-loads bytes through
         // the blob store off the persisted `verun_user_message` line.
-        let live = live_items_for_emit(&items);
-        if !live.is_empty() {
+        live.emit(live_items_for_emit(&items), |items| {
             let _ = app.emit(
                 "session-output",
                 SessionOutputEvent {
                     session_id: session_id.clone(),
-                    items: live,
+                    items,
                 },
             );
-        }
+        });
 
         let segments = partition_tail_batch(&items);
         let lines = build_persist_lines(&pool, &app_data_dir, segments).await;
         if lines.is_empty() {
+            live.save(drop);
             continue;
         }
         let now = std::time::SystemTime::now()
@@ -1186,6 +1188,7 @@ async fn run_tail_driver(
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let timestamped: Vec<(String, i64)> = lines.into_iter().map(|l| (l, now)).collect();
+        live.save(drop);
         let _ = db_tx.try_send(DbWrite::InsertOutputLines {
             session_id: session_id.clone(),
             lines: timestamped,
