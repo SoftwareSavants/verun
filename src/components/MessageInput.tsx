@@ -1,4 +1,4 @@
-import { Component, createMemo, createSignal, createEffect, on, Show, For, onMount, onCleanup } from 'solid-js'
+import { Component, createSignal, createEffect, on, Show, For, onMount, onCleanup } from 'solid-js'
 import { sendMessage, abortMessage, steerSession, clearOutputItems, appendLocalSystemMessage, renameSessionTitle, pendingApprovals, approveToolUse, denyToolUse, answerQuestion, respondToElicitation, sessionCosts, sessionTokens, outputItems, tryDrainSteps, sessionById, updateSessionModel, rateLimitFor, sendStep } from '../store/sessions'
 import { planModeForSession, setPlanModeForSession, thinkingModeForSession, setThinkingModeForSession, fastModeForSession, setFastModeForSession, planFilePathForSession, setPlanFilePathForSession, codexLivePlanForSession } from '../store/sessionContext'
 import { addToast, selectedTaskId, chatPrefillRequest, setChatPrefillRequest, showTaskBoard, showSettings, showArchived } from '../store/ui'
@@ -9,10 +9,9 @@ import { ModelSelector } from './ModelSelector'
 import { CommandPalette } from './CommandPalette'
 import { FileMention } from './FileMention'
 import { openFile } from '../store/editorView'
-import { renderMarkdown, handleMarkdownLinkClick, getWorktreePath } from '../lib/markdown'
 import { primeSkills, type Command, type SkillContext } from '../store/commands'
 import { projectById } from '../store/projects'
-import { ArrowUp, Square, X, Plus, ShieldAlert, HelpCircle, Shield, ShieldCheck, ListChecks, Brain, Minimize2, Maximize2, Loader2, Activity, ListPlus, Check } from 'lucide-solid'
+import { ArrowUp, Square, X, Plus, ShieldAlert, HelpCircle, Shield, ShieldCheck, ListChecks, Brain, Loader2, Activity, ListPlus, Check } from 'lucide-solid'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -31,7 +30,10 @@ import { openSideQuestion } from '../store/sideQuestion'
 import { serializeAttachments, deserializeAttachments, uploadAttachments } from '../lib/binary'
 import { clearDraft, loadDraftAttachments, loadDraftMessage, onDraftAppended, saveDraftAttachments, saveDraftMessage } from '../store/sessionDrafts'
 import { formatCost as fmtCost, formatTokens as fmtTokens, formatDurationShort } from '../lib/format'
-import { decidePlanAction } from '../lib/planAction'
+import { decidePlanAction, type PlanAction } from '../lib/planAction'
+import { planApproved, planDocKey, planEditsNote, planIsEdited, planNote, planReview, planSentBack, receivePlan } from '../store/planReview'
+import { clearMarkdownCommentsForDoc, formatMarkdownCommentsForChat, markdownCommentsForDoc } from '../store/markdownComments'
+import { PlanReview } from './PlanReview'
 import { isImagePath, mentionPathForFile } from '../lib/composerFiles'
 import { extractDroppedText, hasDraggedFiles, readDroppedTextFiles } from '../lib/composerDrop'
 import { formatMention } from '../lib/mentions'
@@ -76,20 +78,6 @@ async function fileToAttachmentRef(file: File): Promise<AttachmentRef | null> {
   } catch {
     return null
   }
-}
-
-const PLAN_EXPANDED_KEY = 'verun:planExpanded'
-
-function getPlanExpanded(): boolean {
-  const v = localStorage.getItem(PLAN_EXPANDED_KEY)
-  return v === null ? true : v === 'true'
-}
-
-const [planExpanded, _setPlanExpanded] = createSignal(getPlanExpanded())
-
-function setPlanExpanded(v: boolean) {
-  _setPlanExpanded(v)
-  localStorage.setItem(PLAN_EXPANDED_KEY, String(v))
 }
 
 // ---------------------------------------------------------------------------
@@ -662,60 +650,93 @@ export const MessageInput: Component<Props> = (props) => {
     }
   }
 
-  // Handles both live ExitPlanMode approval and persisted plan viewer
-  const handlePlanViewerAction = async (feedback: string) => {
-    const action = decidePlanAction({
-      sessionId: props.sessionId,
-      feedback,
-      approval: currentApproval(),
-      pending: planActionPending(),
-    })
-    if (action.kind === 'noop') return
+  /** The plan viewer's button: approves the plan, or sends it back when there are
+   *  comments or a note. Both stay until they went out. */
+  const submitPlan = async () => {
+    const sid = props.sessionId
+    const shown = planContent()
+    if (!sid || !shown || shown.streaming || planActionPending()) return
+    const approval = currentApproval()
+    const taskId = planTaskId()
+    const docKey = planDocKey(sid)
+    const comments = markdownCommentsForDoc(taskId, docKey)
+    const note = planNote(sid).trim()
+    const asksForChanges = comments.length > 0 || !!note
+    const edited = planIsEdited(sid) ? planReview(sid)!.edited : undefined
+    const model = currentModel()
+
     setPlanActionPending(true)
     try {
-      switch (action.kind) {
-        case 'deny':
-          setPlanChanges('')
-          setPlanFilePathForSession(action.sessionId, null)
-          // Forward the feedback as the tool-deny message so Claude sees it as
-          // the reason and continues the same turn. No separate sendMessage.
-          await denyToolUse(action.requestId, action.sessionId, action.message)
-          break
-        case 'sendFeedback': {
-          const planPath = planFilePathForSession(action.sessionId)
-          setPlanChanges('')
-          setPlanFilePathForSession(action.sessionId, null)
-          // false: the session's account stopped the send and sendMessage said
-          // why. The plan and the changes asked for stay as they were.
-          if (!await sendMessage(action.sessionId, action.message, undefined, currentModel(), true)) {
-            setPlanFilePathForSession(action.sessionId, planPath)
-            setPlanChanges(action.message)
-            setPlanActionPending(false)
-          }
-          break
-        }
-        case 'approve':
-          setPlanMode(false)
-          setPlanFilePathForSession(action.sessionId, null)
-          await approveToolUse(action.requestId, action.sessionId)
-          break
-        case 'sendImplementation': {
-          const planPath = planFilePathForSession(action.sessionId)
-          const wasPlanMode = planMode()
-          setPlanMode(false)
-          setPlanFilePathForSession(action.sessionId, null)
-          if (!await sendMessage(action.sessionId, 'The plan is approved. Please implement it now.', undefined, currentModel(), false)) {
-            setPlanFilePathForSession(action.sessionId, planPath)
-            setPlanModeForSession(action.sessionId, wasPlanMode)
-            setPlanActionPending(false)
-          }
-          break
+      let file = shown.filePath
+      if (edited !== undefined && file) {
+        try {
+          await ipc.writePlanFile(sid, file, edited)
+        } catch (e) {
+          console.error('Could not save the edited plan:', e)
+          file = null // the agent gets the text instead
         }
       }
+      const edits = planEditsNote(planReview(sid), file)
+      const action = decidePlanAction({
+        sessionId: sid,
+        feedback: asksForChanges
+          ? formatMarkdownCommentsForChat(comments, { extraNote: [note, edits].filter(Boolean).join('\n\n') })
+          : '',
+        approval,
+        pending: false,
+      })
+      if (!await runPlanAction(action, { edited, edits, model, input: approval?.toolInput })) return
+      if (asksForChanges) planSentBack(sid)
+      else planApproved(sid)
+      clearMarkdownCommentsForDoc(taskId, docKey)
     } catch (error) {
       setPlanActionPending(false)
       throw error
     }
+  }
+
+  /** False when the session's account stopped the send and sendMessage said why:
+   *  the plan is then still waiting, as it was. */
+  const runPlanAction = async (
+    action: PlanAction,
+    plan: { edited?: string; edits: string; model?: string; input?: Record<string, unknown> },
+  ): Promise<boolean> => {
+    if (action.kind === 'noop') return false
+    const sid = action.sessionId
+    const planPath = planFilePathForSession(sid)
+    const wasPlanMode = planModeForSession(sid)
+    setPlanFilePathForSession(sid, null)
+    if (action.kind === 'approve' || action.kind === 'sendImplementation') setPlanModeForSession(sid, false)
+
+    let sent = true
+    switch (action.kind) {
+      case 'deny':
+        // Forward the feedback as the tool-deny message so Claude sees it as
+        // the reason and continues the same turn. No separate sendMessage.
+        await denyToolUse(action.requestId, sid, action.message)
+        break
+      case 'approve':
+        await approveToolUse(action.requestId, sid, plan.edited === undefined
+          ? undefined
+          : { ...plan.input, plan: plan.edited })
+        break
+      case 'sendFeedback':
+        sent = await sendMessage(sid, action.message, undefined, plan.model, true)
+        break
+      case 'sendImplementation':
+        sent = await sendMessage(
+          sid,
+          ['The plan is approved. Please implement it now.', plan.edits].filter(Boolean).join(' '),
+          undefined, plan.model, false,
+        )
+        break
+    }
+    if (!sent) {
+      setPlanFilePathForSession(sid, planPath)
+      setPlanModeForSession(sid, wasPlanMode)
+      setPlanActionPending(false)
+    }
+    return sent
   }
 
   const handlePlanFeedback = async () => {
@@ -765,8 +786,16 @@ export const MessageInput: Component<Props> = (props) => {
 
   const isExitPlanMode = () => currentApproval()?.toolName === 'ExitPlanMode'
   const isElicitation = () => currentApproval()?.toolName === ELICITATION_TOOL_NAME
-  const [planFileContent, setPlanFileContent] = createSignal<string | null>(null)
-  const [planFilePathSignal, setPlanFilePathSignal] = createSignal<string | null>(null)
+  // Tagged with its session, so switching never shows one session's plan as another's.
+  const [loadedPlan, setLoadedPlan] = createSignal<{ sessionId: string; plan: string; filePath: string | null } | null>(null)
+  const planFileContent = () => {
+    const loaded = loadedPlan()
+    return loaded && loaded.sessionId === props.sessionId ? loaded : null
+  }
+  const planTaskId = () => {
+    const sid = props.sessionId
+    return (sid && sessionById(sid)?.taskId) || selectedTaskId() || ''
+  }
 
   const codexLivePlanText = () => {
     const sid = props.sessionId
@@ -785,64 +814,52 @@ export const MessageInput: Component<Props> = (props) => {
     if (props.isRunning) return false
     // No live approval — show viewer when plan file is pending and content is loaded
     const sid = props.sessionId
-    if (sid && planFilePathForSession(sid) && planFileContent()) return true
+    if (sid && planFilePathForSession(sid) && planFileContent()?.plan) return true
     return false
   }
 
   // Load plan file content — from live approval or persisted path
+  let planLoad = 0
   createEffect(on(
     () => {
       const sid = props.sessionId
       return [isExitPlanMode(), sid, sid ? planFilePathForSession(sid) : null] as const
     },
-    async ([isExit, sid]) => {
-      // From live ExitPlanMode approval
-      if (isExit) {
-        const approval = currentApproval()
-        if (!approval) return
-        const inlinePlan = approval.toolInput.plan as string | undefined
-        const filePath = approval.toolInput.planFilePath as string | undefined
+    async ([isExit, sid, persistedPath]) => {
+      const load = ++planLoad
+      const approval = isExit ? currentApproval() : null
+      let filePath = persistedPath
+      if (approval) {
+        filePath = (approval.toolInput.planFilePath as string | undefined) || null
         if (filePath && !planActionPending()) setPlanFilePathForSession(approval.sessionId, filePath)
-        setPlanFilePathSignal(filePath || null)
+        const inlinePlan = approval.toolInput.plan as string | undefined
         if (inlinePlan) {
-          setPlanFileContent(inlinePlan)
-        } else if (filePath) {
-          try {
-            const content = await invoke<string>('read_text_file', { path: filePath })
-            setPlanFileContent(content)
-          } catch {
-            setPlanFileContent('*Could not read plan file.*')
-          }
-        }
-        return
-      }
-      // From persisted plan file path
-      if (sid) {
-        const filePath = planFilePathForSession(sid)
-        if (filePath) {
-          setPlanFilePathSignal(filePath)
-          try {
-            const content = await invoke<string>('read_text_file', { path: filePath })
-            setPlanFileContent(content)
-          } catch {
-            setPlanFileContent(`*Plan file not found:* \`${filePath}\``)
-          }
+          setLoadedPlan({ sessionId: approval.sessionId, plan: inlinePlan, filePath })
+          receivePlan(approval.sessionId, inlinePlan)
           return
         }
       }
-      setPlanFileContent(null)
-      setPlanFilePathSignal(null)
+      if (!sid || !filePath) {
+        setLoadedPlan(null)
+        return
+      }
+      const content = await invoke<string>('read_text_file', { path: filePath }).catch(() => null)
+      if (load !== planLoad) return
+      setLoadedPlan({
+        sessionId: sid,
+        plan: content ?? `*Plan file not found:* \`${filePath}\``,
+        filePath,
+      })
+      if (content) receivePlan(sid, content)
     }
   ))
 
   const planContent = () => {
     const live = codexLivePlanText()
     if (live) return { plan: live, filePath: null as string | null, streaming: true }
-    const content = planFileContent()
-    if (!content) return null
-    return { plan: content, filePath: planFilePathSignal(), streaming: false }
+    const loaded = planFileContent()
+    return loaded?.plan ? { plan: loaded.plan, filePath: loaded.filePath, streaming: false } : null
   }
-  const [planChanges, setPlanChanges] = createSignal('')
 
   createEffect(on(() => currentApproval()?.requestId, (requestId) => {
     if (requestId) setPlanActionPending(false)
@@ -1922,15 +1939,6 @@ export const MessageInput: Component<Props> = (props) => {
   let trustBtnRef: HTMLButtonElement | undefined
   const [trustPos, setTrustPos] = createSignal<{ x: number; y: number } | undefined>()
 
-  const planHtml = createMemo(() => {
-    const p = planContent()
-    if (!p) return ''
-    return renderMarkdown(p.plan, {
-      worktreePath: getWorktreePath(selectedTaskId() ?? undefined),
-      cache: !p.streaming,
-    })
-  })
-
   return (
     <div
       ref={composerRoot}
@@ -2107,114 +2115,18 @@ export const MessageInput: Component<Props> = (props) => {
         }}
       </Show>
 
-      {/* Backdrop for plan viewer */}
-      <Show when={showPlanViewer() && planContent()}>
-        <div
-          class="absolute inset-0 bg-black/60 z-40"
-          style={{
-            opacity: planExpanded() ? 1 : 0,
-            'pointer-events': planExpanded() ? 'auto' : 'none',
-            transition: 'opacity 150ms cubic-bezier(0.4, 0, 0.2, 1)',
-          }}
-        />
-      </Show>
-
       {/* Plan viewer — live ExitPlanMode approval or persisted plan file */}
       <Show when={showPlanViewer() && planContent()}>
         {(plan) => (
-          <div
-            class="bg-surface-0 flex flex-col overflow-hidden absolute bottom-0 z-50"
-            style={{
-              left: planExpanded() ? '0' : '16px',
-              right: planExpanded() ? '0' : '16px',
-              'max-height': planExpanded() ? '100%' : '50vh',
-              'border-radius': planExpanded() ? '0' : '12px 12px 0 0',
-              'box-shadow': planExpanded() ? 'none' : 'inset 0 0 0 1px rgb(var(--outline-rgb) / 0.08)',
-              transition: 'left 150ms cubic-bezier(0.4, 0, 0.2, 1), right 150ms cubic-bezier(0.4, 0, 0.2, 1), max-height 150ms cubic-bezier(0.4, 0, 0.2, 1), border-radius 150ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1)',
-            }}
-          >
-            {/* Header */}
-            <div class="flex items-center justify-between gap-2 px-4 py-3 border-b-1 border-b-solid border-b-border shrink-0">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="text-sm font-medium text-text-primary">Plan Review</span>
-                <Show when={plan().filePath}>
-                  {(fp) => {
-                    const tid = selectedTaskId()
-                    const task = tid ? taskById(tid) : undefined
-                    const rel = () => {
-                      if (!task?.worktreePath) return null
-                      const wt = task.worktreePath.endsWith('/') ? task.worktreePath : task.worktreePath + '/'
-                      return fp().startsWith(wt) ? fp().slice(wt.length) : null
-                    }
-                    return (
-                      <Show
-                        when={rel()}
-                        fallback={<span class="text-[10px] text-text-dim font-mono truncate max-w-60">{fp()}</span>}
-                      >
-                        {(r) => (
-                          <button
-                            class="text-[10px] text-text-dim font-mono truncate max-w-60 hover:text-text-secondary"
-                            onClick={() => tid && openFile(tid, r(), r().split('/').pop() ?? r())}
-                          >
-                            {r()}
-                          </button>
-                        )}
-                      </Show>
-                    )
-                  }}
-                </Show>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <button
-                  class="p-1.5 rounded-md text-text-dim hover:text-text-secondary hover:bg-surface-2 transition-colors"
-                  onClick={() => setPlanExpanded(!planExpanded())}
-                  title={planExpanded() ? 'Collapse' : 'Expand'}
-                >
-                  {planExpanded() ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-                </button>
-              </div>
-            </div>
-
-            {/* Plan content */}
-            <div class="flex-1 overflow-auto px-6 py-4 select-text cursor-text min-w-0">
-              <div
-                class="prose-verun text-sm text-text-secondary leading-relaxed break-words [overflow-wrap:anywhere] min-w-0 max-w-full"
-                onClick={(e) => handleMarkdownLinkClick(e, selectedTaskId() ?? undefined)}
-                innerHTML={planHtml()}
-              />
-            </div>
-
-            {/* Footer actions */}
-            <div class="flex items-center gap-3 px-4 py-3 border-t-1 border-t-solid border-t-border shrink-0 min-w-0">
-              <input
-                class="flex-1 min-w-0 bg-surface-1 border border-border rounded-lg px-3 py-2 text-sm text-text-primary outline-none placeholder-text-dim focus:border-border-active transition-colors disabled:opacity-60"
-                style={{ outline: 'none' }}
-                placeholder={plan().streaming ? 'Plan is still streaming...' : 'Request changes...'}
-                value={planChanges()}
-                onInput={(e) => setPlanChanges(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !planActionPending() && !plan().streaming) {
-                    e.preventDefault()
-                    handlePlanViewerAction(planChanges().trim())
-                  }
-                }}
-                disabled={planActionPending() || plan().streaming}
-              />
-              <button
-                class={clsx(
-                  'px-4 py-2 rounded-lg text-sm font-medium transition-colors shrink-0',
-                  (planActionPending() || plan().streaming) && 'opacity-60 cursor-not-allowed',
-                  planChanges().trim()
-                    ? 'bg-amber-500/15 text-amber-400 hover:bg-amber-500/25'
-                    : 'bg-status-running/15 text-status-running hover:bg-status-running/25'
-                )}
-                disabled={planActionPending() || plan().streaming}
-                onClick={() => handlePlanViewerAction(planChanges().trim())}
-              >
-                {plan().streaming ? 'Streaming...' : planActionPending() ? 'Working...' : planChanges().trim() ? 'Send' : 'Approve'} <span class="text-text-dim ml-1">(Enter)</span>
-              </button>
-            </div>
-          </div>
+          <PlanReview
+            taskId={planTaskId()}
+            sessionId={props.sessionId!}
+            plan={plan().plan}
+            filePath={plan().filePath}
+            streaming={plan().streaming}
+            pending={planActionPending()}
+            onSubmit={() => void submitPlan()}
+          />
         )}
       </Show>
 

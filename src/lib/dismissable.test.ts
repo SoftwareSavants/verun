@@ -1,6 +1,6 @@
 import { describe, test, expect, vi, afterEach } from 'vitest'
 import { createRoot, createSignal } from 'solid-js'
-import { useDismissable } from './dismissable'
+import { registerDismissable, useDismissable } from './dismissable'
 
 // Settings closes on Escape. An overlay opened in it has to be what Escape closes.
 function press(key: string) {
@@ -103,6 +103,24 @@ describe('useDismissable', () => {
     press('Escape')
     expect(closeSecond).toHaveBeenCalledOnce()
     expect(closeFirst).not.toHaveBeenCalled()
+  })
+
+  test('an Escape the top overlay keeps goes to what is inside it, and closes nothing', () => {
+    const handler = behind()
+    const closeBelow = vi.fn()
+    const close = vi.fn()
+    overlay(closeBelow)
+    let keeps = true
+    disposers.push(registerDismissable(close, () => keeps))
+
+    const kept = press('Escape')
+    expect(kept.defaultPrevented).toBe(false)
+    expect(handler).toHaveBeenCalledOnce()
+
+    keeps = false
+    press('Escape')
+    expect(close).toHaveBeenCalledOnce()
+    expect(closeBelow).not.toHaveBeenCalled()
   })
 
   test('ignores Escape during IME composition', () => {

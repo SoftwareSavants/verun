@@ -2,7 +2,9 @@
 // row: "Working for 2m · 8 steps" while it runs, "Worked for 4m 12s · 11 steps"
 // once it's done. A finished turn folds to that row above its final reply; the
 // running one stays open, grouping older runs of steps behind their latest
-// three. Subagents, work still going on and failures nothing fixed never fold
+// three. An agent that picks up again on its own, when a subagent finishes, gets
+// a row for that work too, below the reply it already gave: replies, and longer
+// messages on the way, never fold away. Subagents, work still going on and failures nothing fixed never fold
 // away, and search unfolds everything.
 import { summarizeSteps } from './steps'
 
@@ -18,6 +20,12 @@ export interface FoldBlock {
   tool?: string
   input?: string
   result?: { isError: boolean }
+  /** assistant: what it says. */
+  text?: string
+  /** The last block before the agent ended its turn. */
+  turnEnded?: { at?: number }
+  /** The first block after the agent picked up again without a prompt, and the background tasks that set it off. */
+  resumed?: { at?: number; after: string[] }
   /** The agent's id for a tool call: unlike an index, it holds when older pages load. */
   toolUseId?: string
 }
@@ -32,6 +40,8 @@ export type FoldRow =
     /** Failures nothing later fixed; what failed and then passed on a later attempt; work still going on. */
     failed: number; retried: string[]; running: number
     edits: number; durationMs?: number; reply?: number
+    /** Background tasks whose end set this work off. */
+    after?: string[]
   }
   | { kind: 'group'; key: string; open: boolean; label: string; size: number; failed: number }
 
@@ -124,41 +134,57 @@ function retriedFailures(blocks: readonly FoldBlock[], work: readonly number[]):
   return out
 }
 
+/** Text that is a message to you, not a remark on the way ("Now checking the tests."). */
+const MESSAGE_LENGTH = 320
+function isMessage(b: FoldBlock): boolean {
+  const text = b.type === 'assistant' ? b.text?.trim() : undefined
+  return !!text && (text.length > MESSAGE_LENGTH || text.includes('\n'))
+}
+
+/** One stretch of work, from a prompt or from where the agent picked up again, to its end. */
+interface Turn {
+  /** The blocks after the prompt: `from` up to, not including, `end`. */
+  from: number
+  end: number
+  key: string
+  running: boolean
+  startedAt?: number
+  endedAt?: number
+  after?: string[]
+}
+
 /** The turn's row and which of its work stays in view, for a turn running or done. */
-function planTurn(blocks: readonly FoldBlock[], start: number, end: number, running: boolean, plan: Directive[], o: FoldPlanOptions) {
+function planTurn(blocks: readonly FoldBlock[], turn: Turn, plan: Directive[], o: FoldPlanOptions) {
+  const { from, end, key, running, startedAt, endedAt } = turn
   // The reply is text with no steps after it. A turn stopped mid-work has none:
   // its last narration folds with the rest.
   let reply = -1
   if (!running) {
-    for (let i = end - 1; i > start; i--) {
+    for (let i = end - 1; i >= from; i--) {
       if (blocks[i].type === 'assistant') { reply = i; break }
       if (STEP.has(blocks[i].type) || blocks[i].type === 'agent') break
     }
   }
   const work: number[] = []
-  for (let i = start + 1; i < end; i++) if (i !== reply && WORK.has(blocks[i].type)) work.push(i)
+  for (let i = from; i < end; i++) if (i !== reply && WORK.has(blocks[i].type)) work.push(i)
   const at = (i: number) => blocks[i]
   const state = (i: number) => o.stateOf(at(i), i)
   const retried = retriedFailures(blocks, work)
   const unfixed = (i: number) => at(i).type === 'tool' && !!at(i).result?.isError && !retried.has(i)
-  // In view whatever the fold: work still going on, failures, and (once done) subagents.
-  const kept = (i: number) => state(i) !== undefined || (!running && (at(i).type === 'agent' || unfixed(i)))
+  // In view whatever the fold: messages, work still going on, failures, and (once done) subagents.
+  const kept = (i: number) => isMessage(at(i)) || state(i) !== undefined || (!running && (at(i).type === 'agent' || unfixed(i)))
   const folded = work.filter(i => !kept(i))
   if (folded.length === 0 && !running) return
   if (work.length === 0) return
-  const head = blocks[start]
-  // Stable across rebuilds and older pages loading: when it was sent, else its first tool call.
-  const firstCall = work.map(i => at(i).toolUseId).find(Boolean)
-  const key = `turn:${head.at ?? firstCall ?? start}`
   const open = o.isOpen(key) ?? running
-  const fromHead = head.at !== undefined && head.endedAt !== undefined ? head.endedAt - head.at : undefined
-  const durationMs = (reply >= 0 ? at(reply).durationMs : undefined) ?? fromHead
+  const elapsed = startedAt !== undefined && endedAt !== undefined ? endedAt - startedAt : undefined
+  const durationMs = (reply >= 0 ? at(reply).durationMs : undefined) ?? elapsed
   const row: FoldRow = {
     kind: 'turn',
     key,
     open,
     live: running,
-    ...(running && head.at !== undefined ? { startedAt: head.at } : {}),
+    ...(running && startedAt !== undefined ? { startedAt } : {}),
     steps: work.filter(i => at(i).type === 'tool').length,
     agents: work.filter(i => at(i).type === 'agent').length,
     failed: work.filter(i => unfixed(i) || state(i) === 'failed').length,
@@ -167,20 +193,21 @@ function planTurn(blocks: readonly FoldBlock[], start: number, end: number, runn
     edits: work.filter(i => at(i).type === 'tool' && EDIT_TOOLS.has(at(i).tool ?? '')).length,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(reply >= 0 ? { reply } : {}),
+    ...(turn.after?.length ? { after: turn.after } : {}),
   }
   const foldedSet = new Set(folded)
   // Text with more work after it was said on the way. The running turn's
   // latest text may still be its reply.
-  const narration = (i: number) => at(i).type === 'assistant' && (!running || work.some(j => j > i && at(j).type !== 'assistant'))
+  const narration = (i: number) => at(i).type === 'assistant' && !isMessage(at(i)) && (!running || work.some(j => j > i && at(j).type !== 'assistant'))
   for (const i of work) plan[i] = { hidden: !open && foldedSet.has(i), ...(narration(i) ? { narration: true } : {}) }
   plan[work[0]] = { ...plan[work[0]], row }
   if (reply >= 0) plan[reply] = { hidden: false, replyMetaInRow: true }
-  if (running && open) groupOlderSteps(blocks, start, end, plan, o)
+  if (running && open) groupOlderSteps(blocks, from, end, plan, o)
 }
 
-function groupOlderSteps(blocks: readonly FoldBlock[], start: number, end: number, plan: Directive[], o: FoldPlanOptions) {
+function groupOlderSteps(blocks: readonly FoldBlock[], from: number, end: number, plan: Directive[], o: FoldPlanOptions) {
   const steps: number[] = []
-  for (let i = start + 1; i < end; i++) if (STEP.has(blocks[i].type)) steps.push(i)
+  for (let i = from; i < end; i++) if (STEP.has(blocks[i].type)) steps.push(i)
   const tail = new Set(steps.slice(-(o.tail ?? 3)))
   let run: number[] = []
   const close = () => {
@@ -195,12 +222,39 @@ function groupOlderSteps(blocks: readonly FoldBlock[], start: number, end: numbe
     }
     run = []
   }
-  for (let i = start + 1; i < end; i++) {
+  for (let i = from; i < end; i++) {
     const b = blocks[i]
     if (STEP.has(b.type) && !tail.has(i) && o.stateOf(b, i) === undefined) run.push(i)
     else close()
   }
   close()
+}
+
+/** The turn a prompt started, and each one the agent then began on its own. */
+function turnsFrom(blocks: readonly FoldBlock[], start: number, end: number, live: boolean): Turn[] {
+  const head = blocks[start]
+  const inside = blocks.slice(start + 1, end)
+  // Stable across rebuilds and older pages loading: when it was sent, else its first tool call.
+  const key = `turn:${head.at ?? inside.find(b => b.toolUseId)?.toolUseId ?? start}`
+  const froms = [start + 1]
+  inside.forEach((b, i) => { if (b.resumed && i > 0) froms.push(start + 1 + i) })
+  return froms.map((from, n) => {
+    const last = n === froms.length - 1
+    const to = last ? end : froms[n + 1]
+    // The prompt itself carries the mark when its turn ended without any output.
+    const mark = blocks.slice(n === 0 ? start : from, to).find(b => b.turnEnded)?.turnEnded
+    const resumed = n === 0 ? undefined : blocks[from].resumed
+    const headEnd = froms.length === 1 ? head.endedAt : undefined
+    return {
+      from,
+      end: to,
+      key: n === 0 ? key : `${key}/${n}`,
+      running: last && live && !mark && headEnd === undefined,
+      startedAt: n === 0 ? head.at : resumed?.at,
+      endedAt: mark?.at ?? headEnd,
+      after: resumed?.after,
+    }
+  })
 }
 
 export function planFolds(blocks: readonly FoldBlock[], o: FoldPlanOptions): Directive[] {
@@ -210,8 +264,7 @@ export function planFolds(blocks: readonly FoldBlock[], o: FoldPlanOptions): Dir
   blocks.forEach((b, i) => { if (b.type === 'user' || b.type === 'wakeup') starts.push(i) })
   starts.forEach((start, t) => {
     const end = starts[t + 1] ?? blocks.length
-    const running = t === starts.length - 1 && o.live && blocks[start].endedAt === undefined
-    planTurn(blocks, start, end, running, plan, o)
+    for (const turn of turnsFrom(blocks, start, end, t === starts.length - 1 && o.live)) planTurn(blocks, turn, plan, o)
   })
   return plan
 }

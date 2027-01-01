@@ -72,7 +72,7 @@ export const CompanionSettings: Component = () => {
             </Show>
           </div>
           <div class="text-xs text-text-dim mt-0.5">
-            Connect to the Verun mobile app through an end-to-end encrypted relay
+            Connect to the Verun mobile app over your local network or a relay, end-to-end encrypted
           </div>
         </div>
         <Toggle checked={status()?.enabled ?? false} onChange={toggleEnabled} />

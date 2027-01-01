@@ -26,3 +26,9 @@ test('a turn whose subagents still run counts them, and says what still runs', (
   const t = text(row({ steps: 0, edits: 0, agents: 3, running: 1 }))
   expect(t).toBe('Worked for 2m 5s  ·  3 agents  ·  1 still running')
 })
+
+test('work the agent picked up on its own says what it followed', () => {
+  expect(text(row({ edits: 0, after: ['Duo check'] }))).toBe('Worked for 2m 5s  ·  5 steps  ·  after "Duo check" finished')
+  cleanup()
+  expect(text(row({ edits: 0, after: ['a', 'b'] }))).toContain('after 2 background tasks finished')
+})

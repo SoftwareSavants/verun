@@ -7,6 +7,7 @@ use crate::accounts::service::resolve_new_session_account;
 use crate::accounts::AccountSelection;
 use crate::claude_home::{self, ClaudeHome};
 use crate::claude_terminal::{self, ClaudeTerminalMap, OpenClaudeTerminalResult};
+use crate::companion::relay::RelayClient;
 use crate::db::{self, DbWriteTx, OutputLine, Project, Session, Step, Task};
 use crate::file_search::{SearchMap, SearchOpts};
 use crate::git_ops;
@@ -1061,6 +1062,7 @@ pub async fn prewarm_session(
     pending_ctrl: State<'_, PendingControlResponses>,
     session_id: String,
 ) -> Result<(), String> {
+    let _session = task::lock_session(&session_id).await;
     let session = match db::get_session(pool.inner(), &session_id).await? {
         Some(s) => s,
         None => return Ok(()), // session closed or gone
@@ -3848,6 +3850,59 @@ pub async fn write_text_file(
         .map_err(|e| format!("Failed to write {relative_path}: {e}"))
 }
 
+/// Save a session's plan after the user edited it in the plan review. Agents
+/// keep plans in Claude's home or in the worktree, and nothing else may be
+/// written through here.
+#[tauri::command]
+pub async fn write_plan_file(
+    pool: State<'_, SqlitePool>,
+    session_id: String,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    let session = db::get_session(pool.inner(), &session_id)
+        .await?
+        .ok_or_else(|| format!("Session {session_id} not found"))?;
+    let task = db::get_task(pool.inner(), &session.task_id)
+        .await?
+        .ok_or_else(|| format!("Task {} not found", session.task_id))?;
+    let mut dirs = vec![std::path::PathBuf::from(task.worktree_path)];
+    if let Ok(home) =
+        crate::claude_home::for_account(pool.inner(), session.account_id.as_deref()).await
+    {
+        dirs.push(home.root().join("plans"));
+    }
+    flatten_join(
+        tokio::task::spawn_blocking(move || {
+            let file = validate_plan_write_path(std::path::Path::new(&path), &dirs)?;
+            std::fs::write(&file, content).map_err(|e| format!("Failed to write {path}: {e}"))
+        })
+        .await,
+    )
+}
+
+/// The real path of an existing markdown file inside one of `dirs`.
+fn validate_plan_write_path(
+    path: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let file = std::fs::canonicalize(path)
+        .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))?;
+    let is_markdown = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown"));
+    let is_inside = dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .any(|dir| file.starts_with(dir));
+    if is_markdown && is_inside {
+        Ok(file)
+    } else {
+        Err(format!("{} is not a plan file", path.display()))
+    }
+}
+
 #[tauri::command]
 pub async fn watch_worktree(
     pool: State<'_, SqlitePool>,
@@ -4687,17 +4742,6 @@ pub struct CompanionIdentityStatus {
     pub signing_pk_b64: String,
 }
 
-fn relay_client_from_keys(
-    relay_url: String,
-    keys: &crate::companion::keys::CompanionKeys,
-) -> crate::companion::relay::RelayClient {
-    let creds = crate::companion::relay::RelayCreds {
-        device_id: keys.device_id.clone(),
-        signing_sk: keys.ed_secret,
-    };
-    crate::companion::relay::RelayClient::new(relay_url, creds)
-}
-
 #[tauri::command]
 pub async fn companion_start_pairing(
     state: State<'_, crate::companion::CompanionState>,
@@ -4705,7 +4749,7 @@ pub async fn companion_start_pairing(
     let (raw_code, display_code, commit_b64) = crate::companion::pair::generate_pairing_code();
     let relay_url = state.relay_url.read().await.clone();
     let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url.clone(), &keys);
+    let client = RelayClient::for_keys(relay_url.clone(), &keys);
 
     // Ensure our Ed25519 identity is registered on the relay before calling
     // X-Verun-Auth signed `/pair/init` (idempotent).
@@ -4774,7 +4818,7 @@ pub async fn companion_poll_pairing(
 ) -> Result<Option<crate::companion::paired::PairedDevice>, String> {
     let relay_url = state.relay_url.read().await.clone();
     let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &keys);
+    let client = RelayClient::for_keys(relay_url, &keys);
 
     let fetch = client
         .pair_fetch(&pair_session_id)
@@ -4849,22 +4893,7 @@ pub async fn companion_revoke_device(
     pool: State<'_, SqlitePool>,
     id: String,
 ) -> Result<(), String> {
-    // Evict live Noise session + subscription immediately.
-    {
-        let slot = state.runtime.lock().await;
-        if let Some(rt) = slot.as_ref() {
-            rt.evict_peer(&id);
-        }
-    }
-    // Best-effort relay-side revocation so pair_edges is removed in D1.
-    let relay_url = state.relay_url.read().await.clone();
-    let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &keys);
-    let _ = client.revoke_pair(&id).await;
-
-    crate::companion::paired::revoke(&pool, &id, task::epoch_ms())
-        .await
-        .map_err(|e| e.to_string())?;
+    state.revoke_device(&pool, &id).await?;
     crate::companion::events::emit(&app).await;
     Ok(())
 }
@@ -4909,7 +4938,7 @@ pub async fn companion_set_enabled(
             *slot = crate::companion::runtime::start(&app, state.inner()).await;
         }
     } else if let Some(rt) = slot.take() {
-        rt.shutdown();
+        rt.shutdown().await;
         state.status.write().await.connected = false;
     }
     drop(slot);
@@ -4939,7 +4968,7 @@ pub async fn companion_register_identity(
     use base64::Engine;
     let relay_url = state.relay_url.read().await.clone();
     let keys = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &keys);
+    let client = RelayClient::for_keys(relay_url, &keys);
     let res = crate::companion::identity::register(&client, &keys, None)
         .await
         .map_err(|e| e.to_string())?;
@@ -4959,7 +4988,7 @@ pub async fn companion_rotate_identity(
     use base64::Engine;
     let relay_url = state.relay_url.read().await.clone();
     let current = state.keys.read().await.clone();
-    let client = relay_client_from_keys(relay_url, &current);
+    let client = RelayClient::for_keys(relay_url, &current);
     let new_keys = crate::companion::identity::rotate(&client, &pool, &current).await?;
     let signing_pk_b64 = B64.encode(new_keys.ed_public);
     *state.keys.write().await = new_keys;
@@ -5519,5 +5548,48 @@ mod finder_tests {
                 ("explorer", vec!["/tmp/repo/src".into()])
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_file_tests {
+    use super::validate_plan_write_path;
+
+    #[test]
+    fn allows_markdown_files_inside_claude_plans_or_account_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let app_data = dir.path().join("appdata");
+        let claude_plans = home.join(".claude").join("plans");
+        let account_plans = app_data.join("accounts").join("acc-1").join("plans");
+        std::fs::create_dir_all(&claude_plans).unwrap();
+        std::fs::create_dir_all(&account_plans).unwrap();
+
+        let p1 = claude_plans.join("my-plan.md");
+        std::fs::write(&p1, "# plan").unwrap();
+        assert_eq!(
+            validate_plan_write_path(&p1, &[claude_plans.clone(), account_plans.clone()]).unwrap(),
+            std::fs::canonicalize(&p1).unwrap()
+        );
+
+        let p2 = account_plans.join("other-plan.markdown");
+        std::fs::write(&p2, "# plan").unwrap();
+        assert!(
+            validate_plan_write_path(&p2, &[claude_plans.clone(), account_plans.clone()]).is_ok()
+        );
+
+        // Rejects non-markdown file inside plans dir
+        let bad_ext = claude_plans.join("evil.sh");
+        std::fs::write(&bad_ext, "echo hi").unwrap();
+        assert!(validate_plan_write_path(&bad_ext, &[claude_plans.clone()]).is_err());
+
+        // Rejects path traversal escaping plans dir
+        let outside = home.join("secret.md");
+        std::fs::write(&outside, "secret").unwrap();
+        let traversal = claude_plans.join("..").join("..").join("secret.md");
+        assert!(validate_plan_write_path(&traversal, &[claude_plans.clone()]).is_err());
+
+        // Rejects unrelated directory
+        assert!(validate_plan_write_path(&outside, &[claude_plans]).is_err());
     }
 }

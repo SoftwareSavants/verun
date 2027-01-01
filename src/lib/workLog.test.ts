@@ -156,3 +156,60 @@ describe('the running turn', () => {
     expect(rows(plan)).toMatchObject([{ kind: 'turn', live: false }])
   })
 })
+
+describe('a turn the agent picks up again on its own', () => {
+  const ended = (b: FoldBlock, at?: number): FoldBlock => ({ ...b, turnEnded: { at } })
+  const resumed = (b: FoldBlock, at?: number, after?: string): FoldBlock => ({ ...b, resumed: { at, after: after ? [after] : [] } })
+  // 0 user, 1 step, 2 reply | 3 narration, 4 step, 5 reply | 6 step
+  const blocks: FoldBlock[] = [
+    user(1_000, 90_000), done('Read', 't0'), ended(say(true, 9_000), 10_000),
+    resumed(say(), 60_000, 'Duo check'), done('Read', 't1'), ended(say(true), 90_000),
+    resumed(done('Bash', 't2'), 95_000, 'Build'),
+  ]
+
+  test('every reply stays in view, with the work after it under a row of its own', () => {
+    const plan = planFolds(blocks, opts())
+    expect(hidden(plan)).toEqual([1, 3, 4, 6])
+    for (const i of [2, 5]) expect(plan[i].narration).toBeFalsy()
+    expect(rows(plan)).toMatchObject([
+      { at: 1, key: 'turn:1000', steps: 1, durationMs: 9_000, reply: 2 },
+      { at: 3, key: 'turn:1000/1', steps: 1, durationMs: 30_000, reply: 5, after: ['Duo check'] },
+      { at: 6, key: 'turn:1000/2', steps: 1, after: ['Build'] },
+    ])
+  })
+
+  test('only what it is doing now is live; what was done before stays folded', () => {
+    const plan = planFolds(blocks, opts({ live: true }))
+    expect(hidden(plan)).toEqual([1, 3, 4])
+    expect(rows(plan)).toMatchObject([{ live: false }, { live: false }, { at: 6, live: true, open: true, startedAt: 95_000 }])
+  })
+
+  test('each row opens by itself', () => {
+    expect(hidden(planFolds(blocks, opts({ isOpen: k => k === 'turn:1000/1' || undefined })))).toEqual([1, 6])
+  })
+})
+
+describe('a real message in the middle of the work', () => {
+  const text = (t: string): FoldBlock => ({ type: 'assistant', text: t })
+  const between = (t: string, o: Partial<FoldPlanOptions> = {}) =>
+    planFolds([user(1, 9), done('Read', 't0'), text(t), done('Read', 't1'), say(true)], opts(o))
+
+  test.each([
+    ['paragraphs', 'The code is fixed.\n\nCustomers keep their gifts.'],
+    ['a list', 'Two things:\n- one\n- two'],
+    ['a long one', 'word '.repeat(80)],
+  ])('%s: never folds and is not quieter', (_, t) => {
+    const plan = between(t)
+    expect(hidden(plan)).toEqual([1, 3])
+    expect(plan[2].narration).toBeFalsy()
+  })
+
+  test('a remark on the way folds', () => {
+    expect(hidden(between("Now I'm checking the tests.\n"))).toEqual([1, 2, 3])
+  })
+
+  test('it also stays when the running turn is folded', () => {
+    const blocks = [user(1), done('Read', 't0'), text('a\n\nb'), done('Read', 't1')]
+    expect(hidden(planFolds(blocks, opts({ live: true, isOpen: k => k === 'turn:1' ? false : undefined })))).toEqual([1, 3])
+  })
+})

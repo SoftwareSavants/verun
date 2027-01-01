@@ -89,6 +89,12 @@ export const StepLine: Component<{ kind: StepIconKind; parts: StepPart[]; runnin
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
+/** What set off work nobody prompted. */
+function followed(after: string[] | undefined): string {
+  if (!after?.length) return ''
+  return `after ${after.length === 1 ? `"${after[0]}"` : `${after.length} background tasks`} finished`
+}
+
 const SEP = '  ·  '
 
 /** The ticking "Working for" of a running turn; the clock only runs while one is on screen. */
@@ -118,6 +124,7 @@ export const TurnFoldRow: Component<{ row: Extract<FoldRow, { kind: 'turn' }>; t
           props.row.steps > 0 ? plural(props.row.steps, 'step', 'steps') : '',
           props.row.agents > 0 ? plural(props.row.agents, 'agent', 'agents') : '',
           props.row.edits > 0 ? plural(props.row.edits, 'edit', 'edits') : '',
+          followed(props.row.after),
         ].filter(Boolean).map(s => `${SEP}${s}`).join('')}</span>
         {/* Outcomes carry an icon as well as a color. */}
         <Show when={props.row.running > 0 && !props.row.live}>

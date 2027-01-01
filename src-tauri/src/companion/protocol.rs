@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhoneCommand {
+    Bootstrap,
     ListProjects,
     ListTasks,
     ListSessions,
@@ -104,6 +105,18 @@ pub enum EventKind {
     ToolApprovalRequest,
     RateLimitInfo,
     PolicyAutoApproved,
+}
+
+/// What the desktop tells a phone about itself while they shake hands, inside
+/// the encrypted answer. Phones from before this existed never look at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopHello {
+    pub v: u32,
+    /// Commands an older desktop drops without answering. A phone looks for
+    /// them here first instead of waiting on a reply that never comes.
+    pub caps: Vec<PhoneCommand>,
+    /// `ws://` addresses that reach this desktop without the relay.
+    pub lan: Vec<String>,
 }
 
 #[cfg(test)]

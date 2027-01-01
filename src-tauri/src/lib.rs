@@ -24,6 +24,8 @@ mod handoff;
 mod ipc;
 mod keep_awake;
 mod logfile;
+mod line_reader;
+mod live_output;
 mod lsp;
 mod markdown_skills;
 #[cfg(unix)]
@@ -96,6 +98,7 @@ pub fn run() {
         .manage(keep_awake::KeepAwake::default())
         .manage(transcript_source::SourceRegistry::default())
         .manage(ipc::new_agent_cache())
+        .manage(live_output::LiveOutput::default())
         .manage(task::new_active_map())
         .manage(task::new_pending_approvals())
         .manage(task::new_pending_approval_meta())
@@ -409,6 +412,13 @@ pub fn run() {
                                     reattached_session_ids.push(sid);
                                 }
                             }
+                            // A slow one still reattaches: dropping the set would abort
+                            // it, and lose a session whose process is running.
+                            join_set.detach_all();
+                            let (active_c, sdir_c) = (active.clone(), sdir.clone());
+                            tauri::async_runtime::spawn(async move {
+                                task::retire_stray_helpers(&active_c, &sdir_c).await;
+                            });
                         }
                     }
                     let db_tx = recovery_app.state::<db::DbWriteTx>().inner().clone();
@@ -787,6 +797,7 @@ pub fn run() {
             ipc::read_worktree_file,
             ipc::resolve_worktree_file_path,
             ipc::write_text_file,
+            ipc::write_plan_file,
             ipc::watch_worktree,
             ipc::unwatch_worktree,
             // LSP

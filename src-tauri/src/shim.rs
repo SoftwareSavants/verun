@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -381,13 +382,13 @@ async fn write_raw_frame<W: AsyncWrite + Unpin>(
     if total_len > MAX_FRAME_LEN {
         return Err(std::io::Error::other("frame exceeds max size"));
     }
-    let mut hdr = [0u8; 5];
-    hdr[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
-    hdr[4] = tag;
-    w.write_all(&hdr).await?;
-    if !payload.is_empty() {
-        w.write_all(payload).await?;
-    }
+    // One write per frame: helpers started before 0.25.4 drop the connection
+    // when a frame reaches them in parts.
+    let mut frame = Vec::with_capacity(4 + total_len);
+    frame.extend_from_slice(&(total_len as u32).to_be_bytes());
+    frame.push(tag);
+    frame.extend_from_slice(payload);
+    w.write_all(&frame).await?;
     w.flush().await
 }
 
@@ -653,11 +654,34 @@ struct ServerShared {
     exit_delivered: bool,
 }
 
-struct SocketCleanup(PathBuf);
+/// Removes the helper's socket when it ends, unless a newer helper has bound
+/// its own at the same path since.
+struct SocketCleanup {
+    path: PathBuf,
+    id: Option<SocketId>,
+}
+
+impl SocketCleanup {
+    fn new(path: PathBuf) -> Self {
+        let id = socket_id(&path);
+        Self { path, id }
+    }
+}
+
 impl Drop for SocketCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if socket_id(&self.path) == self.id {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+/// Which socket file is at a path: inode and ctime, as inodes are reused.
+type SocketId = (u64, i64, i64);
+
+fn socket_id(path: &Path) -> Option<SocketId> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
 
 /// Entrypoint invoked by `src/bin/verun_shim.rs`.
@@ -687,7 +711,7 @@ pub async fn run_server(spec: ShimSpec) -> Result<(), String> {
     let listener = UnixListener::bind(&spec.socket_path)
         .map_err(|e| format!("failed to bind {}: {e}", spec.socket_path.display()))?;
     let _ = std::fs::set_permissions(&spec.socket_path, std::fs::Permissions::from_mode(0o600));
-    let _cleanup = SocketCleanup(spec.socket_path.clone());
+    let _cleanup = SocketCleanup::new(spec.socket_path.clone());
 
     let (is_pty, init_rows, init_cols, ring_cap) = match &spec.kind {
         ShimSpawnKind::Pty { rows, cols, .. } => (true, *rows, *cols, PTY_RING_CAP),
@@ -743,7 +767,7 @@ pub async fn run_server(spec: ShimSpec) -> Result<(), String> {
                 s.exited && s.exit_delivered && s.subscriber.is_none()
             };
             if done || tokio::time::Instant::now() >= deadline {
-                exit_watch_shutdown.notify_waiters();
+                exit_watch_shutdown.notify_one();
                 break;
             }
         }
@@ -902,7 +926,7 @@ fn spawn_child_for_shim(
                         let _ = tx.send(LiveEvent::Exited { code });
                     }
                 }
-                exit_notify_reader.notify_waiters();
+                exit_notify_reader.notify_one();
             });
 
             Ok(SpawnedChildControl {
@@ -1014,7 +1038,7 @@ fn spawn_child_for_shim(
                         let _ = tx.send(LiveEvent::Exited { code });
                     }
                 }
-                exit_notify_out.notify_waiters();
+                exit_notify_out.notify_one();
             });
 
             Ok(SpawnedChildControl {
@@ -1110,7 +1134,17 @@ async fn handle_client(
         shared.lock().unwrap().exit_delivered = true;
     }
 
-    // Forward live events & process client commands concurrently.
+    // Forward live events & process client commands concurrently. Commands are
+    // read in their own task: `read_client_msg` loses the bytes it has read when
+    // `select!` drops it, and the connection with them.
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    let cmd_reader = tokio::spawn(async move {
+        while let Ok(Some(msg)) = read_client_msg(&mut rx).await {
+            if cmd_tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
     let mut sent_exited = hello.exited;
     loop {
         tokio::select! {
@@ -1151,15 +1185,15 @@ async fn handle_client(
                     }
                 }
             }
-            cmd = read_client_msg(&mut rx) => {
+            cmd = cmd_rx.recv() => {
                 match cmd {
-                    Ok(Some(ClientMsg::Stdin(data))) => {
+                    Some(ClientMsg::Stdin(data)) => {
                         let _ = write_tx.send(ChildWriteCmd::Data(data));
                     }
-                    Ok(Some(ClientMsg::CloseStdin)) => {
+                    Some(ClientMsg::CloseStdin) => {
                         let _ = write_tx.send(ChildWriteCmd::Close);
                     }
-                    Ok(Some(ClientMsg::Resize { rows, cols })) => {
+                    Some(ClientMsg::Resize { rows, cols }) => {
                         if is_pty {
                             if let Some(m) = &pty_master {
                                 if let Ok(master) = m.lock() {
@@ -1176,39 +1210,40 @@ async fn handle_client(
                             s.cols = cols;
                         }
                     }
-                    Ok(Some(ClientMsg::Ack { offset })) => {
+                    Some(ClientMsg::Ack { offset }) => {
                         let mut s = shared.lock().unwrap();
                         if offset > s.ack_offset {
                             s.ack_offset = offset;
                         }
                     }
-                    Ok(Some(ClientMsg::Signal(sig))) => {
+                    Some(ClientMsg::Signal(sig)) => {
                         if child_pid > 0 {
                             unsafe {
                                 libc::kill(child_pid as i32, sig);
                             }
                         }
                     }
-                    Ok(Some(ClientMsg::Detach { ack_offset })) => {
+                    Some(ClientMsg::Detach { ack_offset }) => {
                         if let Some(off) = ack_offset {
                             shared.lock().unwrap().ack_offset = off;
                         }
                         let _ = write_server_msg(&mut tx, &ServerMsg::Detached).await;
                         break;
                     }
-                    Ok(Some(ClientMsg::Shutdown)) => {
+                    Some(ClientMsg::Shutdown) => {
                         let _ = write_tx.send(ChildWriteCmd::Close);
                         (kill_fn)();
-                        shutdown_notify.notify_waiters();
+                        shutdown_notify.notify_one();
                         break;
                     }
-                    Ok(Some(ClientMsg::Attach { .. })) => {}
-                    Ok(None) | Err(_) => break,
+                    Some(ClientMsg::Attach { .. }) => {}
+                    None => break,
                 }
             }
         }
     }
 
+    cmd_reader.abort();
     clear_subscriber(&shared, &live_tx);
     // If child already exited and we delivered the exit status, trigger clean shim exit.
     let should_exit = {
@@ -1216,7 +1251,7 @@ async fn handle_client(
         s.exited && s.exit_delivered && s.subscriber.is_none()
     };
     if should_exit {
-        shutdown_notify.notify_waiters();
+        shutdown_notify.notify_one();
     }
 }
 
@@ -1251,6 +1286,7 @@ struct ClientCore {
     exit_notify: Arc<Notify>,
     size: Arc<StdMutex<(u16, u16)>>,
     socket_path: PathBuf,
+    socket_id: Option<SocketId>,
 }
 
 impl ClientCore {
@@ -1299,6 +1335,75 @@ impl ClientCore {
     }
 }
 
+/// Ends every helper running under one of `ids` in `dir`, and its process,
+/// except the one whose process is given. A session has one helper: a second
+/// one is out of reach, since its socket was replaced, yet its agent still
+/// works on the same transcript and worktree. Returns how many were ended.
+pub async fn retire_helpers(dir: &Path, ids: Vec<(String, Option<u32>)>) -> usize {
+    let specs: Vec<(PathBuf, Option<u32>)> = ids
+        .into_iter()
+        .map(|(id, keep)| (spec_path_for(dir, &id), keep))
+        .collect();
+    tokio::task::spawn_blocking(move || retire_helpers_blocking(&specs))
+        .await
+        .unwrap_or(0)
+}
+
+fn retire_helpers_blocking(specs: &[(PathBuf, Option<u32>)]) -> usize {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    if specs.is_empty() {
+        return 0;
+    }
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new().with_cmd(UpdateKind::Always),
+    );
+    let mut helpers = Vec::new();
+    let mut children = Vec::new();
+    for (pid, process) in sys.processes() {
+        let spec = process
+            .cmd()
+            .windows(2)
+            .find(|args| args[0] == "--spec")
+            .and_then(|args| specs.iter().find(|(path, _)| args[1] == *path.as_os_str()));
+        let Some((path, keep)) = spec else { continue };
+        let own: Vec<u32> = sys
+            .processes()
+            .iter()
+            .filter(|(_, p)| p.parent() == Some(*pid))
+            .map(|(p, _)| p.as_u32())
+            .collect();
+        if keep.is_some_and(|k| own.contains(&k)) {
+            continue;
+        }
+        eprintln!("[verun][shim] retiring stray helper {pid} ({})", path.display());
+        helpers.push(pid.as_u32());
+        children.extend(own);
+    }
+    if helpers.is_empty() {
+        return 0;
+    }
+    let signal = |pid: u32, sig: i32| unsafe { libc::kill(pid as i32, sig) };
+    // The agent first, so it can save its transcript.
+    for &pid in &children {
+        signal(pid, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while children.iter().any(|&pid| signal(pid, 0) == 0) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for &pid in children.iter().chain(&helpers) {
+        signal(pid, libc::SIGKILL);
+    }
+    helpers.len()
+}
+
+fn spec_path_for(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.spec.json"))
+}
+
 /// Spawn a detached `verun-shim` sidecar for `spec` and wait until its socket
 /// accepts our initial connection.
 ///
@@ -1313,7 +1418,7 @@ pub async fn spawn_detached_shim(
     spec: &ShimSpec,
 ) -> Result<(), String> {
     ensure_shim_dir(dir).map_err(|e| format!("Failed to prepare shim dir: {e}"))?;
-    let spec_path = dir.join(format!("{id}.spec.json"));
+    let spec_path = spec_path_for(dir, id);
     let spec_bytes = serde_json::to_vec(spec).map_err(|e| format!("Spec encode: {e}"))?;
     std::fs::write(&spec_path, spec_bytes).map_err(|e| format!("Spec write: {e}"))?;
     let _ = std::fs::set_permissions(&spec_path, std::fs::Permissions::from_mode(0o600));
@@ -1395,134 +1500,217 @@ struct ConnectedShim {
     stderr_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
-async fn connect_shim(
+const GREETING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connects to a helper, attaches from `from_offset` and reads its greeting.
+/// `tries` covers a socket file that appears just before `listen()`.
+async fn open_connection(
     socket_path: &Path,
     from_offset: Option<u64>,
-) -> Result<ConnectedShim, String> {
-    // Brief connect retry in case the socket file appeared just before listen().
-    let mut last_err = None;
-    let mut stream_opt = None;
-    for _ in 0..50 {
+    tries: u32,
+) -> Result<(OwnedReadHalf, OwnedWriteHalf, HelloInfo), String> {
+    let mut attempt = 1;
+    let stream = loop {
         match UnixStream::connect(socket_path).await {
-            Ok(s) => {
-                stream_opt = Some(s);
-                break;
+            Ok(s) => break s,
+            Err(e) if attempt >= tries => {
+                return Err(format!(
+                    "Failed to connect to shim {}: {e}",
+                    socket_path.display()
+                ));
             }
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
-    }
-    let stream = stream_opt.ok_or_else(|| {
-        format!(
-            "Failed to connect to shim {}: {}",
-            socket_path.display(),
-            last_err.map(|e| e.to_string()).unwrap_or_default()
-        )
-    })?;
-
+        attempt += 1;
+    };
     let (mut rx, mut tx) = stream.into_split();
     write_client_msg(&mut tx, &ClientMsg::Attach { from_offset })
         .await
         .map_err(|e| format!("Shim attach write failed: {e}"))?;
+    match tokio::time::timeout(GREETING_TIMEOUT, read_server_msg(&mut rx)).await {
+        Ok(Ok(Some(ServerMsg::Hello(hello)))) => Ok((rx, tx, hello)),
+        Ok(Ok(Some(ServerMsg::SpawnError(msg)))) => Err(msg),
+        Ok(Ok(other)) => Err(format!("Unexpected shim greeting: {other:?}")),
+        Ok(Err(e)) => Err(format!("Shim attach read failed: {e}")),
+        Err(_) => Err("The shim did not answer".to_string()),
+    }
+}
 
-    let hello = match read_server_msg(&mut rx).await {
-        Ok(Some(ServerMsg::Hello(h))) => h,
-        Ok(Some(ServerMsg::SpawnError(msg))) => return Err(msg),
-        Ok(other) => return Err(format!("Unexpected shim greeting: {other:?}")),
-        Err(e) => return Err(format!("Shim attach read failed: {e}")),
-    };
+async fn connect_shim(
+    socket_path: &Path,
+    from_offset: Option<u64>,
+) -> Result<ConnectedShim, String> {
+    let (rx, tx, hello) = open_connection(socket_path, from_offset, 50).await?;
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<DriverCmd>();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DriverCmd>();
     let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
     let (stderr_tx, stderr_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let detached = Arc::new(AtomicBool::new(false));
-    let exit_code = Arc::new(StdMutex::new(if hello.exited {
-        Some(hello.exit_code)
-    } else {
-        None
-    }));
-    let exit_notify = Arc::new(Notify::new());
-    if hello.exited {
-        exit_notify.notify_waiters();
-    }
-    let detach_tx: Arc<StdMutex<Option<oneshot::Sender<()>>>> = Arc::new(StdMutex::new(None));
-    let size = Arc::new(StdMutex::new((hello.rows, hello.cols)));
-
-    // Writer driver task
-    let detach_slot_w = Arc::clone(&detach_tx);
-    tokio::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
-            match cmd {
-                DriverCmd::Msg(msg) => {
-                    let is_shutdown = matches!(msg, ClientMsg::Shutdown);
-                    if write_client_msg(&mut tx, &msg).await.is_err() {
-                        break;
-                    }
-                    if is_shutdown {
-                        break;
-                    }
-                }
-                DriverCmd::Detach { ack_offset, done } => {
-                    *detach_slot_w.lock().unwrap() = Some(done);
-                    let _ = write_client_msg(&mut tx, &ClientMsg::Detach { ack_offset }).await;
-                    break;
-                }
-            }
-        }
-    });
-
-    // Reader driver task
-    let exit_code_r = Arc::clone(&exit_code);
-    let exit_notify_r = Arc::clone(&exit_notify);
-    let detach_slot_r = Arc::clone(&detach_tx);
-    tokio::spawn(async move {
-        while let Ok(Some(msg)) = read_server_msg(&mut rx).await {
-            match msg {
-                ServerMsg::Stdout { offset, data } => {
-                    if stdout_tx.send((offset, data)).is_err() {
-                        break;
-                    }
-                }
-                ServerMsg::Stderr { data } => {
-                    let _ = stderr_tx.send(data);
-                }
-                ServerMsg::Exited { code } => {
-                    *exit_code_r.lock().unwrap() = Some(code);
-                    exit_notify_r.notify_waiters();
-                    break;
-                }
-                ServerMsg::Detached => {
-                    if let Some(tx) = detach_slot_r.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    break;
-                }
-                ServerMsg::Hello(_) | ServerMsg::SpawnError(_) => {}
-            }
-        }
-        // Unblock any waiter if the socket dropped unexpectedly.
-        if let Some(tx) = detach_slot_r.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-        exit_notify_r.notify_waiters();
-    });
+    let core = ClientCore {
+        pid: hello.pid,
+        cmd_tx,
+        detached: Arc::new(AtomicBool::new(false)),
+        exit_code: Arc::new(StdMutex::new(hello.exited.then_some(hello.exit_code))),
+        exit_notify: Arc::new(Notify::new()),
+        size: Arc::new(StdMutex::new((hello.rows, hello.cols))),
+        socket_path: socket_path.to_path_buf(),
+        socket_id: socket_id(socket_path),
+    };
+    let driver = ConnectionDriver {
+        socket_path: core.socket_path.clone(),
+        pid: core.pid,
+        cmd_rx,
+        unsent: None,
+        next_offset: from_offset.unwrap_or(hello.ack_offset),
+        stdout_tx,
+        stderr_tx,
+        detached: Arc::clone(&core.detached),
+        exit_code: Arc::clone(&core.exit_code),
+        exit_notify: Arc::clone(&core.exit_notify),
+    };
+    tokio::spawn(driver.run(rx, tx));
 
     Ok(ConnectedShim {
-        core: ClientCore {
-            pid: hello.pid,
-            cmd_tx,
-            detached,
-            exit_code,
-            exit_notify,
-            size,
-            socket_path: socket_path.to_path_buf(),
-        },
+        core,
         hello,
         stdout_rx,
         stderr_rx,
     })
+}
+
+enum ConnectionEnd {
+    /// The process ended, the client detached, or nobody uses the handles.
+    Finished,
+    /// The connection ended by itself. The process may still be running.
+    Dropped,
+}
+
+/// Connections shorter than this are retried ever more slowly, up to one try
+/// per `SHORT_CONNECTION`. There is no limit: a helper that answers for the
+/// same process has it running, so giving up would lose a live session.
+const SHORT_CONNECTION: Duration = Duration::from_secs(1);
+
+/// Owns the client's side of a helper for as long as its process runs. Helpers
+/// outlive app updates, so an old one that drops its connection has to be
+/// survived: the driver reconnects, takes the output up from the first byte it
+/// has not received, and sends what it could not send. The output channel
+/// closes only once the exit is known, so "no more output" always means "the
+/// process is gone".
+struct ConnectionDriver {
+    socket_path: PathBuf,
+    pid: u32,
+    cmd_rx: mpsc::UnboundedReceiver<DriverCmd>,
+    /// Taken from `cmd_rx` and not yet fully written. A `Detach` or `Shutdown`
+    /// stays here until the helper has acted on it.
+    unsent: Option<DriverCmd>,
+    next_offset: u64,
+    stdout_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    stderr_tx: mpsc::UnboundedSender<Vec<u8>>,
+    detached: Arc<AtomicBool>,
+    exit_code: Arc<StdMutex<Option<Option<i32>>>>,
+    exit_notify: Arc<Notify>,
+}
+
+impl ConnectionDriver {
+    async fn run(mut self, mut rx: OwnedReadHalf, mut tx: OwnedWriteHalf) {
+        let mut short_connections = 0;
+        loop {
+            let started = tokio::time::Instant::now();
+            if let ConnectionEnd::Finished = self.serve(rx, tx).await {
+                break;
+            }
+            short_connections = if started.elapsed() < SHORT_CONNECTION {
+                short_connections + 1
+            } else {
+                0
+            };
+            let pause = Duration::from_millis(20) * short_connections;
+            tokio::time::sleep(pause.min(SHORT_CONNECTION)).await;
+            match self.reconnect().await {
+                Some(halves) => (rx, tx) = halves,
+                None => break,
+            }
+        }
+        if !self.detached.load(Ordering::SeqCst) {
+            // Gone without a word: unknown exit code, but an exit all the same.
+            self.exit_code.lock().unwrap().get_or_insert(None);
+        }
+        if let Some(DriverCmd::Detach { done, .. }) = self.unsent.take() {
+            let _ = done.send(());
+        }
+        self.exit_notify.notify_waiters();
+    }
+
+    async fn reconnect(&self) -> Option<(OwnedReadHalf, OwnedWriteHalf)> {
+        match open_connection(&self.socket_path, Some(self.next_offset), 5).await {
+            Ok((rx, tx, hello)) if hello.pid == self.pid => {
+                eprintln!("[verun][shim] pid {}: reconnected", self.pid);
+                Some((rx, tx))
+            }
+            _ => None,
+        }
+    }
+
+    async fn serve(&mut self, mut rx: OwnedReadHalf, mut tx: OwnedWriteHalf) -> ConnectionEnd {
+        let Self {
+            cmd_rx,
+            unsent,
+            next_offset,
+            stdout_tx,
+            stderr_tx,
+            exit_code,
+            ..
+        } = self;
+        // Returns once every handle is dropped. After a failed write or a final
+        // command, the reader decides how the connection ends.
+        let write = async {
+            loop {
+                if unsent.is_none() {
+                    *unsent = cmd_rx.recv().await;
+                }
+                let (sent, last) = match &*unsent {
+                    None => return,
+                    Some(DriverCmd::Msg(msg)) => (
+                        write_client_msg(&mut tx, msg).await,
+                        matches!(msg, ClientMsg::Shutdown),
+                    ),
+                    Some(DriverCmd::Detach { ack_offset, .. }) => {
+                        let ack_offset = *ack_offset;
+                        let msg = ClientMsg::Detach { ack_offset };
+                        (write_client_msg(&mut tx, &msg).await, true)
+                    }
+                };
+                if sent.is_err() || last {
+                    std::future::pending::<()>().await;
+                }
+                *unsent = None;
+            }
+        };
+        // A closed output channel is no reason to stop: the exit still matters.
+        let read = async {
+            loop {
+                match read_server_msg(&mut rx).await {
+                    Ok(Some(ServerMsg::Stdout { offset, data })) => {
+                        *next_offset = offset + data.len() as u64;
+                        let _ = stdout_tx.send((offset, data));
+                    }
+                    Ok(Some(ServerMsg::Stderr { data })) => {
+                        let _ = stderr_tx.send(data);
+                    }
+                    Ok(Some(ServerMsg::Exited { code })) => {
+                        *exit_code.lock().unwrap() = Some(code);
+                        return ConnectionEnd::Finished;
+                    }
+                    Ok(Some(ServerMsg::Detached)) => return ConnectionEnd::Finished,
+                    Ok(Some(ServerMsg::Hello(_) | ServerMsg::SpawnError(_))) => {}
+                    Ok(None) | Err(_) => return ConnectionEnd::Dropped,
+                }
+            }
+        };
+        tokio::select! {
+            end = read => end,
+            _ = write => ConnectionEnd::Finished,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,10 +1732,12 @@ impl ShimProcess {
 
     pub async fn wait(&self) -> Option<i32> {
         loop {
+            // Made before the check, so an exit in between still wakes it.
+            let notified = self.core.exit_notify.notified();
             if let Some(code) = *self.core.exit_code.lock().unwrap() {
                 return code;
             }
-            self.core.exit_notify.notified().await;
+            notified.await;
             if let Some(code) = *self.core.exit_code.lock().unwrap() {
                 return code;
             }
@@ -1575,6 +1765,13 @@ impl ShimProcess {
 
     pub fn socket_path(&self) -> &Path {
         &self.core.socket_path
+    }
+
+    /// Whether a newer helper has taken this one's socket path. The files kept
+    /// under the session's id are the newer one's then.
+    pub fn is_replaced(&self) -> bool {
+        let current = socket_id(&self.core.socket_path);
+        current.is_some() && current != self.core.socket_id
     }
 }
 
@@ -1719,7 +1916,8 @@ pub struct ShimPipeBundle {
     pub hello: HelloInfo,
 }
 
-/// Spawn a detached `Pipe` shim and attach to it from offset 0.
+/// Spawn a detached `Pipe` shim and attach to it from offset 0. Any helper the
+/// session still has is ended first: two agents must never share a session.
 pub async fn spawn_pipe_shim(
     shim_bin: &Path,
     dir: &Path,
@@ -1727,6 +1925,7 @@ pub async fn spawn_pipe_shim(
     spec: &ShimSpec,
     keep_stdin: bool,
 ) -> Result<ShimPipeBundle, String> {
+    retire_helpers(dir, vec![(id.to_string(), None)]).await;
     spawn_detached_shim(shim_bin, dir, id, spec).await?;
     attach_pipe_shim(&spec.socket_path, Some(0), keep_stdin).await
 }
@@ -2174,5 +2373,193 @@ mod tests {
         assert_eq!(all[0].1.id(), "term-1");
         remove_meta_files(dir.path(), "term-1");
         assert!(read_all_metas(dir.path()).is_empty());
+    }
+
+    fn pipe_spec(sock: &Path, script: &str) -> ShimSpec {
+        ShimSpec {
+            socket_path: sock.to_path_buf(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: sock.parent().unwrap().to_string_lossy().into_owned(),
+            env: vec![],
+            env_remove: vec![],
+            kind: ShimSpawnKind::Pipe { close_stdin: false },
+        }
+    }
+
+    async fn socket_ready(sock: &Path) {
+        while !sock.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Plays the helper's side of one connection: takes the attach, says hello.
+    async fn accept_attach(listener: &UnixListener) -> (UnixStream, Option<u64>) {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let Ok(Some(ClientMsg::Attach { from_offset })) = read_client_msg(&mut conn).await else {
+            panic!("expected an attach");
+        };
+        let hello = HelloInfo {
+            pid: 4242,
+            exited: false,
+            exit_code: None,
+            ack_offset: 0,
+            current_offset: 0,
+            rows: 0,
+            cols: 0,
+        };
+        write_server_msg(&mut conn, &ServerMsg::Hello(hello)).await.unwrap();
+        (conn, from_offset)
+    }
+
+    /// A client message that arrives in two parts while the child is printing
+    /// must not end the connection.
+    #[tokio::test]
+    async fn split_client_frame_survives_live_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("split.sock");
+        tokio::spawn(run_server(pipe_spec(
+            &sock,
+            "while :; do echo tick; sleep 0.02; done",
+        )));
+        socket_ready(&sock).await;
+        let (mut rx, mut tx) = UnixStream::connect(&sock).await.unwrap().into_split();
+        write_client_msg(&mut tx, &ClientMsg::Attach { from_offset: Some(0) })
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_server_msg(&mut rx).await,
+            Ok(Some(ServerMsg::Hello(_)))
+        ));
+        // One Ack frame: its header, then its 8-byte offset 100 ms later.
+        tx.write_all(&[0, 0, 0, 9, TAG_ACK]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.write_all(&1u64.to_be_bytes()).await.unwrap();
+        for _ in 0..20 {
+            let msg = read_server_msg(&mut rx).await;
+            assert!(
+                matches!(msg, Ok(Some(ServerMsg::Stdout { .. }))),
+                "connection ended: {msg:?}"
+            );
+        }
+        write_client_msg(&mut tx, &ClientMsg::Shutdown).await.unwrap();
+    }
+
+    /// Helpers started by an older Verun can still drop the connection while
+    /// their child runs: the client picks up where it stopped.
+    #[tokio::test]
+    async fn a_dropped_connection_resumes_without_losing_output_or_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("drop.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut first, _) = accept_attach(&listener).await;
+            let data = b"one\n".to_vec();
+            write_server_msg(&mut first, &ServerMsg::Stdout { offset: 0, data })
+                .await
+                .unwrap();
+            drop(first);
+            let (mut second, from) = accept_attach(&listener).await;
+            let stdin = read_client_msg(&mut second).await.unwrap();
+            let data = b"two\n".to_vec();
+            write_server_msg(&mut second, &ServerMsg::Stdout { offset: 4, data })
+                .await
+                .unwrap();
+            write_server_msg(&mut second, &ServerMsg::Exited { code: Some(0) })
+                .await
+                .unwrap();
+            (from, stdin)
+        });
+
+        let mut bundle = attach_pipe_shim(&sock, Some(0), true).await.unwrap();
+        let mut lines = BufReader::new(bundle.stdout).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("one"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bundle.stdin.as_mut().unwrap().write_all(b"hi\n").await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await;
+        assert_eq!(next.unwrap().unwrap().as_deref(), Some("two"));
+        assert_eq!(bundle.process.wait().await, Some(0));
+
+        let (from, stdin) = helper.await.unwrap();
+        assert_eq!(from, Some(4), "replays from the first byte not received");
+        assert_eq!(stdin, Some(ClientMsg::Stdin(b"hi\n".to_vec())));
+    }
+
+    /// Nobody may wait for a process whose helper is gone.
+    #[tokio::test]
+    async fn a_helper_that_dies_ends_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("dead.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let attached = tokio::spawn({
+            let sock = sock.clone();
+            async move { attach_pipe_shim(&sock, Some(0), true).await }
+        });
+        let (conn, _) = accept_attach(&listener).await;
+        let bundle = attached.await.unwrap().unwrap();
+        drop((conn, listener));
+        std::fs::remove_file(&sock).unwrap();
+        let code = tokio::time::timeout(Duration::from_secs(5), bundle.process.wait()).await;
+        assert_eq!(code.expect("still waiting"), None);
+    }
+
+    /// Killing a process whose output nobody reads any more still reports its exit.
+    #[tokio::test]
+    async fn exit_is_reported_after_the_output_reader_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("unread.sock");
+        tokio::spawn(run_server(pipe_spec(&sock, "echo a; sleep 0.1; echo b; exit 3")));
+        socket_ready(&sock).await;
+        let bundle = attach_pipe_shim(&sock, Some(0), true).await.unwrap();
+        drop(bundle.stdout);
+        let code = tokio::time::timeout(Duration::from_secs(5), bundle.process.wait()).await;
+        assert_eq!(code.expect("still waiting"), Some(3));
+    }
+
+    /// A helper that ends late must not take its successor's socket with it.
+    #[tokio::test]
+    async fn an_ending_helper_leaves_a_newer_socket_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("same.sock");
+        let old = tokio::spawn(run_server(pipe_spec(&sock, "sleep 30")));
+        socket_ready(&sock).await;
+        let bundle = attach_pipe_shim(&sock, Some(0), true).await.unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        let _newer = UnixListener::bind(&sock).unwrap();
+        bundle.process.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(3), old).await;
+        assert!(sock.exists(), "the newer helper lost its socket");
+    }
+
+    #[test]
+    fn retiring_helpers_ends_strays_and_keeps_the_connected_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stands in for a helper: `--spec <path>` in its args, one child.
+        let helper = |id: &str| {
+            let mut sh = Command::new("/bin/sh")
+                .args(["-c", "sleep 60 & echo $!; wait", "verun-shim", "--spec"])
+                .arg(spec_path_for(dir.path(), id))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pid = String::new();
+            let mut out = std::io::BufReader::new(sh.stdout.take().unwrap());
+            std::io::BufRead::read_line(&mut out, &mut pid).unwrap();
+            (sh, pid.trim().parse::<u32>().unwrap())
+        };
+        let (mut stray, stray_child) = helper("s1");
+        let (mut kept, kept_child) = helper("s1");
+        let (mut other, _) = helper("s2");
+
+        let keep = [(spec_path_for(dir.path(), "s1"), Some(kept_child))];
+        assert_eq!(retire_helpers_blocking(&keep), 1);
+        stray.wait().unwrap();
+        assert_ne!(unsafe { libc::kill(stray_child as i32, 0) }, 0);
+        assert!(kept.try_wait().unwrap().is_none());
+        assert!(other.try_wait().unwrap().is_none());
+
+        let all = ["s1", "s2"].map(|id| (spec_path_for(dir.path(), id), None));
+        assert_eq!(retire_helpers_blocking(&all), 2);
+        let _ = (kept.wait(), other.wait());
     }
 }

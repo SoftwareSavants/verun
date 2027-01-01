@@ -5,12 +5,15 @@
 //! For MVP the transport is a thin stub: we keep an in-memory tokio broadcast
 //! channel. A future commit wires this into the relay WS client.
 
+use std::collections::HashMap;
+
 use sqlx::sqlite::SqlitePool;
 use tauri::{AppHandle, Listener};
 use tokio::sync::broadcast;
 
+use super::dispatch::{chunk_items, clip_approval, json_len, MAX_PAGE_RESULT_BYTES};
 use super::protocol::{EventKind, Frame};
-use super::subscriptions::SubscriptionMap;
+use super::subscriptions::{LinkId, SubscriptionMap};
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind")]
@@ -156,6 +159,104 @@ async fn task_id_for_session(pool: &SqlitePool, session_id: &str) -> Option<Stri
         .map(|s| s.task_id)
 }
 
+/// Collects rapid `session-output` deltas per session so a streaming turn costs
+/// a few frames, encryptions and mobile renders instead of one per delta.
+#[derive(Debug, Default)]
+pub struct OutputBatcher {
+    sessions: HashMap<String, PendingOutput>,
+}
+
+#[derive(Debug, Default)]
+struct PendingOutput {
+    items: Vec<serde_json::Value>,
+    bytes: usize,
+    holds: usize,
+}
+
+/// A batch must fit one Noise message. A frame that doesn't is dropped whole.
+const MAX_OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+
+impl OutputBatcher {
+    /// Queue `items`. Returns true when the session has enough to send without
+    /// waiting for the next flush.
+    pub fn push(&mut self, session_id: &str, items: &[serde_json::Value]) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let pending = self.sessions.entry(session_id.to_string()).or_default();
+        for item in items {
+            pending.bytes += json_len(item);
+            pending.items.push(item.clone());
+        }
+        pending.holds == 0 && pending.bytes >= MAX_OUTPUT_BATCH_BYTES
+    }
+
+    /// Keep a session's output queued until the matching [`Self::release`]. A
+    /// backfill replaces the phone's whole transcript, so output streamed
+    /// while one loads has to follow it.
+    pub fn hold(&mut self, session_id: &str) {
+        self.sessions.entry(session_id.to_string()).or_default().holds += 1;
+    }
+
+    pub fn release(&mut self, session_id: &str) {
+        if let Some(pending) = self.sessions.get_mut(session_id) {
+            pending.holds = pending.holds.saturating_sub(1);
+            if pending.holds == 0 && pending.items.is_empty() {
+                self.sessions.remove(session_id);
+            }
+        }
+    }
+
+    pub fn has_ready(&self) -> bool {
+        self.sessions.values().any(|pending| pending.holds == 0)
+    }
+
+    /// Take a session's output, oldest first, in batches that each fit a frame.
+    /// Empty while the session is held.
+    pub fn take(&mut self, session_id: &str) -> Vec<Vec<serde_json::Value>> {
+        match self.sessions.get(session_id) {
+            Some(pending) if pending.holds == 0 => {}
+            _ => return Vec::new(),
+        }
+        let pending = self.sessions.remove(session_id).unwrap_or_default();
+        chunk_items(pending.items, MAX_OUTPUT_BATCH_BYTES)
+    }
+
+    /// [`Self::take`] for every session that isn't held.
+    pub fn take_ready(&mut self) -> Vec<(String, Vec<Vec<serde_json::Value>>)> {
+        let ready: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, pending)| pending.holds == 0)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        ready
+            .into_iter()
+            .map(|session_id| {
+                let batches = self.take(&session_id);
+                (session_id, batches)
+            })
+            .collect()
+    }
+}
+
+/// Extract `sessionId` for session-scoped events so pending batched output can
+/// be flushed before status transitions, approvals, or aborts.
+pub fn event_session_id(ev: &BridgeEvent) -> Option<&str> {
+    match ev {
+        BridgeEvent::SessionOutput { session_id, .. } => Some(session_id.as_str()),
+        BridgeEvent::SessionStatus { payload }
+        | BridgeEvent::SessionName { payload }
+        | BridgeEvent::SessionAborted { payload }
+        | BridgeEvent::ToolApprovalRequest { payload }
+        | BridgeEvent::PolicyAutoApproved { payload }
+        | BridgeEvent::RateLimitInfo { payload } => pick_session_id(payload),
+        BridgeEvent::TaskName { .. }
+        | BridgeEvent::TaskCreated { .. }
+        | BridgeEvent::TaskRemoved { .. } => None,
+    }
+}
+
 fn pick_session_id(payload: &serde_json::Value) -> Option<&str> {
     payload.get("sessionId").and_then(|v| v.as_str())
 }
@@ -165,7 +266,7 @@ fn pick_task_id(payload: &serde_json::Value) -> Option<&str> {
 }
 
 /// Resolve a `BridgeEvent` to the set of `(phone_device_id, Frame::Event)`
-/// pairs that should go out, given current subscriptions. The wire frame is
+/// pairs that should go out over `link`, given current subscriptions. The wire frame is
 /// constructed once per event and cloned per recipient — cheap because the
 /// payload is already a `serde_json::Value`.
 ///
@@ -177,79 +278,80 @@ fn pick_task_id(payload: &serde_json::Value) -> Option<&str> {
 ///   subscribers (they're following the task list).
 pub async fn fanout_event(
     event: &BridgeEvent,
+    link: LinkId,
     subs: &SubscriptionMap,
     pool: &SqlitePool,
 ) -> Vec<(String, Frame)> {
     let (kind, payload, recipients) = match event {
         BridgeEvent::SessionOutput { session_id, payload } => {
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session(link, session_id, task_id.as_deref());
             (EventKind::SessionOutput, payload, r)
         }
         BridgeEvent::SessionStatus { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session_or_dashboard(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session_or_dashboard(link, session_id, task_id.as_deref());
             (EventKind::SessionStatus, payload, r)
         }
         BridgeEvent::SessionName { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session(link, session_id, task_id.as_deref());
             (EventKind::SessionName, payload, r)
         }
         BridgeEvent::SessionAborted { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session(link, session_id, task_id.as_deref());
             (EventKind::SessionAborted, payload, r)
         }
         BridgeEvent::ToolApprovalRequest { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session_or_dashboard(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session_or_dashboard(link, session_id, task_id.as_deref());
             (EventKind::ToolApprovalRequest, payload, r)
         }
         BridgeEvent::PolicyAutoApproved { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session(link, session_id, task_id.as_deref());
             (EventKind::PolicyAutoApproved, payload, r)
         }
         BridgeEvent::RateLimitInfo { payload } => {
             let session_id = pick_session_id(payload).unwrap_or("");
             let task_id = task_id_for_session(pool, session_id).await;
-            let r = subs.recipients_for_session(session_id, task_id.as_deref());
+            let r = subs.recipients_for_session(link, session_id, task_id.as_deref());
             (EventKind::RateLimitInfo, payload, r)
         }
         BridgeEvent::TaskName { payload } => {
             let task_id = pick_task_id(payload).unwrap_or("");
-            let r = subs.recipients_for_task(task_id);
+            let r = subs.recipients_for_task(link, task_id);
             (EventKind::TaskName, payload, r)
         }
         BridgeEvent::TaskCreated { payload } => {
             let task_id = pick_task_id(payload).unwrap_or("");
-            let r = subs.recipients_for_task(task_id);
+            let r = subs.recipients_for_task(link, task_id);
             (EventKind::TaskCreated, payload, r)
         }
         BridgeEvent::TaskRemoved { payload } => {
             let task_id = pick_task_id(payload).unwrap_or("");
-            let r = subs.recipients_for_task(task_id);
+            let r = subs.recipients_for_task(link, task_id);
             (EventKind::TaskRemoved, payload, r)
         }
     };
 
+    if recipients.is_empty() {
+        return Vec::new();
+    }
+    let mut payload = payload.clone();
+    if kind == EventKind::ToolApprovalRequest {
+        clip_approval(&mut payload, MAX_PAGE_RESULT_BYTES);
+    }
+    let frame = Frame::Event { kind, payload };
     recipients
         .into_iter()
-        .map(|phone| {
-            (
-                phone,
-                Frame::Event {
-                    kind,
-                    payload: payload.clone(),
-                },
-            )
-        })
+        .map(|phone| (phone, frame.clone()))
         .collect()
 }
 
@@ -271,7 +373,7 @@ mod tests {
     fn make_subs(entries: &[(&str, Scope)]) -> SubscriptionMap {
         let m = SubscriptionMap::new();
         for (id, s) in entries {
-            m.set(*id, s.clone());
+            m.set(LinkId::RELAY, *id, s.clone());
         }
         m
     }
@@ -287,7 +389,7 @@ mod tests {
         let ev = BridgeEvent::TaskName {
             payload: json!({ "taskId": "t1", "name": "x" }),
         };
-        let mut out = fanout_event(&ev, &subs, &p).await;
+        let mut out = fanout_event(&ev, LinkId::RELAY, &subs, &p).await;
         out.sort_by(|a, b| a.0.cmp(&b.0));
         let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(ids, vec!["phone-dash".to_string(), "phone-t1".to_string()]);
@@ -310,7 +412,7 @@ mod tests {
             session_id: "s1".into(),
             payload: json!({ "sessionId": "s1" }),
         };
-        let out = fanout_event(&ev, &subs, &p).await;
+        let out = fanout_event(&ev, LinkId::RELAY, &subs, &p).await;
         let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(ids, vec!["phone-s1".to_string()]);
     }
@@ -329,7 +431,7 @@ mod tests {
         let ev = BridgeEvent::TaskRemoved {
             payload: json!({ "taskId": "t1", "reason": "archived" }),
         };
-        let mut out = fanout_event(&ev, &subs, &p).await;
+        let mut out = fanout_event(&ev, LinkId::RELAY, &subs, &p).await;
         out.sort_by(|a, b| a.0.cmp(&b.0));
         let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(ids, vec!["phone-dash".to_string(), "phone-t1".to_string()]);
@@ -356,7 +458,7 @@ mod tests {
         let ev = BridgeEvent::SessionStatus {
             payload: json!({ "sessionId": "s9", "status": "running" }),
         };
-        let out = fanout_event(&ev, &subs, &p).await;
+        let out = fanout_event(&ev, LinkId::RELAY, &subs, &p).await;
         let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(ids, vec!["phone-s9".to_string()]);
     }
@@ -371,14 +473,14 @@ mod tests {
         let approval_ev = BridgeEvent::ToolApprovalRequest {
             payload: json!({ "requestId": "r1", "sessionId": "s2", "toolName": "Bash" }),
         };
-        let out = fanout_event(&approval_ev, &subs, &p).await;
+        let out = fanout_event(&approval_ev, LinkId::RELAY, &subs, &p).await;
         let ids: Vec<_> = out.iter().map(|(id, _)| id.clone()).collect();
         assert!(ids.contains(&"phone-dash".to_string()));
 
         let status_ev = BridgeEvent::SessionStatus {
             payload: json!({ "sessionId": "s2", "status": "running" }),
         };
-        let out2 = fanout_event(&status_ev, &subs, &p).await;
+        let out2 = fanout_event(&status_ev, LinkId::RELAY, &subs, &p).await;
         let ids2: Vec<_> = out2.iter().map(|(id, _)| id.clone()).collect();
         assert!(ids2.contains(&"phone-dash".to_string()));
     }

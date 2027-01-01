@@ -427,10 +427,26 @@ mod tests {
             0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
 
-        fn board() -> objc2::rc::Retained<NSPasteboard> {
+        /// AppKit's pasteboards don't take being used from several threads at
+        /// once, so one test has them at a time.
+        struct Board {
+            pb: objc2::rc::Retained<NSPasteboard>,
+            _turn: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl std::ops::Deref for Board {
+            type Target = NSPasteboard;
+            fn deref(&self) -> &NSPasteboard {
+                &self.pb
+            }
+        }
+
+        fn board() -> Board {
+            static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
             let pb = NSPasteboard::pasteboardWithUniqueName();
             pb.clearContents();
-            pb
+            Board { pb, _turn: turn }
         }
 
         #[test]

@@ -1,6 +1,7 @@
 import { createSignal } from 'solid-js'
 import { listen } from '@tauri-apps/api/event'
 import * as ipc from '../lib/ipc'
+import { isExternalFile } from '../lib/editorFilePath'
 import {
   getCachedContent,
   getCachedOriginal,
@@ -181,6 +182,25 @@ export async function checkBeforeSave(
 
   setActiveConflict({ taskId, relativePath, diskContent, verunContent: currentContent })
   return false
+}
+
+/** Writes an editor's content to disk, unless the file changed there: then the
+ *  conflict dialog opens, and what the user picks in it writes the file.
+ *  Returns whether it was written. */
+export async function saveEditorFile(taskId: string, relativePath: string, content: string): Promise<boolean> {
+  if (isExternalFile(relativePath)) return false
+  try {
+    const task = await ipc.getTask(taskId)
+    if (task && !await checkBeforeSave(taskId, relativePath, task.worktreePath, content)) return false
+    await ipc.writeTextFile(taskId, relativePath, content)
+    setCachedOriginal(taskId, relativePath, content)
+    setTabDirty(taskId, relativePath, (getCachedContent(taskId, relativePath) ?? content) !== content)
+    return true
+  } catch (e) {
+    console.error('Save failed:', e)
+    addToast(`Failed to save ${relativePath}`, 'error')
+    return false
+  }
 }
 
 export async function resolveConflictOverwrite(conflict: FileConflict) {

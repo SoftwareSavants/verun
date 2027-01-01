@@ -117,6 +117,38 @@ describe('work log', () => {
     { kind: 'turnEnd', status: 'completed', timestamp: 126_000 } as OutputItem,
   ]
 
+  test('a reply stays a message when a subagent finishing later sets off more work', () => {
+    const progress = (o: object) => ({ kind: 'agentProgress', taskId: 'bg', toolUseId: 'a1', ...o }) as OutputItem
+    const { container, getByRole } = setup([
+      { kind: 'userMessage', text: 'send it', timestamp: 1_000 } as OutputItem,
+      { kind: 'toolStart', tool: 'Agent', input: JSON.stringify({ description: 'Duo check' }), id: 'a1' } as OutputItem,
+      progress({ status: 'running', startedAt: 2_000, isBackgrounded: true, taskType: 'local_agent', description: 'Duo check' }),
+      ...step('t1', 'Read', { file_path: '/r/a.ts' }),
+      // The subagent's own background commands set nothing off.
+      { kind: 'subagent', parentToolUseId: 'a1', item: { kind: 'toolStart', tool: 'Bash', input: '{}', id: 's1' } } as unknown as OutputItem,
+      progress({ taskId: 'sh1', toolUseId: 's1', status: 'running', startedAt: 3_000, description: 'Its shell' }),
+      text('Here is the message.'),
+      { kind: 'turnEnd', status: 'completed', timestamp: 71_000 } as OutputItem,
+      progress({ taskId: 'sh1', toolUseId: 's1', status: 'completed', endedAt: 80_000 }),
+      progress({ taskId: 'sh2', toolUseId: 's2', status: 'running', startedAt: 81_000, description: 'Another' }),
+      progress({ taskId: 'sh2', toolUseId: 's2', status: 'completed', endedAt: 90_000 }),
+      progress({ status: 'completed', endedAt: 100_000 }),
+      text('The check is back.'),
+      ...step('t2', 'Read', { file_path: '/r/b.ts' }),
+      text('The check passed.'),
+      { kind: 'turnEnd', status: 'completed', timestamp: 125_000 } as OutputItem,
+    ])
+    const shown = container.textContent!
+    expect(shown).toContain('Here is the message.')
+    expect(shown).toContain('The check passed.')
+    expect(shown).not.toContain('The check is back.')
+    getByRole('button', { name: /Worked for 1m 10s/ })
+    const later = getByRole('button', { name: /Worked for 25s.*after "Duo check" finished/ })
+    fireEvent.click(later)
+    expect(container.textContent).toContain('The check is back.')
+    expect(shown.indexOf('Here is the message.')).toBeLessThan(shown.indexOf('Worked for 25s'))
+  })
+
   test('a finished turn folds its work into one row above the final reply', () => {
     const { container, getByRole } = setup(finished)
     const row = getByRole('button', { name: /Worked for 2m 5s/ })

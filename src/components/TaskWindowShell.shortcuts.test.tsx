@@ -66,6 +66,8 @@ vi.mock('../store/accounts', () => ({ loadAccounts: vi.fn(() => Promise.resolve(
 
 vi.mock('../store/ui', () => ({
   showTaskBoard: () => false,
+  showSettings: () => false,
+  showArchived: () => false,
   selectedTaskId: () => 't-001',
   setSelectedTaskId: vi.fn(),
   setSelectedProjectId: vi.fn(),

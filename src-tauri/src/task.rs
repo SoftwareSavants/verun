@@ -602,12 +602,14 @@ impl ManagedChild {
     pub fn remove_meta(&self) {
         #[cfg(unix)]
         if let ManagedChild::Shim {
+            process,
             shim_dir,
             session_id,
-            ..
         } = self
         {
-            crate::shim::remove_meta_files(shim_dir, session_id);
+            if !process.is_replaced() {
+                crate::shim::remove_meta_files(shim_dir, session_id);
+            }
         }
     }
 
@@ -1790,6 +1792,7 @@ pub async fn send_message(
     } = params;
     let agent = AgentKind::parse(&agent_type).implementation();
     let is_first_turn = resume_session_id.as_ref().is_none_or(|s| s.is_empty());
+    let _session = lock_session(&session_id).await;
 
     // A manual user send supersedes any pending scheduled wakeup for this session.
     if !external {
@@ -2926,6 +2929,9 @@ pub async fn reattach_agent_session(
     shim_dir: std::path::PathBuf,
     meta: crate::shim::AgentMeta,
 ) -> Result<ReattachOutcome, String> {
+    // A message sent meanwhile waits for the reattach instead of starting a
+    // second process.
+    let _session = lock_session(&meta.session_id).await;
     // Verify the session still exists in SQLite (skip if task/session was deleted).
     let Some(session) = db::get_session(pool, &meta.session_id).await? else {
         if let Ok(bundle) = crate::shim::attach_pipe_shim(&meta.socket_path, Some(0), false).await {
@@ -3090,16 +3096,17 @@ pub async fn reattach_agent_session(
                 return;
             }
             let stream_result = guarded.result;
-            let status = if let Some((_, mut proc)) = monitor_active.remove(&meta.session_id) {
-                if guarded.panicked {
-                    proc.child.start_kill();
-                }
-                let exit_code = proc.child.wait_exit_code().await;
-                proc.child.remove_meta();
-                stream::map_exit_status(exit_code)
-            } else {
-                return;
-            };
+            let status = match finish_process(
+            &monitor_active,
+            &meta.session_id,
+            &monitor_detached,
+            guarded.panicked,
+        )
+        .await
+        {
+            Some(status) => status,
+            None => return,
+        };
             let final_status = if status == "error" { "error" } else { "idle" };
             let _ = db_tx
                 .send(db::DbWrite::UpdateSessionStatus {
@@ -3199,15 +3206,16 @@ pub async fn reattach_agent_session(
             return;
         }
         let stream_result = guarded.result;
-        let status = if let Some((_, mut proc)) = monitor_active.remove(&monitor_sid) {
-            if guarded.panicked {
-                proc.child.start_kill();
-            }
-            let exit_code = proc.child.wait_exit_code().await;
-            proc.child.remove_meta();
-            stream::map_exit_status(exit_code)
-        } else {
-            return;
+        let status = match finish_process(
+            &monitor_active,
+            &monitor_sid,
+            &monitor_detached,
+            guarded.panicked,
+        )
+        .await
+        {
+            Some(status) => status,
+            None => return,
         };
         let final_status = if status == "error" { "error" } else { "idle" };
         let _ = monitor_db_tx
@@ -3227,6 +3235,68 @@ pub async fn reattach_agent_session(
     });
 
     Ok(outcome)
+}
+
+/// Takes a session's process out of `active` once its output has ended, and
+/// returns how it ended. `None` when it is no longer there: it was stopped on
+/// purpose, or a newer process has the session (`detached` tells them apart).
+///
+/// The session is free for a new process as soon as it leaves `active`, so the
+/// old one must not live on: one whose output reader failed is stopped, and so
+/// is one that closed its output and keeps running.
+async fn finish_process(
+    active: &ActiveMap,
+    session_id: &str,
+    detached: &Arc<AtomicBool>,
+    reader_failed: bool,
+) -> Option<&'static str> {
+    let (_, mut proc) =
+        active.remove_if(session_id, |_, p| Arc::ptr_eq(&p.detached, detached))?;
+    if reader_failed {
+        proc.child.start_kill();
+    }
+    let exit_code = match tokio::time::timeout(EXIT_GRACE, proc.child.wait_exit_code()).await {
+        Ok(code) => code,
+        Err(_) => {
+            proc.child.start_kill();
+            tokio::time::timeout(EXIT_GRACE, proc.child.wait_exit_code())
+                .await
+                .unwrap_or(None)
+        }
+    };
+    proc.child.remove_meta();
+    eprintln!("[verun][{session_id}] exited code={exit_code:?}");
+    Some(stream::map_exit_status(exit_code))
+}
+
+/// How long a process may take to end after closing its output.
+const EXIT_GRACE: Duration = Duration::from_secs(3);
+
+/// Held while a session's process is looked up and started. Without it a
+/// prewarm and a send, or a send and a terminal, can both find nothing running
+/// and start one each.
+pub async fn lock_session(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<DashMap<String, Arc<TokioMutex<()>>>> =
+        std::sync::LazyLock::new(DashMap::new);
+    let lock = LOCKS.entry(session_id.to_string()).or_default().clone();
+    lock.lock_owned().await
+}
+
+/// Ends helpers that lost their session to a newer one, for every session
+/// reattached at startup. See [`crate::shim::retire_helpers`].
+#[cfg(unix)]
+pub async fn retire_stray_helpers(active: &ActiveMap, shim_dir: &std::path::Path) {
+    let session_ids: Vec<String> = active.iter().map(|e| e.key().clone()).collect();
+    for id in session_ids {
+        let _guard = lock_session(&id).await;
+        let pid = active
+            .get(&id)
+            .filter(|p| p.child.is_shimmed())
+            .and_then(|p| p.child.id());
+        if pid.is_some() {
+            crate::shim::retire_helpers(shim_dir, vec![(id, pid)]).await;
+        }
+    }
 }
 
 /// Stops the live process of each session in `session_ids`, gracefully.
@@ -3898,16 +3968,16 @@ async fn spawn_rpc_session(
         }
         let stream_result = guarded.result;
 
-        let status = if let Some((_, mut proc)) = monitor_active.remove(&monitor_sid) {
-            if guarded.panicked {
-                proc.child.start_kill();
-            }
-            let exit_code = proc.child.wait_exit_code().await;
-            proc.child.remove_meta();
-            eprintln!("[verun][rpc][{monitor_sid}] exited code={exit_code:?}");
-            stream::map_exit_status(exit_code)
-        } else {
-            return;
+        let status = match finish_process(
+            &monitor_active,
+            &monitor_sid,
+            &monitor_detached,
+            guarded.panicked,
+        )
+        .await
+        {
+            Some(status) => status,
+            None => return,
         };
 
         let config_path = format!("{wt_for_hooks}/.verun.json");
@@ -4505,19 +4575,16 @@ pub async fn spawn_session_process(
         }
         let stream_result = guarded.result;
 
-        // Process exited, or its reader failed and nothing can read it again:
-        // stop it rather than wait on a process that never ends.
-        let status = if let Some((_, mut proc)) = monitor_active.remove(&monitor_sid) {
-            if guarded.panicked {
-                proc.child.start_kill();
-            }
-            let exit_code = proc.child.wait_exit_code().await;
-            proc.child.remove_meta();
-            eprintln!("[verun][{}] exited code={:?}", monitor_sid, exit_code);
-            stream::map_exit_status(exit_code)
-        } else {
-            // Aborted by abort_message
-            return;
+        let status = match finish_process(
+            &monitor_active,
+            &monitor_sid,
+            &monitor_detached,
+            guarded.panicked,
+        )
+        .await
+        {
+            Some(status) => status,
+            None => return,
         };
 
         // Check for .verun.json config written by Claude auto-detect
@@ -7204,6 +7271,46 @@ mod tests {
         assert_eq!(rows[2].status, "running");
         assert_eq!(rows[3].status, "background");
         assert_eq!(rows[4].status, "running");
+    }
+
+    #[tokio::test]
+    async fn a_process_that_outlives_its_output_is_stopped() {
+        let active = new_active_map();
+        let mut proc = live_process("t1");
+        proc.child = ManagedChild::Direct(
+            tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec >&-; exec sleep 60"])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        );
+        let detached = proc.detached.clone();
+        active.insert("s1".to_string(), proc);
+
+        let finish = finish_process(&active, "s1", &detached, false);
+        let status = tokio::time::timeout(Duration::from_secs(10), finish).await;
+        assert_eq!(status.expect("still waiting"), Some("error"));
+        assert!(!active.contains_key("s1"));
+    }
+
+    #[tokio::test]
+    async fn an_ended_process_leaves_its_successor_running() {
+        let active = new_active_map();
+        let old = live_process("t1");
+        active.insert("s1".to_string(), live_process("t1"));
+
+        assert_eq!(finish_process(&active, "s1", &old.detached, false).await, None);
+        assert!(active.get_mut("s1").unwrap().child.is_alive());
+    }
+
+    #[tokio::test]
+    async fn starting_a_sessions_process_is_exclusive() {
+        let first = lock_session("lock-test").await;
+        let second = tokio::time::timeout(Duration::from_millis(50), lock_session("lock-test"));
+        assert!(second.await.is_err(), "two starts at once");
+        lock_session("lock-test-other").await;
+        drop(first);
+        lock_session("lock-test").await;
     }
 
     #[tokio::test]

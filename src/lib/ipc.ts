@@ -623,6 +623,9 @@ export const readWorktreeFile = (taskId: string, relativePath: string, maxBytes?
 export const resolveWorktreeFilePath = (taskId: string, relativePath: string) =>
   invoke<string>('resolve_worktree_file_path', { taskId, relativePath })
 
+export const writePlanFile = (sessionId: string, path: string, content: string) =>
+  invoke<void>('write_plan_file', { sessionId, path, content })
+
 export const writeTextFile = (taskId: string, relativePath: string, content: string) =>
   invoke<void>('write_text_file', { taskId, relativePath, content })
 

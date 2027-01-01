@@ -62,10 +62,10 @@ describe('respondToElicitation', () => {
 
   test('maps accept/decline/cancel onto the approval channel', async () => {
     await respondToElicitation('req_1', 's_1', 'accept', { name: 'Ada' })
-    expect(ipc.respondToApproval).toHaveBeenCalledWith('req_1', 'allow', { name: 'Ada' })
+    expect(ipc.respondToApproval).toHaveBeenCalledWith('req_1', 'allow', { name: 'Ada' }, undefined)
     await respondToElicitation('req_2', 's_1', 'decline')
-    expect(ipc.respondToApproval).toHaveBeenCalledWith('req_2', 'deny', undefined)
+    expect(ipc.respondToApproval).toHaveBeenCalledWith('req_2', 'deny', undefined, undefined)
     await respondToElicitation('req_3', 's_1', 'cancel')
-    expect(ipc.respondToApproval).toHaveBeenCalledWith('req_3', 'cancel', undefined)
+    expect(ipc.respondToApproval).toHaveBeenCalledWith('req_3', 'cancel', undefined, undefined)
   })
 })

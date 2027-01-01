@@ -10,6 +10,8 @@ pub mod framing;
 pub mod identity;
 pub mod ids;
 pub mod keys;
+pub mod lan;
+pub mod link;
 pub mod pair;
 pub mod paired;
 pub mod protocol;
@@ -21,6 +23,8 @@ pub mod runtime;
 pub mod sessions;
 pub mod state;
 pub mod subscriptions;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod ws;
 
 pub use state::CompanionState;

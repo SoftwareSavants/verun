@@ -2,10 +2,10 @@
 //!
 //! Protocol:
 //! 1. Register identity (idempotent TOFU) so the relay knows our Ed25519 pk.
-//! 2. `GET /ws/challenge?deviceId=...` -> `{nonce, timestamp}`
-//! 3. WS upgrade `/relay?deviceId=...`
-//! 4. Send a single text auth frame (signed with Ed25519 sk) -> expect `{"type":"auth_ok"}`
-//! 5. Exchange **binary** routed frames (`[u32 BE peer_id_len | utf8 peer_id | u32 BE payload_len | payload]`)
+//! 2. WS upgrade `/relay?deviceId=...`
+//! 3. Send a single text auth frame (signed with Ed25519 sk) -> expect `{"type":"auth_ok"}`.
+//!    It signs a nonce of our own, or one from `GET /ws/challenge` for a relay that insists.
+//! 4. Exchange **binary** routed frames (`[u32 BE peer_id_len | utf8 peer_id | u32 BE payload_len | payload]`)
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,8 @@ pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
     Reconnect,
+    /// Reconnect, but have the relay pick the nonce and timestamp to sign.
+    ReconnectWithChallenge,
     Stop(StopReason),
 }
 
@@ -43,8 +45,9 @@ pub enum StopReason {
 
 pub fn classify_close(code: u16) -> CloseAction {
     match code {
-        4001 => CloseAction::Reconnect,
-        4002 => CloseAction::Reconnect,
+        // clock_skew, and unknown_or_used_nonce: what a relay from before it
+        // took nonces it did not issue says to every one of ours.
+        4001 | 4002 => CloseAction::ReconnectWithChallenge,
         4003 => CloseAction::Stop(StopReason::Unauthorized),
         4005 => CloseAction::Stop(StopReason::DeviceMismatch),
         4006 => CloseAction::Reconnect,
@@ -64,21 +67,35 @@ pub struct AuthFrame<'a> {
     pub nonce: &'a str,
     pub timestamp: i64,
     pub signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_nonce: Option<bool>,
 }
 
-pub fn build_auth_frame(keys: &CompanionKeys, challenge: &WsChallenge) -> Result<String, String> {
+/// Sign in with the relay's `challenge`, or with a nonce of our own when there
+/// is none, which the relay checks for replays itself.
+pub fn build_auth_frame(
+    keys: &CompanionKeys,
+    challenge: Option<&WsChallenge>,
+) -> Result<String, String> {
+    let (nonce, timestamp) = match challenge {
+        Some(challenge) => (challenge.nonce.clone(), challenge.timestamp),
+        None => (
+            B64.encode(rand::random::<[u8; 32]>()),
+            crate::task::epoch_ms(),
+        ),
+    };
     let nonce_bytes = B64
-        .decode(challenge.nonce.as_bytes())
+        .decode(nonce.as_bytes())
         .map_err(|e| format!("challenge_nonce_b64: {e}"))?;
-    let msg = super::keys::build_auth_message(&nonce_bytes, challenge.timestamp, &keys.device_id);
+    let msg = super::keys::build_auth_message(&nonce_bytes, timestamp, &keys.device_id);
     let sk = SigningKey::from_bytes(&keys.ed_secret);
-    let sig = sk.sign(&msg).to_bytes();
     let frame = AuthFrame {
         kind: "auth",
         device_id: &keys.device_id,
-        nonce: &challenge.nonce,
-        timestamp: challenge.timestamp,
-        signature: B64.encode(sig),
+        nonce: &nonce,
+        timestamp,
+        signature: B64.encode(sk.sign(&msg).to_bytes()),
+        client_nonce: challenge.is_none().then_some(true),
     };
     serde_json::to_string(&frame).map_err(|e| e.to_string())
 }
@@ -151,7 +168,7 @@ pub fn ws_url_for(http_base: &str, device_id: &str) -> String {
 pub async fn connect_and_auth(
     ws_url: &str,
     keys: &CompanionKeys,
-    challenge: &WsChallenge,
+    challenge: Option<&WsChallenge>,
 ) -> Result<WsStream, ConnectError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let req = ws_url
@@ -204,7 +221,8 @@ pub enum LoopExit {
 
 const KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(25);
 const KEEPALIVE_PONG_TIMEOUT: Duration = Duration::from_secs(10);
-const KEEPALIVE_PING_TEXT: &str = r#"{"type":"ping"}"#;
+pub const KEEPALIVE_PING_TEXT: &str = r#"{"type":"ping"}"#;
+pub const KEEPALIVE_PONG_TEXT: &str = r#"{"type":"pong"}"#;
 
 /// Binary WebSocket I/O loop. All post-auth routed frames on the relay are
 /// binary (`Message::Binary`). Sends periodic keepalive pings so half-open NAT
@@ -284,7 +302,7 @@ pub async fn run_io_loop_with_keepalive(
                             .unwrap_or(1006u16);
                         return match classify_close(code) {
                             CloseAction::Stop(r) => LoopExit::Stop(r),
-                            CloseAction::Reconnect => LoopExit::Reconnect,
+                            _ => LoopExit::Reconnect,
                         };
                     }
                     Some(Ok(Message::Ping(p))) => {
@@ -352,6 +370,7 @@ impl WsClient {
     ) {
         let mut backoff = Backoff::new();
         let mut registered = false;
+        let mut needs_challenge = false;
         loop {
             if *shutdown.borrow() {
                 self.set_connected(false).await;
@@ -365,23 +384,12 @@ impl WsClient {
                 registered = true;
             }
 
-            let challenge = match self.relay.ws_challenge().await {
-                Ok(c) => c,
-                Err(_) => {
-                    self.set_connected(false).await;
-                    if !sleep_or_shutdown(backoff.next_ms(), shutdown.clone()).await {
-                        return;
-                    }
-                    continue;
-                }
-            };
-
             let url = {
                 let base = self.http_base.read().await.clone();
                 ws_url_for(&base, &keys_snapshot.device_id)
             };
 
-            let stream = match connect_and_auth(&url, &keys_snapshot, &challenge).await {
+            let stream = match self.connect(&url, &keys_snapshot, &mut needs_challenge).await {
                 Ok(s) => s,
                 Err(ConnectError::AuthClosed(CloseAction::Stop(_))) => {
                     self.set_connected(false).await;
@@ -410,6 +418,31 @@ impl WsClient {
                 }
             }
         }
+    }
+
+    /// Open a signed-in socket. A nonce of our own saves a round trip on every
+    /// reconnect. A relay that turns it down is asked for a challenge instead,
+    /// right away and from then on.
+    async fn connect(
+        &self,
+        url: &str,
+        keys: &CompanionKeys,
+        needs_challenge: &mut bool,
+    ) -> Result<WsStream, ConnectError> {
+        if !*needs_challenge {
+            match connect_and_auth(url, keys, None).await {
+                Err(ConnectError::AuthClosed(CloseAction::ReconnectWithChallenge)) => {
+                    *needs_challenge = true;
+                }
+                outcome => return outcome,
+            }
+        }
+        let challenge = self
+            .relay
+            .ws_challenge()
+            .await
+            .map_err(|e| ConnectError::Transport(e.to_string()))?;
+        connect_and_auth(url, keys, Some(&challenge)).await
     }
 
     async fn set_connected(&self, v: bool) {
@@ -441,6 +474,9 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn fresh_keys() -> CompanionKeys {
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
@@ -477,7 +513,7 @@ mod tests {
             timestamp: 1_700_000_000_000,
         };
         let url = ws_url_for(&format!("ws://{addr}"), &keys.device_id);
-        let stream = connect_and_auth(&url, &keys, &challenge).await.unwrap();
+        let stream = connect_and_auth(&url, &keys, Some(&challenge)).await.unwrap();
 
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4);
         let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(4);
@@ -494,6 +530,66 @@ mod tests {
 
         sd_tx.send(true).unwrap();
         let _ = loop_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_turns_down_our_own_nonce_gets_to_pick_one() {
+        // 4002: it predates nonces we make up. 4001: our clock is off, and only
+        // a challenge comes with a timestamp it agrees with.
+        for code in [4001, 4002] {
+            let issued = B64.encode([5u8; 32]);
+            let http = MockServer::start().await;
+            let challenge = serde_json::json!({ "nonce": issued, "timestamp": 1_700_000_000_000i64 });
+            Mock::given(method("GET"))
+                .and(path("/ws/challenge"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(challenge))
+                .mount(&http)
+                .await;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("ws://{}", listener.local_addr().unwrap());
+            let (seen, mut nonces) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let mut ws = accept_async(tcp).await.unwrap();
+                    let Some(Ok(Message::Text(auth))) = ws.next().await else {
+                        continue;
+                    };
+                    let auth: serde_json::Value = serde_json::from_str(&auth).unwrap();
+                    let _ = seen.send(auth["nonce"].as_str().unwrap().to_string());
+                    let refused = auth["clientNonce"] == true;
+                    let _ = if refused {
+                        let code = code.into();
+                        ws.close(Some(CloseFrame { code, reason: "".into() })).await
+                    } else {
+                        // Let it in, then hang up so that it has to come back.
+                        ws.send(Message::Text(r#"{"type":"auth_ok"}"#.into())).await
+                    };
+                }
+            });
+
+            let keys = fresh_keys();
+            let relay = Arc::new(RelayClient::for_keys(http.uri(), &keys));
+            let client = WsClient::new(
+                relay,
+                Arc::new(RwLock::new(keys)),
+                Arc::new(RwLock::new(base)),
+                Default::default(),
+            );
+            let (_out_tx, out_rx) = mpsc::channel(4);
+            let (in_tx, _in_rx) = mpsc::channel(4);
+            let (_sd_tx, sd_rx) = watch::channel(false);
+            let running = tokio::spawn(async move { client.run(out_rx, in_tx, sd_rx).await });
+
+            let mut logins = Vec::new();
+            for _ in 0..3 {
+                let next = tokio::time::timeout(Duration::from_secs(5), nonces.recv());
+                logins.push(next.await.expect("stopped trying").unwrap());
+            }
+            running.abort();
+            assert_ne!(logins[0], issued, "{code}: should save itself the round trip");
+            assert_eq!(logins[1..], [issued.clone(), issued], "{code}");
+        }
     }
 
     #[test]
@@ -523,7 +619,7 @@ mod tests {
             timestamp: 1_700_000_000_000,
         };
         let url = ws_url_for(&format!("ws://{addr}"), &keys.device_id);
-        let stream = connect_and_auth(&url, &keys, &challenge).await.unwrap();
+        let stream = connect_and_auth(&url, &keys, Some(&challenge)).await.unwrap();
 
         let (_out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4);
         let (in_tx, _in_rx) = mpsc::channel::<Vec<u8>>(4);
@@ -543,5 +639,18 @@ mod tests {
         .await
         .expect("keepalive must detect zombie socket quickly");
         assert_eq!(exit, LoopExit::Reconnect);
+    }
+
+    #[test]
+    fn an_auth_frame_without_a_challenge_signs_a_nonce_of_our_own() {
+        let keys = fresh_keys();
+        let frame_json = build_auth_frame(&keys, None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&frame_json).unwrap();
+        assert_eq!(v["type"], "auth");
+        assert_eq!(v["deviceId"], keys.device_id);
+        assert_eq!(v["clientNonce"], true);
+        let nonce_b64 = v["nonce"].as_str().unwrap();
+        assert_eq!(B64.decode(nonce_b64).unwrap().len(), 32);
+        assert!(v["signature"].as_str().unwrap().len() > 20);
     }
 }

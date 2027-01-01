@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.25.4 - 2027-01-01
+
+- Sessions no longer go silent and then run two agents at once ([#336](https://github.com/SoftwareSavants/verun/issues/336)): a message that reached a session's helper process in parts while the agent was printing ended the connection, the chat froze, and the next message started a second agent on the same transcript. Verun now reconnects to the running agent without losing output or input, including helpers started by older versions; starting a session first ends any helper it still has; strays from earlier versions are ended at startup; and a prewarm, a send and a terminal can no longer each start an agent for the same session
+- Agent output and MCP answers that arrive in parts are no longer cut or dropped mid-line
+- A helper that ends late no longer removes the socket or saved state of the session's newer one, which made that session impossible to reattach after an update
+- Escape typed into a running account login or logout command reaches the command again instead of closing the dialog and killing it
+- Mobile companion connects straight to the Mac over the local network or Tailscale when it can, and through the relay when it can't: the same pinned-key Noise encryption either way, one phone per connection, and nothing answered before a phone proves its pairing key (listens on TCP 47821 while the companion is enabled)
+- Mobile companion dashboard opens in one `bootstrap` round trip (projects, tasks, recent sessions, approvals) instead of one request per project, and the encrypted handshake now tells the phone what this desktop supports and where to reach it
+- Mobile companion signs in to the relay with a nonce of its own, saving a round trip on every reconnect, and asks for a challenge only when the relay is older or the clocks disagree
+- Mobile companion streams output in batches every 60 ms, and no longer drops bursts of output, large approvals, pages heavy with escaped characters, or output that arrives while a session is opening: everything is now sized to fit an encrypted frame
+- Revoking a phone refuses it before cutting it off, so it can't reconnect in between
+- Approval notifications for the mobile companion no longer fail when the request contains non-English text
+- Markdown files open in a rich text editor, next to Preview and Source; saving changes only the blocks you edited and keeps front matter, HTML and images as they are
+- Comment on any selection or section of a markdown file and send the comments to the agent
+- Plan review lets you edit the plan and comment on its sections, and shows side by side what changed since the version you sent back
+- A slow-loading preview no longer shows the previous file's content, and switching sessions no longer shows another session's plan
+- Agent replies no longer fold into the work log when a background subagent finishes and sets off more work: that work gets its own row below the reply, saying what it followed, and longer messages written mid-turn always stay in view
+
 ## 0.25.3 - 2026-12-29
 
 - Agent MCP audio transcription & cross-project task spawning: added `verun_transcribe_audio` (transcribes local audio/video files on-device via Verun's built-in Whisper engine, decoding WAV directly and M4A/MP3/AAC/FLAC/MP4/MOV via macOS `afconvert` with `ffmpeg` fallback for OGG/OPUS/WebM), added `verun_list_projects` to discover configured projects, and updated `verun_spawn_task` and `verun_list_tasks` to target any project by `project_id`, name (case-insensitive), or `repo_path` plus optional `workspace` (`worktree` / `project`) and `model` on `verun_spawn_task`
